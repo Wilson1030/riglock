@@ -44,9 +44,10 @@ class TestAuditStrike3(unittest.TestCase):
                 self.assertEqual(any(v["rule_id"] == "ANTI_GAMING_CONFIG_BYPASS" for v in hits), blocked)
 
     def test_successor_keeps_state(self) -> None:
+        ttl = 0.25
         with tempfile.TemporaryDirectory() as td:
             tmp_path = Path(td)
-            with patch("riglock.tasks.state._GUARD_LEASE_TTL", .060), patch("riglock.storage.store.BUSY_TIMEOUT_MS", 12):
+            with patch("riglock.tasks.state._GUARD_LEASE_TTL", ttl), patch("riglock.storage.store.BUSY_TIMEOUT_MS", 20):
                 manager = TaskManager(tmp_path, state_root=tmp_path / "state")
                 store = manager._store()
                 scope = f"repo:{tmp_path.resolve()}"
@@ -60,18 +61,28 @@ class TestAuditStrike3(unittest.TestCase):
                     except LeaseContentionError as exc:
                         if exc.owner_id == "sqlite-busy":
                             busy.set()
-                            acquired.wait(1)
+                            acquired.wait(timeout=5.0)
                         raise
 
                 with patch.object(StateStore, "renew_lease", pause_after_timeout):
                     with self.assertRaises(TaskError) as lost:
                         with manager._guard():
-                            with contextlib.closing(sqlite3.connect(store.db_path)) as blocker, blocker:
-                                blocker.execute("BEGIN IMMEDIATE")
-                                time.sleep(.110)
-                                self.assertTrue(busy.is_set())
-                            store.acquire_lease(scope, "successor")
-                            acquired.set()
+                            lease_deadline = time.monotonic() + ttl
+                            try:
+                                with contextlib.closing(sqlite3.connect(store.db_path)) as blocker, blocker:
+                                    blocker.execute("BEGIN IMMEDIATE")
+                                    self.assertTrue(busy.wait(timeout=2.0))
+                                    remaining = lease_deadline - time.monotonic()
+                                    if remaining > 0:
+                                        time.sleep(remaining + 0.02)
+                                lease = store.get_lease(scope)
+                                if lease is not None:
+                                    expires_at = float(lease["heartbeat_at"]) + float(lease["ttl_sec"])
+                                    while time.time() <= expires_at:
+                                        time.sleep(0.01)
+                                store.acquire_lease(scope, "successor")
+                            finally:
+                                acquired.set()
                             store.put_task("one", tmp_path, {"task_id": "one", "value": "fresh"})
                             manager.save({"task_id": "one", "value": "stale"})
                             self.fail("stale write returned successfully")
