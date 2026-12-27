@@ -134,7 +134,8 @@ def _parse_git_diff_lines(repo: Path, base: str | None) -> dict[str, set[int]]:
         diff_range = f"{base}..HEAD"
 
     rc, out, _ = _run_cmd(
-        ["git", "-c", "core.quotePath=false", "diff", "--unified=0", diff_range, "--", "*.py"],
+        ["git", "-c", "core.quotePath=false", "diff", "--unified=0", "--src-prefix=a/", "--dst-prefix=b/",
+         "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--text", diff_range, "--", "*.py"],
         cwd=repo,
         truncate=False,
     )
@@ -143,26 +144,34 @@ def _parse_git_diff_lines(repo: Path, base: str | None) -> dict[str, set[int]]:
 
     changed: dict[str, set[int]] = {}
     current_file: str | None = None
-    # Git uses LF separators and can quote paths even with core.quotePath=false.
+    # Interpret file headers only before hunks, never inside added Python text.
+    in_hunk = False
     for raw_line in out.split("\n"):
-        if raw_line.startswith(("+++ b/", '+++ "b/')):
+        if raw_line.startswith("diff --git "):
+            current_file, in_hunk = None, False
+        elif not in_hunk and raw_line.startswith("+++ "):
             path = raw_line[4:].removesuffix("\t")
+            if path == "/dev/null":
+                current_file = None
+                continue
             if path.startswith('"') and path.endswith('"'):
-                escaped_path = path[1:-1].encode("utf-8")
-                decoded, _ = escape_decode(escaped_path)
+                decoded, _ = escape_decode(path[1:-1].encode("utf-8"))
                 raw_path = decoded if isinstance(decoded, bytes) else decoded.encode("utf-8")
                 path = raw_path.decode("utf-8", errors="replace")
+            if not path.startswith("b/") or not path.endswith(".py"):
+                raise GitDiffError(f"Unexpected diff destination: {path}")
             current_file = path[2:]
             changed.setdefault(current_file, set())
-        elif raw_line.startswith("+++ /dev/null"):
-            current_file = None
-        elif current_file and raw_line.startswith("@@ "):
+        elif raw_line.startswith("@@ "):
+            in_hunk = True
             m = HUNK_RE.match(raw_line)
             if not m:
-                continue
+                raise GitDiffError("Malformed diff hunk")
             start = int(m.group(1))
             count = int(m.group(2)) if m.group(2) is not None else 1
             if count > 0:
+                if not current_file:
+                    raise GitDiffError("Missing diff destination")
                 changed[current_file].update(range(start, start + count))
 
     return {k: v for k, v in changed.items() if v}
@@ -296,13 +305,14 @@ def collect_mutants_in_file(
         if target_lines is not None and s_line not in target_lines:
             continue
 
+        byte_col = len(raw_lines[s_line - 1][:s_col].encode("utf8"))  # // CHANGED AST columns are bytes.
         allowed = False
         if tok.string in COMPARE_TOKENS:
-            allowed = any(_pos_in_span(s_line, s_col, sp) for sp in compare_spans)
+            allowed = any(_pos_in_span(s_line, byte_col, sp) for sp in compare_spans)
         elif tok.string in BOOLOP_TOKENS:
-            allowed = any(_pos_in_span(s_line, s_col, sp) for sp in boolop_spans)
+            allowed = any(_pos_in_span(s_line, byte_col, sp) for sp in boolop_spans)
         elif tok.string in BOOLCONST_TOKENS:
-            allowed = any(_pos_in_span(s_line, s_col, sp) for sp in boolconst_spans)
+            allowed = any(_pos_in_span(s_line, byte_col, sp) for sp in boolconst_spans)
 
         if not allowed:
             continue
@@ -357,10 +367,11 @@ def _build_isolated_workspace(
     ws: Path,
     fixtures: list[str] | None = None,
     extra_targets: list[str] | None = None,
+    allow_untracked: bool = False,
 ) -> None:
     """Populate isolated workspace from Git tracked files + explicit fixtures only."""
     proc = subprocess.run(
-        ["git", "ls-files", "-z"],
+        ["git", "ls-files", "-z", *(["--cached", "--others", "--exclude-standard"] if allow_untracked else [])],
         cwd=str(repo),
         capture_output=True,
         check=False,
@@ -394,7 +405,7 @@ def _build_isolated_workspace(
 
 def _early_report(status: str, t0: float, *, baseline_passed: bool = False, kill_rate: float = 0.0, **extra: Any) -> dict[str, Any]:
     return {
-        "status": status, "baseline_passed": baseline_passed, "mutants_tested": 0, "killed": 0,
+        "status": "UNMEASURED", "reason": status, "risk_tier": "high", "baseline_passed": baseline_passed, "mutants_tested": 0, "killed": 0,
         "survived": 0, "timeouts": 0, "inconclusive": 0, "kill_rate": kill_rate,
         "survivors": [], "inconclusive_mutants": [], "elapsed_ms": int((time.monotonic() - t0) * 1000), **extra,
     }
@@ -410,6 +421,7 @@ def run_mutation_probe(
     timeout: int = 60,
     fixtures: list[str] | None = None,
     env: dict[str, str] | None = None,
+    allow_untracked: bool = False,
 ) -> dict[str, Any]:
     """Run diff-scoped mutation probe in an isolated temporary copy of repo."""
     t0 = time.monotonic()
@@ -421,7 +433,9 @@ def run_mutation_probe(
             targets = _parse_explicit_targets(repo, list(files or []), list(lines or []))
         else:
             diff_targets = _parse_git_diff_lines(repo, base)
-            targets = {k: v for k, v in diff_targets.items()}
+            # Test edits are checked by assertion preservation, never mutated as production code.
+            targets = {k: v for k, v in diff_targets.items()
+                       if not (Path(k).match("test_*.py") or Path(k).match("*_test.py") or "tests" in Path(k).parts)}
     except GitDiffError as exc:
         return _early_report("GIT_DIFF_FAILED", t0, error=str(exc))
     except TargetPathError as exc:
@@ -440,116 +454,169 @@ def run_mutation_probe(
     with tempfile.TemporaryDirectory(prefix="ped_mut_") as td:
         ws = Path(td) / "repo"
         try:
-            _build_isolated_workspace(repo, ws, fixtures=fixtures, extra_targets=list(targets.keys()))
+            _build_isolated_workspace(repo, ws, fixtures=fixtures, extra_targets=list(targets.keys()), allow_untracked=allow_untracked)
         except WorkspaceIsolationError as exc:
             return _early_report("WORKSPACE_ISOLATION_FAILED", t0, error=str(exc))
         except TargetPathError as exc:
             return _early_report("INVALID_TARGET_PATH", t0, error=str(exc))
-        ws_resolved = ws.resolve()
-
-        # Verify containment of all selected mutant targets before running or writing.
-        try:
-            for mutant in selected_mutants:
-                _assert_contained_write_target(ws_resolved, mutant.file)
-        except WorkspaceIsolationError as exc:
-            return _early_report("WORKSPACE_ISOLATION_FAILED", t0, error=str(exc))
-        except TargetPathError as exc:
-            return _early_report("SYMLINK_ESCAPE_BLOCKED", t0, error=str(exc))
-
-        # 1. Baseline sanity check on unmutated isolated copy.
-        base_rc, base_out, base_timed_out = _run_cmd(formatted_cmd, cwd=ws, timeout=timeout, shell=True, env=env)
-        if base_timed_out:
-            return _early_report("INCONCLUSIVE", t0, baseline_exit_code=base_rc, baseline_output=base_out, timeouts=1, inconclusive=1)
-        if base_rc != 0:
-            return _early_report("BASELINE_FAILED", t0, baseline_exit_code=base_rc, baseline_output=base_out)
-
-        # 2. Explicit no-op if zero mutable operators exist in the targeted diff.
         if not selected_mutants:
-            return _early_report("NO_MUTANTS_IN_DIFF", t0, baseline_passed=True, kill_rate=1.0)
+            if all_mutants:
+                return _early_report("zero_budget", t0)
+            return {**_early_report("no_mutants", t0),
+                    "status": "NO_MUTANTS_IN_DIFF", "risk_tier": None}
+        return _measure(ws.resolve(), selected_mutants, formatted_cmd, timeout, env, t0)
 
-        # 3. Apply and test each mutant one at a time, restoring immediately after.
-        killed = 0
-        timeouts = 0
-        survivors: list[dict[str, Any]] = []
-        inconclusive: list[dict[str, Any]] = []
-        original_cache: dict[str, str] = {}
 
-        for mutant in selected_mutants:
-            ws_file = _assert_contained_write_target(ws_resolved, mutant.file)
-            if mutant.file not in original_cache:
-                original_cache[mutant.file] = ws_file.read_text(encoding="utf-8")
-            orig_src = original_cache[mutant.file]
-            mutated_src = (
-                orig_src[: mutant.start_char]
-                + mutant.mutated
-                + orig_src[mutant.end_char :]
-            )
-            infra_err = ""
-            try:
-                ws_file.write_text(mutated_src, encoding="utf-8")
-                rc, out_txt, timed_out = _run_cmd(
-                    formatted_cmd, cwd=ws, timeout=timeout, shell=True, env=env
-                )
-            except (OSError, subprocess.SubprocessError) as exc:
-                rc, out_txt, timed_out = 1, str(exc), False
-                infra_err = str(exc)
-            finally:
-                ws_file.write_text(orig_src, encoding="utf-8")
+# Let unittest parse the original command and load its suite in every process.
+_SUITE = """
+import json, sys, unittest
+from pathlib import Path
+wanted = set(json.loads(sys.argv.pop(1)))
+seen = set()
+def select(suite):
+    if type(suite) is not unittest.TestSuite:
+        raise ValueError("unsupported custom suite")
+    selected = unittest.TestSuite()
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            selected.addTest(select(test))
+            continue
+        module = type(test).__module__
+        path = Path(sys.modules[module].__file__).resolve().relative_to(Path.cwd().resolve())
+        name = ".".join(path.with_suffix("").parts).removesuffix(".__init__")
+        ident = name + test.id()[len(module):]
+        if not test.id().startswith(module + ".") or ident in seen:
+            raise ValueError("ambiguous test ID")
+        seen.add(ident)
+        if ident in wanted:
+            selected.addTest(test)
+    return selected
+class Program(unittest.main):
+    def runTests(self):
+        if self.testLoader.errors:
+            raise ValueError(self.testLoader.errors)
+        self.test = select(self.test)
+        if not wanted:
+            print(json.dumps(sorted(seen)))
+            return
+        if not wanted <= seen:
+            raise ValueError("test selection changed")
+        super().runTests()
+Program(module=None)
+"""
 
-            if timed_out or infra_err:
-                if timed_out:
-                    timeouts += 1
-                inconclusive.append(
-                    {
-                        "file": mutant.file,
-                        "line": mutant.line,
-                        "original": mutant.original,
-                        "mutated": mutant.mutated,
-                        "reason": "timeout" if timed_out else "infra_error",
-                        "detail": out_txt,
-                    }
-                )
-            elif rc != 0:
-                killed += 1
-            else:
-                survivors.append(
-                    {
-                        "file": mutant.file,
-                        "line": mutant.line,
-                        "original": mutant.original,
-                        "mutated": mutant.mutated,
-                        "context": mutant.line_text,
-                        "fix_hint": (
-                            f"Add or strengthen a test covering {mutant.file}:{mutant.line} "
-                            f"({mutant.original} vs {mutant.mutated})."
-                        ),
-                    }
-                )
 
-        tested = len(selected_mutants)
-        survived_count = len(survivors)
-        inconclusive_count = len(inconclusive)
-        kill_rate = round(killed / tested, 4) if tested > 0 else 1.0
-        if inconclusive_count > 0 or timeouts > 0:
-            status = "INCONCLUSIVE"
-        elif survived_count == 0:
-            status = "PASS"
+def _suite_command(ws: Path, test_cmd: str) -> tuple[str, ...]:
+    from riglock.policy.env import parse_command_argv
+    args = parse_command_argv(test_cmd)
+    if "-m" not in args:
+        return ()
+    i = args.index("-m")
+    if not i or args[i:i+2] != ["-m", "unittest"] or any(a not in ("-B", "-O", "-OO") for a in args[1:i]):
+        return ()
+    options = args[i+2:]
+    skip_next = False
+    for index, option in enumerate(options):
+        if skip_next:
+            skip_next = False
+            continue
+        if option in ("-p", "--pattern"):
+            if index + 1 == len(options):
+                return ()
+            skip_next = True
+        elif option in ("-s", "--start-directory", "-t", "--top-level-directory"):
+            if index + 1 == len(options) or not (ws / options[index+1]).resolve().is_relative_to(ws):
+                return ()
+            skip_next = True
+        elif option.startswith("-") and option not in ("-v", "--verbose", "-q", "--quiet", "-f", "--failfast"):
+            return ()
+        elif not (ws / option).resolve().is_relative_to(ws):
+            return ()
+    return (*args[:i], "-B", "-c", _SUITE, *options)
+
+
+def _selection(command: tuple[str, ...]) -> str:
+    index = command.index(_SUITE)
+    original = subprocess.list2cmdline([*command[:index-1], "-m", "unittest", *command[index+2:]])
+    return f"{original} [selected {command[index+1]}]"
+
+
+def _suite_run(command: tuple[str, ...], ws: Path, timeout: int,
+               env: dict[str, str] | None) -> tuple[int, str, bool]:
+    try:
+        return _run_cmd(list(command), cwd=ws, timeout=timeout, env=env, truncate=False)
+    except OSError as exc:
+        return 1, str(exc), False
+
+
+def _measure(ws: Path, mutants: list[Mutant], test_cmd: str, timeout: int,
+             env: dict[str, str] | None, t0: float) -> dict[str, Any]:
+    from riglock.harnesses.symbol_graph import test_closure, testmap
+    graph = testmap(ws)
+    commands: dict[tuple[str, int], tuple[str, ...]] = {}
+    runner = _suite_command(ws, test_cmd)
+    if not runner:
+        return _early_report("no_selector", t0)
+    boundary = runner.index(_SUITE) + 1
+    rc, output, expired = _suite_run((*runner[:boundary], "[]", *runner[boundary:]), ws, timeout, env)
+    if expired or rc:
+        return _early_report("timeout" if expired else "baseline_invalid", t0, timeouts=int(expired))
+    try:
+        discovered = set(json.loads(output))
+    except (ValueError, TypeError):
+        return _early_report("no_selector", t0)
+    for candidate in mutants:
+        try:
+            _assert_contained_write_target(ws, candidate.file)
+        except (WorkspaceIsolationError, TargetPathError) as exc:
+            return _early_report("SYMLINK_ESCAPE_BLOCKED", t0, error=str(exc))
+        names = [n for n in test_closure(graph, candidate.file, candidate.line) if n in discovered]
+        if not names:
+            return _early_report("no_selector", t0, file=candidate.file, line=candidate.line)
+        commands[candidate.file, candidate.line] = (*runner[:boundary], json.dumps(names), *runner[boundary:])
+    for command in sorted(set(commands.values())):
+        rc, output, expired = _suite_run(command, ws, timeout, env)
+        if expired or rc or not re.search(r"Ran [1-9]\d* tests?", output) or "skipped=" in output:
+            return _early_report("timeout" if expired else "baseline_invalid", t0,
+                                 baseline_output=output, test_command=_selection(command), timeouts=int(expired))
+    return _probe_results(ws, mutants, commands, timeout, env, t0)
+
+
+def _probe_results(ws: Path, mutants: list[Mutant], commands: dict[tuple[str, int], tuple[str, ...]],
+                   timeout: int, env: dict[str, str] | None, t0: float) -> dict[str, Any]:
+    killed = timeouts = 0
+    survivors: list[dict[str, Any]] = []
+    inconclusive: list[dict[str, Any]] = []
+    for m in mutants:
+        path = _assert_contained_write_target(ws, m.file)
+        original = path.read_text(encoding="utf-8")
+        command = commands[m.file, m.line]
+        item = dict(file=m.file, line=m.line, column=m.col, original=m.original,
+                    mutated=m.mutated, context=m.line_text, test_command=_selection(command))
+        try:
+            path.write_text(original[:m.start_char] + m.mutated + original[m.end_char:], encoding="utf-8", newline="\n")
+            rc, output, expired = _suite_run(command, ws, timeout, env)
+        except (OSError, subprocess.SubprocessError) as exc:
+            rc, output, expired = 1, str(exc), False
+        finally:
+            path.write_text(original, encoding="utf-8", newline="\n")
+        if expired or not re.search(r"Ran [1-9]\d* tests?", output) or "skipped=" in output or "errors=" in output:
+            timeouts += int(expired)
+            inconclusive.append({**item, "reason": "timeout" if expired else "infra_error", "detail": output})
+        elif rc == 1 and re.search(r"FAILED \(failures=[1-9]\d*", output):
+            killed += 1
+        elif rc != 0:
+            inconclusive.append({**item, "reason": "infra_error", "detail": output})
         else:
-            status = "SURVIVORS_FOUND"
-
-        return {
-            "status": status,
-            "baseline_passed": True,
-            "mutants_tested": tested,
-            "killed": killed,
-            "survived": survived_count,
-            "timeouts": timeouts,
-            "inconclusive": inconclusive_count,
-            "kill_rate": kill_rate,
-            "survivors": survivors,
-            "inconclusive_mutants": inconclusive,
-            "elapsed_ms": int((time.monotonic() - t0) * 1000),
-        }
+            survivors.append({**item, "fix_hint": f"Add a test distinguishing {m.original} from {m.mutated}."})
+    status = "UNMEASURED" if inconclusive else "FAIL" if survivors else "PASS"
+    return {
+        "status": status, "risk_tier": "high" if inconclusive else None,
+        "baseline_passed": True, "mutants_tested": len(mutants), "killed": killed,
+        "survived": len(survivors), "timeouts": timeouts, "inconclusive": len(inconclusive),
+        "kill_rate": round(killed / len(mutants), 4), "survivors": survivors,
+        "inconclusive_mutants": inconclusive, "elapsed_ms": int((time.monotonic() - t0) * 1000),
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -563,6 +630,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--test-cmd", required=True, help="Test command to run in isolated copy")
     ap.add_argument("--max-mutants", type=int, default=8, help="Max mutants to test (default: 8)")
     ap.add_argument("--timeout", type=int, default=60, help="Per-run timeout in seconds")
+    ap.add_argument("--allow-untracked", action="store_true")
     ap.add_argument("--fixture", action="append", default=[], help="Extra untracked fixture path to include in isolated copy")
     args = ap.parse_args(argv)
 
@@ -579,12 +647,12 @@ def main(argv: list[str] | None = None) -> int:
         lines=args.lines,
         max_mutants=args.max_mutants,
         timeout=args.timeout,
-        fixtures=args.fixture,
+        fixtures=args.fixture, allow_untracked=args.allow_untracked,
     )
     # Preserve non-ASCII paths in JSON on legacy stdout encodings.
     print(json.dumps(report, indent=2))
     ok = (
-        report["baseline_passed"]
+        (report["baseline_passed"] or report["status"] == "NO_MUTANTS_IN_DIFF")
         and len(report["survivors"]) == 0
         and report.get("timeouts", 0) == 0
         and report.get("inconclusive", 0) == 0

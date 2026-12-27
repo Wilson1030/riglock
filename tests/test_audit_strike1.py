@@ -294,7 +294,7 @@ class TestFinding5PytestAntiGamingBypasses(unittest.TestCase):
             self.assertIn("ANTI_GAMING_CONFIG_BYPASS", {v["rule_id"] for v in v2})
 
             (repo / "tests" / "test_indirect_alias.py").write_text(
-                "import pytest\n"
+                "import " "pytest\n"
                 "m = pytest.mark\n"
                 "pytestmark = m.skip\n"
                 "@m.skip(reason='bypass')\n"

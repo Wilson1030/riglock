@@ -547,12 +547,10 @@ def _render_immutable_prefix(contract: dict[str, Any] | None) -> str:
     feature in the same confirmed snapshot.
     """
     lines: list[str] = [
-        f"{IMMUTABLE_PREFIX_MARKER} (identical across every feature in this snapshot; do not edit)",
+        IMMUTABLE_PREFIX_MARKER,  # // CHANGED
         "",
         "## Skeleton Constraints",
-        "- Skeleton files and locked public interfaces are immutable during the task.",
-        "- Edit only the Allowed Owned Files listed for this feature; never modify hash-locked acceptance tests.",
-        "- Do not weaken, skip, or delete assertions; acceptance commands must stay RED until implemented, then GREEN.",
+        "- Edit owned files only. Preserve locked interfaces and tests.",
     ]
     skeleton = (contract or {}).get("skeleton") or {}
     if isinstance(skeleton, dict) and skeleton:
@@ -588,10 +586,8 @@ def _render_part4(state: dict[str, Any]) -> str:
         verifier_rule = "`fast` risk may use Oracle-Direct merge once all gate checks pass with no protected edits."
     return "\n".join([
         "## Part 4: Verification & Exit Contract",
-        "- Keep edits strictly inside the locked paths and commit changes on the task branch.",
-        "- Ensure the worktree is clean before running `riglock task gate`.",
+        "- Never read or write outside the worktree or bypass gates. Run acceptance RED before implementation, then GREEN. Commit and run `riglock task gate`.",
         f"- {verifier_rule}",
-        "- Do not bypass gates, weaken tests, or read/modify files outside the worktree.",
     ])
 
 
@@ -758,9 +754,9 @@ def _render_verify_part4(state: dict[str, Any]) -> str:
     return "\n".join([
         "## Part 4: Cold-Start Verification Contract",
         f"- **Risk Tier**: `{risk}`",
-        "- Operate read-only against the exact target diff and locked contract; do not edit code.",
-        "- Verify behavior independently against the locked acceptance commands and hash-locked spec tests.",
-        "- Reject any unverified claim, weakened assertion, or copied verdict artifact.",
+        "- Read-only. Never read outside the worktree or bypass gates. Review the exact diff and locked contract.",
+        "- Independently verify locked acceptance commands and hash-locked tests.",
+        "- Reject unverified claims, weakened assertions and copied verdicts.",
     ])
 
 

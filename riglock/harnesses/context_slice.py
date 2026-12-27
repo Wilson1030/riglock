@@ -294,16 +294,10 @@ def validate_feature_map(repo: Path, *, strict: bool = False) -> list[dict[str, 
 
 
 def _walk_python_files(repo: Path) -> list[tuple[str, Path]]:
-    results: list[tuple[str, Path]] = []
-    root_resolved = repo.resolve()
-    for root, dirnames, filenames in os.walk(root_resolved):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not getattr(os.path, "isjunction", lambda _: False)(Path(root) / d))
-        for fname in sorted(filenames):
-            if fname.endswith(".py") and not (Path(root) / fname).is_symlink():
-                fpath = Path(root) / fname
-                results.append((fpath.relative_to(root_resolved).as_posix(), fpath))
-    results.sort(key=lambda item: item[0])
-    return results
+    from riglock.harnesses.symbol_graph import _sources  # // CHANGED
+    root = repo.resolve()
+    return [(p.relative_to(root).as_posix(), p) for p in _sources(root) if p.suffix == ".py"]
+
 
 
 def _extract_symbol_source(file_path: Path, symbol: str, cache: dict[Path, tuple[list[str], ast.Module | SyntaxError]] | None = None) -> str:
@@ -352,41 +346,37 @@ def find_reverse_callers(repo: Path, owned_files: list[str], cache: dict[Path, t
     """Scan repo .py files via AST for imports and call sites referencing owned_files symbols."""
     owned_set = {_norm(f) for f in owned_files}
     cache = {} if cache is None else cache
-    symbols, mod_stems = _collect_defined_symbols(repo, owned_files, cache)
-    if not symbols and not mod_stems:
-        return []
+    from riglock.harnesses import symbol_graph as graph  # // CHANGED
     hits: list[str] = []
-    for rel, fpath in _walk_python_files(repo):
-        if rel in owned_set:
-            continue
-        # each external file is visited once. Retain only reusable target ASTs.
-        if fpath in cache:
-            _, tree = cache[fpath]
-        else:
-            try:
-                tree = ast.parse(fpath.read_text(encoding="utf-8", errors="replace"), filename=rel)
-            except SyntaxError:
+    scripts = {f for f in owned_set if f.endswith((".js", ".ts", ".jsx", ".tsx"))}
+    if scripts:
+        hits.extend(f"{e['source']} (file {e['target']})" for e in graph.script_edges(repo, scripts))
+    targets: set[str] = set()
+    for rel in sorted(owned_set):
+        if rel.endswith(".py") and _project_file(repo, rel).is_file():
+            _, parsed = _parsed_python(_project_file(repo, rel), cache)
+            if isinstance(parsed, ast.Module):
+                targets.update(graph.bindings(rel, parsed).defs)
+    modules = {graph.module(f) for f in owned_set if f.endswith(".py")}
+    if modules:
+        for rel, path in _walk_python_files(repo):
+            if rel in owned_set:
                 continue
-        if isinstance(tree, SyntaxError):
-            continue
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name in mod_stems or alias.name.rsplit(".", 1)[-1] in mod_stems:
-                        hits.append(f"{rel}:{node.lineno} (import {alias.name})")
-            elif isinstance(node, ast.ImportFrom):
-                mod = node.module or ""
-                if mod in mod_stems or mod.rsplit(".", 1)[-1] in mod_stems:
+            try:
+                tree = ast.parse(path.read_bytes(), filename=rel)
+            except (SyntaxError, ValueError):
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and not node.level and node.module in modules:
                     names = ", ".join(a.name for a in node.names)
-                    hits.append(f"{rel}:{node.lineno} (from {mod} import {names})")
-            elif isinstance(node, ast.Call):
-                cname = None
-                if isinstance(node.func, ast.Name):
-                    cname = node.func.id
-                elif isinstance(node.func, ast.Attribute):
-                    cname = node.func.attr
-                if cname and cname in symbols:
-                    hits.append(f"{rel}:{node.lineno} (call {cname})")
+                    hits.append(f"{rel}:{node.lineno} (from {node.module} import {names})")
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name in modules:
+                            hits.append(f"{rel}:{node.lineno} (import {alias.name})")
+            for _, target, line in graph.bindings(rel, tree).edges:
+                if target in targets:
+                    hits.append(f"{rel}:{line} (call {target.split('.')[-1]})")
     return sorted(set(hits))
 
 
