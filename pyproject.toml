@@ -10,11 +10,9 @@ ignore = ["E501"]
 
 [tool.mypy]
 python_version = "3.12"
-files = ["riglock"]
-exclude = ["(?:^|/)tests/", "(?:^|/)scripts/", "(?:^|/)node_modules/", "(?:^|/)dist/"]
+files = ["."]
+explicit_package_bases = true
 strict = true
-# JSON payloads are deliberately bare dict/list; strictness stays on everywhere else.
-disallow_any_generics = false
 warn_unused_ignores = true
 no_implicit_reexport = true
 show_error_codes = true

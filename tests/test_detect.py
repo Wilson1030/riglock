@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from typing import Any
 import json
 import os
 import unittest
@@ -27,7 +28,7 @@ class _PresenceOnlyEnv(Mapping[str, str]):
     def __getitem__(self, key: str) -> str:
         raise AssertionError(f"Secret value read attempted for {key!r}")
 
-    def get(self, key: str, default: str | None = None) -> str | None:
+    def get(self, key: str, default: object = None) -> str:
         raise AssertionError(f"Secret value .get() attempted for {key!r}")
 
     def __iter__(self) -> Iterator[str]:
@@ -93,7 +94,7 @@ class TestDetect(unittest.TestCase):
 
             captured_env: dict[str, str] = {}
 
-            def _fake_run(*args, **kwargs):
+            def _fake_run(*args: Any, **kwargs: Any) -> Any:
                 captured_env.update(kwargs.get("env") or {})
                 class _Proc:
                     returncode = 0

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from typing import Any
 import json
 import os
 import subprocess
@@ -33,7 +34,7 @@ def _git(cwd: Path, *args: str) -> str:
     return proc.stdout.strip()
 
 
-def _init_repo(tmp: Path, *, verify_commands: list[dict] | None = None) -> tuple[Path, str]:
+def _init_repo(tmp: Path, *, verify_commands: list[dict[str, Any]] | None = None) -> tuple[Path, str]:
     repo = tmp / "repo"
     repo.mkdir(parents=True, exist_ok=True)
     _git(repo, "init", "-b", "main")

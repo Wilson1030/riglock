@@ -4,13 +4,14 @@
 # All Git repositories, source fixtures and evidence stay under caller-owned temporary roots.
 from __future__ import annotations
 
+from typing import Any
 import hashlib
 import json
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
+from argparse import Namespace
 from unittest.mock import patch
 
 from riglock.harnesses import git_gate, mutation_probe
@@ -23,7 +24,7 @@ def _git(repo: Path, *args: str) -> str:
     return proc.stdout.strip()
 
 
-def _repo(root: Path, source: str = "changed\n") -> tuple[Path, dict]:
+def _repo(root: Path, source: str = "changed\n") -> tuple[Path, dict[str, Any]]:
     repo = root / "repo"
     repo.mkdir(parents=True)
     _git(repo, "init", "-b", "main")
@@ -49,8 +50,9 @@ def _repo(root: Path, source: str = "changed\n") -> tuple[Path, dict]:
     return repo, summary
 
 
-def _brief_summary(text: str) -> dict:
-    return json.loads(text.split("```json\n", 1)[1].split("\n```", 1)[0])
+def _brief_summary(text: str) -> dict[str, Any]:
+    payload: dict[str, Any] = json.loads(text.split("```json\n", 1)[1].split("\n```", 1)[0])
+    return payload
 
 
 def brief_ingestion_fixture(root: Path) -> dict[str, str]:
@@ -151,7 +153,7 @@ class BriefEfficiencyTests(unittest.TestCase):
             repo, summary = _repo(Path(td))
             summary_path = Path(td) / "summary.json"
             summary_path.write_text(json.dumps(summary))
-            args = SimpleNamespace(max_diff_lines=5)
+            args = Namespace(max_diff_lines=5)
             for task, risk, oracle, mode in (("high", "high", True, "fast"), ("failed", "standard", False, "standard")):
                 git_gate._maybe_write_audit_brief(args, repo, repo, task, summary_path, risk, oracle, mode)
                 self.assertTrue((git_gate.task_paths(repo, task)["active"] / "AUDIT_INDEX.md").is_file())
@@ -163,7 +165,7 @@ class BriefEfficiencyTests(unittest.TestCase):
             repo, summary = _repo(Path(td))
             paths = git_gate.task_paths(repo, "failure")
             paths["active"].mkdir(parents=True)
-            args = SimpleNamespace(task="failure", requested_mode="standard", allowed_paths="other.txt", max_diff_lines=5)
+            args = Namespace(task="failure", requested_mode="standard", allowed_paths="other.txt", max_diff_lines=5)
             decision = git_gate.classify(repo, {})
             totals = git_gate._numstat_totals(repo, summary["main_sha"] + ".." + summary["head_sha"])
             patch_text = _git(repo, "diff", "--unified=0", "main..HEAD")
@@ -185,7 +187,7 @@ class BriefEfficiencyTests(unittest.TestCase):
             summary["head_sha"] = _git(repo, "rev-parse", "HEAD")
             paths = git_gate.task_paths(repo, "mutation")
             paths["active"].mkdir(parents=True)
-            args = SimpleNamespace(task="mutation", timeout=60, max_mutants=1, max_diff_lines=5)
+            args = Namespace(task="mutation", timeout=60, max_mutants=1, max_diff_lines=5)
             probe = {"status": "SURVIVORS_FOUND", "survivors": [{"file": "source.py", "line": 2,
                      "original": ">=", "mutated": ">", "context": "boundary"}], "mutants_tested": 1}
             with patch.object(mutation_probe, "run_mutation_probe", return_value=probe):
@@ -207,7 +209,7 @@ class BriefEfficiencyTests(unittest.TestCase):
             summary["head_sha"] = _git(repo, "rev-parse", "HEAD")
             paths = git_gate.task_paths(repo, "reads")
             paths["active"].mkdir(parents=True)
-            args = SimpleNamespace(task="reads", requested_mode="standard", allowed_paths="source.txt,source.py", timeout=60)
+            args = Namespace(task="reads", requested_mode="standard", allowed_paths="source.txt,source.py", timeout=60)
             base, head = summary["main_sha"], summary["head_sha"]
             with patch.object(git_gate, "git", wraps=git_gate.git) as calls:
                 policy, commands, totals, text, decision = git_gate._gate_read_inputs(repo, repo, base, head)

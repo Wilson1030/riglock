@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from typing import Any
 import json
 import os
 import shutil
@@ -177,7 +178,7 @@ class Phase3IntegrationTests(unittest.TestCase):
         name: str = "repo",
         *,
         verify_cmd: str | None = None,
-        feature_map: dict | None = None,
+        feature_map: dict[str, Any] | None = None,
         providers: list[str] | None = None,
     ) -> Path:
         repo = self.base / name

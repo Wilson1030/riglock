@@ -1,4 +1,5 @@
 # Task-local provider goldens and conservative model-attribution cases.
+from typing import Any
 import contextlib  #
 import io  #
 import json
@@ -10,19 +11,19 @@ from unittest.mock import patch
 from riglock.harnesses import token_accountant as accountant
 
 
-def _jsonl(path: Path, rows: list) -> Path:
+def _jsonl(path: Path, rows: list[Any]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
     return path
 
 
-def _codex(path: Path, model: str, tokens: int, cache: int, output: int) -> Path:
+def _codex(path: Path, model: str, tokens: int, cache: int, output: int | float) -> Path:
     return _jsonl(path, [{"type": "turn_context", "payload": {"model": model}},
         {"type": "event_msg", "payload": {"type": "token_count", "info": {
             "total_token_usage": {"input_tokens": tokens, "cached_input_tokens": cache, "output_tokens": output}}}}])
 
 
-def _grok(root: Path, models: list[str], session: dict | None = None) -> Path:
+def _grok(root: Path, models: list[str], session: dict[str, Any] | None = None) -> Path:
     _jsonl(root / "chat_history.jsonl", [{"model_id": model} for model in models])
     path = root / "usage.json"
     payload = {"global": {"inputTokens": 999999}, "session": session if session is not None else {
@@ -58,7 +59,7 @@ class ModelUsageTests(unittest.TestCase):
     def test_pi_model_input_excludes_cache_and_missing_field_stays_null(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "pi.jsonl"
-            rows = [{"message": {"model": "exact-model", "provider": "provider-name", "usage": {
+            rows: list[dict[str, Any]] = [{"message": {"model": "exact-model", "provider": "provider-name", "usage": {
                 "input": 50, "output": 5, "cacheRead": 20}}},
                 {"message": {"model": "exact-model", "provider": "provider-name", "usage": {
                     "input": 60, "output": 6, "cacheRead": 25}}}]
@@ -178,7 +179,7 @@ class ModelUsageTests(unittest.TestCase):
             self.assertFalse(result["per_model_complete"])
 
     # Large transcripts must stream rather than allocate the entire file.
-    def test_directory_is_not_an_attributed_session_file(self):
+    def test_directory_is_not_an_attributed_session_file(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             log = _codex(root / "rollout-sample.jsonl", "model", 12, 3, 5)

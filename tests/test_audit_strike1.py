@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import io
 import json
@@ -365,7 +366,7 @@ class TestFinding7And8RiskAndExitCode(unittest.TestCase):
             repo = Path(td) / "repo"
             _init_repo(repo)
 
-            class Args:
+            class Args(argparse.Namespace):
                 feature = ""
                 risk_tier = "fast"
 

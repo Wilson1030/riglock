@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from typing import Any
 import contextlib
 import hashlib
 import io
@@ -62,7 +63,7 @@ def _test_source(pkg: str, func: str, happy: tuple[str, str], edge: tuple[str, s
     )
 
 
-FEATURE_DEFS: dict[str, dict] = {
+FEATURE_DEFS: dict[str, dict[str, Any]] = {
     "add": {
         "pkg": "addmod", "func": "add", "params": "a: int, b: int", "ret": "int",
         "rel": "src/python_lib/addmod.py",
@@ -87,7 +88,7 @@ def _build_repo(
     *,
     prereqs: dict[str, list[str]] | None = None,
     owned: dict[str, list[str]] | None = None,
-    tiers: dict[str, dict] | None = None,
+    tiers: dict[str, dict[str, Any]] | None = None,
     confirm: bool = True,
 ) -> Path:
     """Create a confirmed python-lib-style contract repo for queue tests."""
@@ -96,7 +97,7 @@ def _build_repo(
     created = skeleton.init_skeleton(repo)
     assert created["status"] == "ok", created
     skeleton_defaults: dict[str, str] = {}
-    features: dict[str, dict] = {}
+    features: dict[str, dict[str, Any]] = {}
     prereqs = prereqs or {}
     owned = owned or {}
     for fid in feature_ids:
@@ -172,11 +173,11 @@ def _build_repo(
     return repo
 
 
-def _impl_writer(table: dict[tuple[str, int], str]):
+def _impl_writer(table: dict[tuple[str, int], str]) -> Any:
     """Deterministic mock worker: writes a per-(feature, shot) implementation body."""
-    calls: list[dict] = []
+    calls: list[dict[str, Any]] = []
 
-    def execute(context: dict) -> dict:
+    def execute(context: dict[str, Any]) -> dict[str, Any]:
         calls.append(dict(context))
         fid = str(context.get("feature") or "")
         shot = int(context.get("shot") or 1)
@@ -254,8 +255,10 @@ class TestBoundaryCrashProbe(unittest.TestCase):
 
     def test_boundary_table_is_deterministic_per_type(self) -> None:
         desc_str = boundary.describe_signature("def f(text: str, count: int, flag: bool) -> str")
+        assert desc_str is not None
         self.assertEqual(desc_str["kinds"], ["str", "int", "bool"])
         desc_col = boundary.describe_signature("def g(items: list, mapping: dict, tags: set) -> int")
+        assert desc_col is not None
         self.assertEqual(desc_col["kinds"], ["list", "dict", "set"])
         driver = boundary._DRIVER
         for value in ('"../etc/passwd"', "a\\r\\nb", "10 ** 9", "[[]]", "{}", "set()", "False", "True"):
@@ -495,14 +498,14 @@ class TestQueueClosedLoop(unittest.TestCase):
             self.assertEqual(report["status"], "fail")
             self.assertEqual(report["delivery"], "refused")
 
-    def test_baseline_error_and_missing_tier_do_not_touch_files(self):
+    def test_baseline_error_and_missing_tier_do_not_touch_files(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = _build_repo(Path(td), ["add"])
             target = (repo / FEATURE_DEFS["add"]["rel"]).resolve()
             before = target.read_bytes()
             read = Path.read_bytes
 
-            def denied(path):
+            def denied(path: Any) -> Any:
                 if path.resolve() == target:
                     raise PermissionError("denied")
                 return read(path)
@@ -516,7 +519,7 @@ class TestQueueClosedLoop(unittest.TestCase):
                 self.assertEqual(cli.main(["queue", "run", "--repo", str(repo), "--json"]), 1)
             self.assertEqual(json.loads(buf.getvalue())["features"]["add"]["rolled_back"], [])
 
-    def test_partial_delivery_and_restore_failure(self):
+    def test_partial_delivery_and_restore_failure(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = _build_repo(Path(td), ["add", "sub"])
             manifest = repo / "manifest.json"
@@ -594,7 +597,7 @@ class TestQueueClosedLoop(unittest.TestCase):
             self.assertEqual(report["features"]["p1"]["status"], "incomplete")
             self.assertEqual(report["features"]["p2"]["status"], "incomplete")
 
-    def test_dirty_index_refused_before_executor_and_finalization(self):
+    def test_dirty_index_refused_before_executor_and_finalization(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = _build_repo(Path(td), ["add"])
             executor = _impl_writer({("add", 1): "return a + b"})
@@ -609,7 +612,7 @@ class TestQueueClosedLoop(unittest.TestCase):
             self.assertEqual(executor.calls, [])
             self.assertEqual((index.read_bytes(), _git(repo, "rev-parse", "HEAD")), before)
 
-    def test_status_rejects_legacy_incomplete_ready_reports(self):
+    def test_status_rejects_legacy_incomplete_ready_reports(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / queue.QUEUE_STATE_REL
             path.parent.mkdir()
@@ -624,7 +627,7 @@ class TestQueueClosedLoop(unittest.TestCase):
                 self.assertEqual(report["proven"], proven)
                 self.assertEqual(json.loads(path.read_text(encoding="utf-8")), data)
 
-    def test_index_probe_errors_prevent_calls(self):
+    def test_index_probe_errors_prevent_calls(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = _build_repo(Path(td), ["add"])
             executor = _impl_writer({("add", 1): "return a + b"})
@@ -635,7 +638,7 @@ class TestQueueClosedLoop(unittest.TestCase):
             self.assertEqual(report["code"], "INDEX_NOT_CLEAN")
             self.assertIn("bad index", report["error"])
 
-    def test_shared_owned_path_keeps_proven_bytes(self):
+    def test_shared_owned_path_keeps_proven_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = _build_repo(Path(td), ["add", "sub"], prereqs={"sub": ["add"]})
             snap = repo / ".project/SNAPSHOT.json"
@@ -646,7 +649,7 @@ class TestQueueClosedLoop(unittest.TestCase):
             snap.write_text(json.dumps(data), encoding="utf-8")
             implement = _impl_writer({("add", 1): "return a + b"})
 
-            def execute(ctx):
+            def execute(ctx: Any) -> Any:
                 if ctx["feature"] == "sub":
                     (repo / rel).write_bytes(b"bad")
                     return {"ok": False}
@@ -657,7 +660,7 @@ class TestQueueClosedLoop(unittest.TestCase):
             self.assertEqual((report["proven"], report["delivery"]), (["add"], "partial"))
             self.assertIn("return a + b", _git(repo, "show", f"HEAD:{rel}"))
 
-    def test_cli_ready_and_noop(self):
+    def test_cli_ready_and_noop(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = _build_repo(Path(td), ["add"])
             executor = _impl_writer({("add", 1): "return a + b"})
@@ -669,7 +672,7 @@ class TestQueueClosedLoop(unittest.TestCase):
                 self.assertEqual((rc, report["delivery"], report["finalization"]["merge"]["status"]),
                                  (0, "ready", expected))
 
-    def test_rollback_empty_and_absent(self):
+    def test_rollback_empty_and_absent(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = _build_repo(Path(td), ["add", "sub"])
             empty, absent = (repo / FEATURE_DEFS[f]["rel"] for f in ("add", "sub"))
@@ -763,14 +766,14 @@ class TestQueueClosedLoop(unittest.TestCase):
             snap.write_text(json.dumps(data), encoding="utf-8")
             implement = _impl_writer({("add", 1): "return a + b"})
 
-            def execute(ctx):
+            def execute(ctx: Any) -> Any:
                 (repo / created_rel).write_text("VALUE = 1\n", encoding="utf-8")
                 return implement(ctx)
 
             runner = queue.QueueRunner(repo, manifest_path=repo / "manifest.json", executor=execute, goal="optional owned")
             orig_commit_only = runner._commit_only
 
-            def stage_unrelated_then_commit(paths, additions, merge):
+            def stage_unrelated_then_commit(paths: Any, additions: Any, merge: Any) -> Any:
                 (repo / "unrelated.txt").write_text("keep staged\n", encoding="utf-8")
                 _git(repo, "add", "unrelated.txt")
                 return orig_commit_only(paths, additions, merge)
@@ -803,7 +806,7 @@ class TestQueueClosedLoop(unittest.TestCase):
             snap.write_text(json.dumps(data), encoding="utf-8")
             implement = _impl_writer({("add", 1): "return a + b"})
 
-            def execute(ctx):
+            def execute(ctx: Any) -> Any:
                 (repo / obsolete_rel).unlink()
                 return implement(ctx)
 

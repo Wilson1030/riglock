@@ -128,7 +128,7 @@ def resolve_venv_python(repo: Path) -> Path:
     return Path(sys.executable)
 
 
-def make_violation(rule_id: str, file: str, line: int, reason: str, fix_hint: str) -> dict:
+def make_violation(rule_id: str, file: str, line: int, reason: str, fix_hint: str) -> dict[str, Any]:
     """Build a structured self-heal violation dictionary."""
     return {
         "rule_id": rule_id or "GATE_ERROR",
@@ -142,7 +142,7 @@ def make_violation(rule_id: str, file: str, line: int, reason: str, fix_hint: st
 class GateError(RuntimeError):
     """A condition that must stop the control plane cold."""
 
-    def __init__(self, message: str, violations: list[dict] | None = None, exit_code: int = 1) -> None:
+    def __init__(self, message: str, violations: list[dict[str, Any]] | None = None, exit_code: int = 1) -> None:
         super().__init__(message)
         self.violations = violations or []
         self.exit_code = exit_code
@@ -174,8 +174,8 @@ def clean(repo: Path) -> bool:
 
 
 def emit(status: str, task: str = "", head: str = "", mode: str = "", diff_stat: str = "",
-         evidence: str = "", fmt: str = "text", audit: dict | None = None,
-         coverage: dict[str, str] | None = None, violations: list[dict] | None = None) -> None:
+         evidence: str = "", fmt: str = "text", audit: dict[str, Any] | None = None,
+         coverage: dict[str, str] | None = None, violations: list[dict[str, Any]] | None = None) -> None:
     audit_data = dict(audit or {})
     if fmt == "json":
         data = {
@@ -282,7 +282,7 @@ def write_ignore(repo: Path, extra: list[str]) -> None:
         path.write_text((old.rstrip("\n") + "\n\n" if old.strip() else "") + body, encoding="utf-8")
 
 
-def seed(path: Path, payload: dict) -> bool:
+def seed(path: Path, payload: dict[str, Any]) -> bool:
     if path.exists():
         return False
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -294,7 +294,7 @@ def banned_tracked(repo: Path) -> list[str]:
     return [f for f in out(repo, "ls-files").splitlines() if any(re.fullmatch(p, f) for p in BANNED)]
 
 
-def main_json(repo: Path, rel: str, revision: str = "main") -> dict:
+def main_json(repo: Path, rel: str, revision: str = "main") -> dict[str, Any]:
     proc = git(repo, "show", f"{revision}:{rel}", check=False)
     if proc.returncode != 0:
         msg = f"{rel} not found on {revision} (policy must live on {revision})"
@@ -348,14 +348,14 @@ def _confine_worktree(repo: Path, task: str, worktree: Path) -> Path:
     return expected
 
 
-def task_paths(repo: Path, task: str) -> dict:
+def task_paths(repo: Path, task: str) -> dict[str, Any]:
     task = require_task_id(task)
     base = repo / ACTIVE / task
     return {"active": base, "meta": base / "meta.json", "summary": base / "gate_summary.json",
             "verdict": base / "VERDICT.md", "receipt": base / "verified_receipt.json"}
 
 
-def meta_task(repo: Path, task: str) -> dict:
+def meta_task(repo: Path, task: str) -> dict[str, Any]:
     p = task_paths(repo, task)["meta"]
     if not p.exists():
         msg = f"no spawn metadata for task {task}; run spawn first"
@@ -444,7 +444,7 @@ def cmd_spawn(a: argparse.Namespace) -> int:
     return 0
 
 
-def compile_custom_diff_rules(policy: dict) -> list[tuple[dict, list[re.Pattern[str]], re.Pattern[str]]]:
+def compile_custom_diff_rules(policy: dict[str, Any]) -> list[tuple[dict[str, Any], list[re.Pattern[str]], re.Pattern[str]]]:
     """Validate and compile optional custom_diff_rules from RISK_POLICY.json (supports legacy and v3.2 schemas)."""
     raw_rules = policy.get("custom_diff_rules", [])
     if raw_rules is None:
@@ -453,7 +453,7 @@ def compile_custom_diff_rules(policy: dict) -> list[tuple[dict, list[re.Pattern[
         msg = "custom_diff_rules must be a list"
         raise GateError(msg, [make_violation("POLICY_INVALID", POLICY, 0, msg,
                                              "Set custom_diff_rules to a list of rule objects in .project/RISK_POLICY.json.")])
-    compiled: list[tuple[dict, list[re.Pattern[str]], re.Pattern[str]]] = []
+    compiled: list[tuple[dict[str, Any], list[re.Pattern[str]], re.Pattern[str]]] = []
     for idx, rule in enumerate(raw_rules):
         if not isinstance(rule, dict):
             msg = f"custom_diff_rules[{idx}] must be an object"
@@ -659,13 +659,13 @@ def _snapshot_blob(blobs: io.BytesIO, oid: bytes) -> bytes:
 def check_comment_noise(
     worktree: Path, diff_ref: tuple[str, ...] = ("main..HEAD",), diff_text: str | None = None,
     source_loader: Callable[[str], str] | None = None,
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     """Flag COMMENT_NOISE (narration comments, commented-out dead code) on added diff lines."""
     try:
         from riglock.harnesses import static_quality_gate
     except ImportError:  # pragma: no cover - standalone script mode
         import static_quality_gate  # type: ignore[import-not-found, no-redef]
-    violations: list[dict] = []
+    violations: list[dict[str, Any]] = []
     added = collect_added_line_details(worktree, diff_ref, diff_text=diff_text)
     for rel, lines in sorted(added.items()):
         if not rel.endswith(static_quality_gate.COMMENT_SCAN_SUFFIXES):
@@ -683,14 +683,14 @@ def check_comment_noise(
 
 
 def check_custom_diff_rules(
-    worktree: Path, policy: dict, diff_ref: tuple[str, ...] = ("main..HEAD",),
-    warnings_out: list[dict] | None = None, diff_text: str | None = None,
-) -> list[dict]:
+    worktree: Path, policy: dict[str, Any], diff_ref: tuple[str, ...] = ("main..HEAD",),
+    warnings_out: list[dict[str, Any]] | None = None, diff_text: str | None = None,
+) -> list[dict[str, Any]]:
     """Scan added '+' lines against custom_diff_rules without leaking matched content."""
     compiled = compile_custom_diff_rules(policy)
     if not compiled:
         return []
-    violations: list[dict] = []
+    violations: list[dict[str, Any]] = []
     for op, new_file, _old_file, line_no, content in iter_unified_diff_lines(worktree, diff_ref, diff_text=diff_text):
         if op != "+" or new_file is None:
             continue
@@ -791,7 +791,7 @@ def _addopts_bypass(tokens: list[str]) -> str:
 
 def _collect_python_skip_violations(
     file_path: str, source: str, added_lines: set[int]
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     """Detect newly added pytest/unittest skip constructs via Python AST (ignores comments/docstrings)."""
     if not added_lines:
         return []
@@ -917,7 +917,7 @@ def _collect_python_skip_violations(
                 return dotted
         return None
 
-    hits: list[dict] = []
+    hits: list[dict[str, Any]] = []
     seen_lines: set[tuple[int, str]] = set()
 
     def _record(lineno: int, label: str) -> None:
@@ -1092,9 +1092,9 @@ def check_anti_gaming(
     source_loader: Callable[[str], str] | None = None,
     key_file: Path | str | None = None,
     already_consumed_nonces: set[str] | None = None,
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     """3-layer anti-gaming guard: runner config bypasses, AST skip detection, signed assertion-drop auth."""
-    violations: list[dict] = []
+    violations: list[dict[str, Any]] = []
     counts: dict[str, dict[str, int]] = {}
     py_added_lines: dict[str, set[int]] = {}
     checked_configs: set[str] = set()  # // CHANGED
@@ -1203,7 +1203,7 @@ def check_policy_self_protection(
     repo: Path | None = None,
     key_file: Path | str | None = None,
     already_consumed_nonces: set[str] | None = None,
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     """Block unauthorized edits to policy and gate config files unless authorized by a signed HMAC ticket."""
     touched = [
         normalize_posix_path(raw)
@@ -1236,7 +1236,7 @@ def check_policy_self_protection(
     ]
 
 
-def resolve_allowed_paths(repo: Path, policy: dict, allowed_paths_csv: str = "", feature_id: str = "", revision: str = "main") -> list[str] | None:
+def resolve_allowed_paths(repo: Path, policy: dict[str, Any], allowed_paths_csv: str = "", feature_id: str = "", revision: str = "main") -> list[str] | None:
     """Resolve allowed_paths from CLI flag, FEATURE_MAP.json (--feature), or RISK_POLICY.json."""
     if allowed_paths_csv.strip():
         return [normalize_posix_path(p) for p in allowed_paths_csv.split(",") if p.strip()]
@@ -1268,11 +1268,11 @@ def resolve_allowed_paths(repo: Path, policy: dict, allowed_paths_csv: str = "",
     return None
 
 
-def check_allowed_paths(changed_files: list[str], allowed_paths: list[str] | None) -> list[dict]:
+def check_allowed_paths(changed_files: list[str], allowed_paths: list[str] | None) -> list[dict[str, Any]]:
     """Enforce scope fence against declared allowed_paths (excluding .project/02_PROGRESS.md)."""
     if allowed_paths is None:
         return []
-    violations: list[dict] = []
+    violations: list[dict[str, Any]] = []
     for raw in changed_files:
         norm = normalize_posix_path(raw)
         if norm == ".project/02_PROGRESS.md":
@@ -1313,9 +1313,9 @@ def check_ast_anti_watering(
     added_lines: dict[str, set[int]],
     changed_files: list[str],
     source_loader: Callable[[str], str] | None = None,
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     """AST guard blocking trivial 'assert True' and broad try/except wrapping assertions in test files."""
-    violations: list[dict] = []
+    violations: list[dict[str, Any]] = []
     loader = source_loader or (lambda rel: (worktree / rel).read_text(encoding="utf-8", errors="replace"))
     for raw in changed_files:
         norm = normalize_posix_path(raw)
@@ -1413,11 +1413,11 @@ def _find_unused_imports(tree: ast.Module) -> list[tuple[int, str]]:
 
 
 def _check_file_simplicity(
-    norm: str, tree: ast.Module, added: set[int], limits: tuple[int, int, int], stats: dict
-) -> list[dict]:
+    norm: str, tree: ast.Module, added: set[int], limits: tuple[int, int, int], stats: dict[str, Any]
+) -> list[dict[str, Any]]:
     """Evaluate unused imports and modified/added function thresholds for one Python file."""
     max_lines, max_nesting, max_cc = limits
-    violations: list[dict] = []
+    violations: list[dict[str, Any]] = []
     for ln, imp_name in _find_unused_imports(tree):
         stats["unused_imports"] += 1
         violations.append(make_violation(
@@ -1454,12 +1454,12 @@ def _check_file_simplicity(
 
 def check_ast_simplicity(
     worktree: Path,
-    policy: dict,
+    policy: dict[str, Any],
     added_lines: dict[str, set[int]],
     changed_files: list[str],
     net_loc_added: int = 0,
     source_loader: Callable[[str], str] | None = None,
-) -> tuple[list[dict], list[dict], dict]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Check modified/added Python functions for length, nesting, complexity, unused imports, and LOC budget."""
     cfg = policy.get("simplicity", {}) if isinstance(policy.get("simplicity"), dict) else {}
     limits = (
@@ -1468,8 +1468,8 @@ def check_ast_simplicity(
         int(cfg.get("max_cyclomatic_complexity", policy.get("max_cyclomatic_complexity", 10))),
     )
     loc_budget = int(cfg.get("loc_budget", policy.get("loc_budget", 400)))
-    violations: list[dict] = []
-    warnings: list[dict] = []
+    violations: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
     stats = {"functions_checked": 0, "max_lines": 0, "max_nesting": 0, "max_complexity": 0,
              "unused_imports": 0, "net_loc_added": net_loc_added}
     loader = source_loader or (lambda rel: (worktree / rel).read_text(encoding="utf-8", errors="replace"))
@@ -1517,7 +1517,7 @@ def filter_noise_diff(diff_text: str) -> tuple[str, list[str]]:
 
 
 # Review immutable commits even if main or the task branch moves after gate.
-def _audit_range(worktree: Path, summary: dict) -> str:
+def _audit_range(worktree: Path, summary: dict[str, Any]) -> str:
     pins = [str(summary.get(key, "")) for key in ("main_sha", "head_sha")]
     valid = [bool(re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", pin)) for pin in pins]
     if not all(valid):
@@ -1528,7 +1528,7 @@ def _audit_range(worktree: Path, summary: dict) -> str:
 
 
 # Bound extreme source/contract lines and total included text without hiding omissions.
-def _bounded_audit_text(text: str, max_lines: int, max_chars: int = 24576, label: str = "diff") -> tuple[str, dict]:
+def _bounded_audit_text(text: str, max_lines: int, max_chars: int = 24576, label: str = "diff") -> tuple[str, dict[str, Any]]:
     lines = text.splitlines()
     selected = lines[:max_lines] if max_lines > 0 else lines
     preview, used, clipped = [], 0, 0
@@ -1550,8 +1550,8 @@ def _bounded_audit_text(text: str, max_lines: int, max_chars: int = 24576, label
 
 
 # Preserve existing semantic fields while separating bounded previews from complete evidence.
-def _audit_brief_summary(task: str, worktree: Path, summary_payload: dict, violations: list,
-                         patch_info: dict, excluded_noise: list[str], revision: str) -> dict:
+def _audit_brief_summary(task: str, worktree: Path, summary_payload: dict[str, Any], violations: list[Any],
+                         patch_info: dict[str, Any], excluded_noise: list[str], revision: str) -> dict[str, Any]:
     return {
         "task": task,
         "head_sha": revision.split("..", 1)[1],
@@ -1575,7 +1575,7 @@ def _audit_brief_summary(task: str, worktree: Path, summary_payload: dict, viola
 
 
 # Deterministic first-context navigation; full evidence and independent review remain mandatory.
-def _write_audit_index(active: Path, task: str, summary: dict) -> None:
+def _write_audit_index(active: Path, task: str, summary: dict[str, Any]) -> None:
     revision = summary["diff_range"]
     text = (
         f"# AUDIT_INDEX: {task[:100]}\n\n"
@@ -1595,8 +1595,8 @@ def _write_audit_index(active: Path, task: str, summary: dict) -> None:
 
 
 def write_audit_brief(
-    repo: Path, worktree: Path, task: str, summary_payload: dict,
-    violations: list[dict] | None = None, max_diff_lines: int = 400,
+    repo: Path, worktree: Path, task: str, summary_payload: dict[str, Any],
+    violations: list[dict[str, Any]] | None = None, max_diff_lines: int = 400,
 ) -> Path:
     """Write the compatible human brief and a compact, pinned AUDIT_INDEX.md handoff."""
     # One ordinary-context pinned diff supplies both artifacts; zero-context gate checks stay unchanged.
@@ -1631,7 +1631,7 @@ def write_audit_brief(
     return brief_path
 
 
-def _task_usage(a: argparse.Namespace) -> dict:  # parse only explicit task files, never global history.
+def _task_usage(a: argparse.Namespace) -> dict[str, Any]:  # parse only explicit task files, never global history.
     paths = getattr(a, "session_file", None)
     if not paths:
         return {}
@@ -1651,11 +1651,11 @@ def append_telemetry(
     telemetry_path: Path,
     repo: Path,
     task: str,
-    meta: dict,
-    summary: dict,
+    meta: dict[str, Any],
+    summary: dict[str, Any],
     loc_added: int,
     loc_deleted: int,
-    usage: dict | None = None,
+    usage: dict[str, Any] | None = None,
 ) -> None:
     """Append 1 compact JSON telemetry record on successful merge."""
     gate_attempts = int(meta.get("gate_attempts", 1))
@@ -1761,11 +1761,11 @@ def coordinator_hmac_key(repo: Path, override: str = "", *, create: bool = False
     return decode_hmac_key(encoded_key)
 
 
-def _signed_record(key: bytes, kind: str, payload: dict) -> dict:
+def _signed_record(key: bytes, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
     return {**payload, "hmac_sha256": record_mac(key, kind, payload)}
 
 
-def _verify_record(key: bytes, kind: str, record: object, path: Path, rule: str) -> dict:
+def _verify_record(key: bytes, kind: str, record: object, path: Path, rule: str) -> dict[str, Any]:
     payload = dict(record) if isinstance(record, dict) else {}
     signature = payload.pop("hmac_sha256", None)
     if isinstance(record, dict) and isinstance(signature, str) and re.fullmatch(r"[0-9a-f]{64}", signature):
@@ -1778,7 +1778,7 @@ def _verify_record(key: bytes, kind: str, record: object, path: Path, rule: str)
     raise GateError(msg, [make_violation(rule, str(path), 0, msg, "Obtain a fresh coordinator-signed record.")])
 
 
-def write_signed_record(path: Path, key: bytes, kind: str, payload: dict) -> None:
+def write_signed_record(path: Path, key: bytes, kind: str, payload: dict[str, Any]) -> None:
     raw = (json.dumps(_signed_record(key, kind, payload), indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     fd, filename = tempfile.mkstemp(dir=path.parent)
     temporary = Path(filename)
@@ -1790,7 +1790,7 @@ def write_signed_record(path: Path, key: bytes, kind: str, payload: dict) -> Non
         temporary.unlink(missing_ok=True)
 
 
-def _read_signed_record(path: Path, key: bytes, kind: str, rule: str) -> dict:
+def _read_signed_record(path: Path, key: bytes, kind: str, rule: str) -> dict[str, Any]:
     try:
         record = json.loads(path.read_bytes())
     except (OSError, ValueError):
@@ -1798,7 +1798,7 @@ def _read_signed_record(path: Path, key: bytes, kind: str, rule: str) -> dict:
     return _verify_record(key, kind, record, path, rule)
 
 
-def _verified_spawn(repo: Path, task: str, meta: dict, key: bytes) -> dict:
+def _verified_spawn(repo: Path, task: str, meta: dict[str, Any], key: bytes) -> dict[str, Any]:
     path = gate_metadata_path(repo, task, "spawn.json")
     binding = _read_signed_record(path, key, "spawn", "SPAWN_HMAC_INVALID")
     if ((binding["task_id"], binding["repo_root"], binding["branch"]) != (task, str(repo), f"task/{task}")
@@ -1808,7 +1808,7 @@ def _verified_spawn(repo: Path, task: str, meta: dict, key: bytes) -> dict:
 
 
 def verify_receipt_state(target: Path, receipt_path: Path, expected_receipt_sha256: str | None = None,
-                         *, repo: Path | None = None, task: str = "", key: bytes) -> tuple[dict[str, str], dict]:
+                         *, repo: Path | None = None, task: str = "", key: bytes) -> tuple[dict[str, str], dict[str, Any]]:
     """Verify verified_receipt.json exists, is untampered, and matches live tree fingerprint."""
     if not target.exists():
         msg = f"target repository/worktree missing for receipt verification: {target}"
@@ -1856,7 +1856,7 @@ def verify_receipt_state(target: Path, receipt_path: Path, expected_receipt_sha2
     return fp, receipt
 
 
-def classify(worktree: Path, policy: dict, totals: tuple[int, int] | None = None, revision: str = "main..HEAD") -> dict:
+def classify(worktree: Path, policy: dict[str, Any], totals: tuple[int, int] | None = None, revision: str = "main..HEAD") -> dict[str, Any]:
     """Mechanical decision from name-status: M/D/R/C of tests escalates, pure A does not."""
     rows = [ln.split("\t") for ln in out(worktree, "diff", "--name-status", revision).splitlines() if ln]
     statuses: dict[str, set[str]] = {}
@@ -1900,9 +1900,9 @@ def classify(worktree: Path, policy: dict, totals: tuple[int, int] | None = None
             "reasons": reasons, "diff_stat": f"{len(files)} files, +{lines} lines"}
 
 
-def classify_violations(d: dict) -> list[dict]:
+def classify_violations(d: dict[str, Any]) -> list[dict[str, Any]]:
     """Convert fast-path policy escalation reasons into structured violations."""
-    violations: list[dict] = []
+    violations: list[dict[str, Any]] = []
     files = d["changed_files"]
     if d["files_changed"] > d["max_files_changed"]:
         violations.append(make_violation(
@@ -1945,17 +1945,17 @@ def classify_violations(d: dict) -> list[dict]:
     return violations
 
 
-def report_skipped(rec: dict) -> bool:
+def report_skipped(rec: dict[str, Any]) -> bool:
     """Return True when the last non-empty stripped line of a report's tail starts with SKIP:."""
     lines = [ln.strip() for ln in str(rec.get("tail", "")).splitlines() if ln.strip()]
     return rec.get("verdict") == "SKIP" or bool(lines and lines[-1].startswith("SKIP:"))
 
 
-def write_summary(p: dict, task: str, head: str, main: str, mode: str, d: dict, ev: list, ok: bool,
+def write_summary(p: dict[str, Any], task: str, head: str, main: str, mode: str, d: dict[str, Any], ev: list[Any], ok: bool,
                   skipped: list[str] | None = None, diff_sha256: str = "", receipt_sha256: str = "",
-                  warnings: list[dict] | None = None, simplicity_stats: dict | None = None,
+                  warnings: list[dict[str, Any]] | None = None, simplicity_stats: dict[str, Any] | None = None,
                   oracle_passed: bool = False, risk_tier: str = "",
-                  static_quality: dict | None = None, mutation_status: dict | None = None) -> Path:
+                  static_quality: dict[str, Any] | None = None, mutation_status: dict[str, Any] | None = None) -> Path:
     payload = {
         "task": task, "head_sha": head, "main_sha": main, "computed_mode": mode,
         "risk_tier": risk_tier or mode, "oracle_passed": bool(oracle_passed),
@@ -1992,7 +1992,7 @@ def _numstat_totals(repo_or_wt: Path, diff_range: str) -> tuple[int, int]:
     return added, deleted
 
 
-def _prepare_gate_worktree(repo: Path, task: str, meta: dict) -> tuple[Path, str, str]:
+def _prepare_gate_worktree(repo: Path, task: str, meta: dict[str, Any]) -> tuple[Path, str, str]:
     """Validate task worktree cleanliness, commits, and rebase onto main if needed."""
     worktree = Path(meta["worktree"])
     if not worktree.exists():
@@ -2027,7 +2027,7 @@ def _prepare_gate_worktree(repo: Path, task: str, meta: dict) -> tuple[Path, str
     return worktree, head, main_sha
 
 
-def _pinned_boundary_rules(repo: Path, main_sha: str) -> list[dict]:
+def _pinned_boundary_rules(repo: Path, main_sha: str) -> list[dict[str, Any]]:
     """Read .riglock/architecture_boundaries.json from the pinned main revision (never the worktree)."""
     proc = git(repo, "show", f"{main_sha}:.riglock/architecture_boundaries.json", check=False)
     if proc.returncode != 0 or not proc.stdout.strip():
@@ -2041,10 +2041,10 @@ def _pinned_boundary_rules(repo: Path, main_sha: str) -> list[dict]:
 
 
 def _run_static_quality_check(
-    worktree: Path, policy: dict, changed_files: list[str], *,
-    main_rules: list[dict] | None = None, typecheck: bool = False,
+    worktree: Path, policy: dict[str, Any], changed_files: list[str], *,
+    main_rules: list[dict[str, Any]] | None = None, typecheck: bool = False,
     require_tools: list[str] | None = None, local_root: Path | None = None,
-) -> tuple[list[dict], dict]:
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Run AST cycles, architecture boundaries, and the opt-in toolchain probe on the change."""
     try:
         from riglock.harnesses import static_quality_gate
@@ -2055,12 +2055,12 @@ def _run_static_quality_check(
     ts_like = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
     scans_sources = bool(changed_py) or any(f.endswith(ts_like) for f in changed_files)
     has_py = bool(changed_py) or any(f.endswith(".py") for f in changed_files)
-    rules: list[dict] = []
+    rules: list[dict[str, Any]] = []
     for key_name in ("architecture_boundaries", "forbidden_imports"):
         if isinstance(policy.get(key_name), list):
             rules.extend(r for r in policy[key_name] if isinstance(r, dict))
     rules.extend(main_rules or [])
-    sq_violations: list[dict] = []
+    sq_violations: list[dict[str, Any]] = []
     policy_errors = static_quality_gate.policy_schema_errors(policy)
     if policy_errors:
         for err in policy_errors:
@@ -2112,7 +2112,7 @@ def _run_static_quality_check(
         "SKIP" if not tool_checks or all(tc["status"] == "SKIP" for tc in tool_checks)
         else ("FAIL" if any(tc["status"] == "FAIL" for tc in tool_checks) else "PASS")
     )
-    status: dict = {
+    status: dict[str, Any] = {
         "status": "FAIL" if sq_violations else "PASS",
         "files_scanned": ast_rep.get("files_scanned", 0),
         "toolchain": {
@@ -2126,7 +2126,7 @@ def _run_static_quality_check(
     return sq_violations, status
 
 
-def _find_python_test_command(policy: dict, commands: list[dict]) -> str | None:
+def _find_python_test_command(policy: dict[str, Any], commands: list[dict[str, Any]]) -> str | None:
     """Return a Python test command from policy or VERIFY_COMMANDS.json, or None for non-Python repos."""
     if policy.get("mutation_test_cmd"):
         return str(policy["mutation_test_cmd"])
@@ -2144,8 +2144,8 @@ def _find_python_test_command(policy: dict, commands: list[dict]) -> str | None:
 
 
 # Keep unchanged failure details while keeping command-snapshot orchestration small.
-def _mutation_violations(mut_rep: dict) -> list[dict]:
-    violations: list[dict] = []
+def _mutation_violations(mut_rep: dict[str, Any]) -> list[dict[str, Any]]:
+    violations: list[dict[str, Any]] = []
     for surv in mut_rep.get("survivors", []):
         violations.append(make_violation(
             "MUTATION_SURVIVOR", str(surv.get("file", ".")), int(surv.get("line", 0)),
@@ -2168,10 +2168,10 @@ def _mutation_violations(mut_rep: dict) -> list[dict]:
 
 
 def _run_mutation_gate(
-    a: argparse.Namespace, repo: Path, worktree: Path, p: dict, head: str, main_sha: str, mode: str,
-    decision: dict, evidence: list, skipped: list[str], policy: dict, risk_tier: str,
-    static_quality: dict, commands: list[dict] | None = None,
-) -> dict:
+    a: argparse.Namespace, repo: Path, worktree: Path, p: dict[str, Any], head: str, main_sha: str, mode: str,
+    decision: dict[str, Any], evidence: list[Any], skipped: list[str], policy: dict[str, Any], risk_tier: str,
+    static_quality: dict[str, Any], commands: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Run diff-scoped mutation_probe on standard/high Python changes, or return explicit SKIP."""
     if risk_tier not in {"standard", "high"}:
         return {"status": "SKIP", "reason": f"risk_tier is {risk_tier}"}
@@ -2215,18 +2215,18 @@ def _run_mutation_gate(
 
 
 def _run_static_gate_checks(
-    a: argparse.Namespace, repo: Path, worktree: Path, p: dict, head: str, main_sha: str, policy: dict, decision: dict,
+    a: argparse.Namespace, repo: Path, worktree: Path, p: dict[str, Any], head: str, main_sha: str, policy: dict[str, Any], decision: dict[str, Any],
     totals: tuple[int, int] | None = None, diff_text: str | None = None,
-) -> tuple[str, list[dict], dict, dict]:
+) -> tuple[str, list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
     """Run scope, policy, anti-gaming, simplicity, custom diff, and static quality rules before verify commands."""
     if diff_text is None:  # Only the same pinned zero-context snapshot is reused.
         diff_text = git(worktree, "diff", "--unified=0", "--no-color", f"{main_sha}..{head}").stdout
     added_lines = collect_added_lines(worktree, diff_text=diff_text)
     loc_added, loc_deleted = totals if totals is not None else _numstat_totals(worktree, f"{main_sha}..{head}")
     allowed_paths = resolve_allowed_paths(repo, policy, getattr(a, "allowed_paths", ""), getattr(a, "feature", ""), main_sha)
-    warnings: list[dict] = []
+    warnings: list[dict[str, Any]] = []
     consumed_nonces: set[str] = set()
-    groups: tuple[tuple[str, list[dict]], ...] = (
+    groups: tuple[tuple[str, list[dict[str, Any]]], ...] = (
         ("allowed_paths", check_allowed_paths(decision["changed_files"], allowed_paths)),
         ("policy_self_protection", check_policy_self_protection(
             decision["changed_files"], repo=worktree, already_consumed_nonces=consumed_nonces
@@ -2272,11 +2272,11 @@ def _run_static_gate_checks(
 
 
 def _run_verify_commands(
-    a: argparse.Namespace, repo: Path, worktree: Path, p: dict, head: str, main_sha: str, mode: str, decision: dict,
-    prior_passes: dict, commands: list[dict] | None = None,
-) -> tuple[list, list[str], str]:
+    a: argparse.Namespace, repo: Path, worktree: Path, p: dict[str, Any], head: str, main_sha: str, mode: str, decision: dict[str, Any],
+    prior_passes: dict[str, Any], commands: list[dict[str, Any]] | None = None,
+) -> tuple[list[Any], list[str], str]:
     """Execute VERIFY_COMMANDS.json checks via run_check.py and record evidence."""
-    evidence: list = []
+    evidence: list[Any] = []
     skipped: list[str] = []
     py = str(resolve_venv_python(repo))
     ledger_path = p["active"] / "verify_ledger.json"
@@ -2328,7 +2328,7 @@ def _run_verify_commands(
 
 
 def _execute_verify_command(a: argparse.Namespace, repo: Path, worktree: Path, name: str, command: str, ev: Path,
-                            py: str, ledger_path: Path, env: dict, *, input_digest: str = "") -> None:
+                            py: str, ledger_path: Path, env: dict[str, Any], *, input_digest: str = "") -> None:
     ev.unlink(missing_ok=True)
     cmd = [py, str(RUN_CHECK), "--cmd", command, "--cwd", str(worktree), "--evidence", str(ev),
            "--timeout", str(a.timeout), "--ledger", str(ledger_path), "--assertion-id", name]
@@ -2344,7 +2344,7 @@ def _execute_verify_command(a: argparse.Namespace, repo: Path, worktree: Path, n
                                              f"Inspect {ev} and fix the failing check '{name}'.")])
 
 
-def _matches_execution(report: dict, command: str, worktree: Path, head: str, *, allow_cached: bool = True) -> bool:
+def _matches_execution(report: dict[str, Any], command: str, worktree: Path, head: str, *, allow_cached: bool = True) -> bool:
     cached_ok = allow_cached or report.get("cached") is False
     return (report.get("cmd_sha256") == sha256_text(command) and report.get("cwd") == str(worktree.resolve())
             and report.get("git_head_sha") == head and report.get("git_dirty") is False
@@ -2354,7 +2354,7 @@ def _matches_execution(report: dict, command: str, worktree: Path, head: str, *,
 
 
 def _prior_gate_passes(repo: Path, worktree: Path, receipt_path: Path, task: str, main_sha: str,
-                       spawn: dict, key: bytes) -> dict:
+                       spawn: dict[str, Any], key: bytes) -> dict[str, Any]:
     if not receipt_path.is_file():
         return {}
     try:
@@ -2378,12 +2378,12 @@ def _main_feature_risk(repo: Path, feature_id: str, revision: str = "main") -> s
 def _resolve_risk_tier(
     repo: Path,
     a: argparse.Namespace,
-    meta: dict,
-    policy: dict,
+    meta: dict[str, Any],
+    policy: dict[str, Any],
     mode: str,
     feature_id: str = "",
     revision: str = "main",
-    decision: dict | None = None,
+    decision: dict[str, Any] | None = None,
 ) -> str:
     """Derive maximal risk_tier via canonical classify_risk; CLI cannot downgrade."""
     feat = feature_id or getattr(a, "feature", "") or meta.get("feature", "")
@@ -2398,7 +2398,7 @@ def _resolve_risk_tier(
 
 
 # A call-local snapshot eliminates duplicate reads without caching mutable worktrees or executions.
-def _gate_read_inputs(repo: Path, worktree: Path, main_sha: str, head: str) -> tuple:
+def _gate_read_inputs(repo: Path, worktree: Path, main_sha: str, head: str) -> tuple[dict[str, Any], list[dict[str, Any]], tuple[int, int], str, dict[str, Any]]:
     revision = f"{main_sha}..{head}"
     policy = main_json(repo, POLICY, main_sha)
     commands = main_json(repo, VERIFY, main_sha).get("commands", [])
@@ -2542,7 +2542,7 @@ def remove_worktree(repo: Path, worktree: Path, task: str) -> None:
     git(repo, "branch", "-D", f"task/{task}", check=False)
 
 
-def _validate_verdict_doc(p: dict, s: dict, trusted_author: str, trusted_verifier: str,
+def _validate_verdict_doc(p: dict[str, Any], s: dict[str, Any], trusted_author: str, trusted_verifier: str,
                           strict_dispatch: bool = True) -> str:
     """Validate VERDICT.md head_sha, verdict: PASS, and anti-self-approval guard."""
     if not p["verdict"].exists():
@@ -2582,7 +2582,7 @@ def _validate_verdict_doc(p: dict, s: dict, trusted_author: str, trusted_verifie
     return hashlib.sha256(raw).hexdigest()
 
 
-def _verifier_binding(a: argparse.Namespace, p: dict, spawn: dict, receipt: dict) -> dict:
+def _verifier_binding(a: argparse.Namespace, p: dict[str, Any], spawn: dict[str, Any], receipt: dict[str, Any]) -> dict[str, Any]:
     author = spawn["author_dispatch_id"]
     verifier = (getattr(a, "verifier_dispatch_id", "") or os.environ.get("PED_VERIFIER_DISPATCH_ID", "")).strip()
     digest = _validate_verdict_doc(p, {"head_sha": receipt["head"]}, author, verifier)
@@ -2639,8 +2639,8 @@ def verify_orca_dispatch_provenance(
     return isinstance(record, dict) and record.get("dispatchId") == dispatch_id
 
 
-def _verify_merge_binding(a: argparse.Namespace, repo: Path, p: dict, spawn: dict, receipt: dict, key: bytes,
-                          needs_verdict: bool) -> dict | None:
+def _verify_merge_binding(a: argparse.Namespace, repo: Path, p: dict[str, Any], spawn: dict[str, Any], receipt: dict[str, Any], key: bytes,
+                          needs_verdict: bool) -> dict[str, Any] | None:
     required = getattr(a, "verify_provenance", False) or os.environ.get("PED_VERIFY_PROVENANCE") == "1"
     if not (needs_verdict or p["verdict"].exists() or required):
         return None
@@ -2874,7 +2874,7 @@ def cmd_verify_receipt(a: argparse.Namespace) -> int:
 
 def promote_custom_diff_rule(
     repo: Path, policy_path: Path, *, rule_id: str, glob: str, regex: str, reason: str, fix_hint: str,
-) -> dict:
+) -> dict[str, Any]:
     """Validate and atomically append a custom_diff_rules entry into the RISK_POLICY JSON."""
     def _bad_rule(rule: str, msg: str, hint: str) -> None:
         raise GateError(msg, [make_violation(rule, str(policy_path), 0, msg, hint)], exit_code=2)
@@ -2952,7 +2952,7 @@ def cmd_promote(a: argparse.Namespace) -> int:
     return 0
 
 
-def _staged_policy(repo: Path) -> dict:
+def _staged_policy(repo: Path) -> dict[str, Any]:
     """Load policy from the git index (staged view), falling back to an untracked disk file."""
     staged = git(repo, "show", f":{POLICY}", check=False)
     if staged.returncode == 0:
@@ -2993,9 +2993,9 @@ def _staged_policy(repo: Path) -> dict:
 
 
 def _staged_toolchain_violations(
-    repo: Path, staged_files: list[str], policy: dict, *, typecheck: bool = False,
+    repo: Path, staged_files: list[str], policy: dict[str, Any], *, typecheck: bool = False,
     require_tools: Sequence[str] = (),
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     """Run required/typecheck probes against a checkout-index snapshot of the staged tree."""
     try:
         from riglock.harnesses import static_quality_gate
@@ -3044,8 +3044,8 @@ def _staged_source_loader(repo: Path) -> Callable[[str], str]:
     return _staged_loader
 
 
-def _staged_syntax_errors(staged_files: list[str], _staged_loader: Callable[[str], str]) -> list[dict]:
-    violations: list[dict] = []
+def _staged_syntax_errors(staged_files: list[str], _staged_loader: Callable[[str], str]) -> list[dict[str, Any]]:
+    violations: list[dict[str, Any]] = []
     for f in staged_files:
         if f.endswith(".py"):
             try:
@@ -3059,7 +3059,7 @@ def _staged_syntax_errors(staged_files: list[str], _staged_loader: Callable[[str
     return violations
 
 
-def _emit_staged_errors(violations: list[dict], fmt: str) -> int:
+def _emit_staged_errors(violations: list[dict[str, Any]], fmt: str) -> int:
     if fmt == "json":
         print(json.dumps({"status": "fail", "violations": violations}, separators=(",", ":"),
                          ensure_ascii=False), flush=True)

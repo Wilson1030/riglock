@@ -12,6 +12,7 @@ unsupported.
 
 from __future__ import annotations
 
+from typing import Any
 import argparse
 import io
 import json
@@ -59,7 +60,7 @@ class GateSpine:
 
     backend: str = "base"
 
-    def run(self, subcmd: str, args: list[str], cwd: Path) -> dict:
+    def run(self, subcmd: str, args: list[str], cwd: Path) -> dict[str, Any]:
         raise NotImplementedError
 
 
@@ -68,7 +69,7 @@ class PythonSpine(GateSpine):
 
     backend = "python"
 
-    def run(self, subcmd: str, args: list[str], cwd: Path) -> dict:
+    def run(self, subcmd: str, args: list[str], cwd: Path) -> dict[str, Any]:
         t0 = time.perf_counter()
         if subcmd == "pre-commit-check":
             from riglock.harnesses import git_gate
@@ -186,7 +187,7 @@ class BiteLockSpine(GateSpine):
         native_cmd, _ = translated
         return native_cmd[0] in self.probe_capabilities()
 
-    def run(self, subcmd: str, args: list[str], cwd: Path) -> dict:
+    def run(self, subcmd: str, args: list[str], cwd: Path) -> dict[str, Any]:
         translated = _native_command(subcmd, args, cwd)
         error, exit_code = "", 0
         if translated is None:
@@ -287,7 +288,7 @@ def resolve_spine(mode: str = "auto", subcmd: str = "gate", bitelock_bin: str = 
     return PythonSpine(), True
 
 
-def run_with_spine(mode: str, subcmd: str, args: list[str], cwd: Path, bitelock_bin: str = "") -> dict:
+def run_with_spine(mode: str, subcmd: str, args: list[str], cwd: Path, bitelock_bin: str = "") -> dict[str, Any]:
     """Run the staged guard before accepting an optional native result in auto mode."""
     if mode == "auto" and subcmd == "pre-commit-check":
         result = PythonSpine().run(subcmd, args, cwd)
@@ -315,7 +316,7 @@ def run_with_spine(mode: str, subcmd: str, args: list[str], cwd: Path, bitelock_
     return res
 
 
-def benchmark_spines(repo: Path, bitelock_bin: str = "", iterations: int = 3) -> dict:
+def benchmark_spines(repo: Path, bitelock_bin: str = "", iterations: int = 3) -> dict[str, Any]:
     """Run side-by-side timing comparison (BiteLock vs Python) on pre-commit-check."""
     resolved_repo = repo.resolve()
     args = ["--repo", str(resolved_repo), "--format", "json"]

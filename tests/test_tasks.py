@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from typing import Any
 import json
 import os
 import subprocess
@@ -72,13 +73,15 @@ class TaskHarness(unittest.TestCase):
             env=self.env, check=False,
         )
 
-    def ok(self, proc: subprocess.CompletedProcess[str]) -> dict:
+    def ok(self, proc: subprocess.CompletedProcess[str]) -> dict[str, Any]:
         self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
-        return json.loads(proc.stdout)
+        payload: dict[str, Any] = json.loads(proc.stdout)
+        return payload
 
-    def fail_json(self, proc: subprocess.CompletedProcess[str]) -> dict:
+    def fail_json(self, proc: subprocess.CompletedProcess[str]) -> dict[str, Any]:
         self.assertNotEqual(proc.returncode, 0, f"expected failure, stdout={proc.stdout}")
-        return json.loads(proc.stdout)
+        payload: dict[str, Any] = json.loads(proc.stdout)
+        return payload
 
     def commit(self, worktree: str | Path, name: str, content: str) -> str:
         path = Path(worktree) / name
@@ -285,7 +288,7 @@ class TaskFlowTests(TaskHarness):
             "while len(list(ready_dir.glob('ready-*'))) < expected and time.time() < deadline:\n"
             "    time.sleep(0.005)\n"
             "try:\n"
-            "    out = TaskManager(repo, pid=os.getppid()).init(task, paths=['src/shared.py'], author_dispatch_id=f'auth-{task}')\n"
+            "    out = TaskManager(repo).init(task, paths=['src/shared.py'], author_dispatch_id=f'auth-{task}')\n"
             "    print(json.dumps({'ok': True, 'task': task, 'lock': out.get('lock') is not None}))\n"
             "except Exception as exc:\n"
             "    print(json.dumps({'ok': False, 'task': task, 'code': getattr(exc, 'code', ''), 'error': str(exc)}))\n"

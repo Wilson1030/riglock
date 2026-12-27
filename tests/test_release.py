@@ -48,8 +48,8 @@ class TestReleaseBuilder(unittest.TestCase):
             self.assertEqual(modes["bin/riglock.js"], 0o755)
             self.assertEqual(modes["init.py"], 0o755)
 
-    def test_extracted_skeleton_and_ci(self):
-        def initialize(root, target):
+    def test_extracted_skeleton_and_ci(self) -> None:
+        def initialize(root: Path, target: Path) -> dict[Path, bytes]:
             subprocess.run([sys.executable, "-B", "-m", "riglock", "skeleton", "init", "--target", str(target)],
                            cwd=root, check=True, capture_output=True)
             return {p.relative_to(target): p.read_bytes() for p in target.rglob("*") if p.is_file()}

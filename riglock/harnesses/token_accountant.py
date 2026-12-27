@@ -69,7 +69,7 @@ def _parse_utc_timestamp(value: str) -> datetime:
 
 
 # Completeness distinguishes observed subtotals from complete usage.
-def _usage_completeness(usage: dict) -> dict[str, bool]:
+def _usage_completeness(usage: dict[str, Any]) -> dict[str, bool]:
     fields = {"tokens_in": ("input", "input_tokens"), "tokens_out": ("output", "output_tokens"),
               "cache_read_tokens": ("cacheRead", "cached_input_tokens", "cache_read_input_tokens")}
     return {key: any(type(usage.get(alias)) is int and usage[alias] >= 0 for alias in aliases)
@@ -90,7 +90,7 @@ def _session_records(path: Path) -> Iterator[dict[str, Any] | None]:
 
 
 # Missing, negative, boolean and malformed counts remain unknown.
-def _model_tokens(usage: dict) -> dict:
+def _model_tokens(usage: dict[str, Any]) -> dict[str, Any]:
     aliases = {"uncached_input_tokens": ("input", "input_tokens", "inputTokens"),
                "output_tokens": ("output", "output_tokens", "outputTokens"),
                "cache_read_tokens": ("cacheRead", "cached_input_tokens", "cache_read_input_tokens", "cache_read_tokens", "cachedReadTokens")}
@@ -99,7 +99,7 @@ def _model_tokens(usage: dict) -> dict:
 
 
 # Merge measured fields conservatively; an unknown term cannot become zero.
-def _merge_model_usage(target: dict, source: dict) -> None:
+def _merge_model_usage(target: dict[str, Any], source: dict[str, Any]) -> None:
     for model, values in source.items():
         if model not in target:
             target[model] = values.copy()
@@ -110,7 +110,7 @@ def _merge_model_usage(target: dict, source: dict) -> None:
 
 
 # Input/cache conventions are explicit for each supported provider.
-def _attribute_model(target: dict, model: Any, usage: dict, inclusive: bool = False) -> bool:
+def _attribute_model(target: dict[str, Any], model: Any, usage: dict[str, Any], inclusive: bool = False) -> bool:
     if not isinstance(model, str) or not model.strip():
         return False
     values = _model_tokens(usage)
@@ -124,7 +124,7 @@ def _attribute_model(target: dict, model: Any, usage: dict, inclusive: bool = Fa
 
 
 # New providers retain legacy aggregate fields and explicit completeness.
-def _provider_record(provider: str, usage: dict, model: Any, inclusive: bool, turns: Any) -> dict:
+def _provider_record(provider: str, usage: dict[str, Any], model: Any, inclusive: bool, turns: Any) -> dict[str, Any]:
     values = _model_tokens(usage)
     mapping = {"tokens_in": "uncached_input_tokens", "tokens_out": "output_tokens", "cache_read_tokens": "cache_read_tokens"}
     result: dict[str, Any] = {key: values[name] or 0 for key, name in mapping.items()}
@@ -156,7 +156,7 @@ def _grok_model(path: Path) -> str | None:
 
 
 # Never attribute Grok's global or multi-model aggregate to a task model.
-def _parse_grok_usage(path: Path, since: str | None) -> dict:
+def _parse_grok_usage(path: Path, since: str | None) -> dict[str, Any]:
     payload = json.loads(path.read_text(encoding="utf-8"))
     session = payload.get("session") if isinstance(payload, dict) else None
     if not isinstance(session, dict) or since:
@@ -169,7 +169,7 @@ def _parse_grok_usage(path: Path, since: str | None) -> dict:
 
 
 # Antigravity event input excludes cache; each event supplies its model.
-def _parse_antigravity(path: Path, since: str | None) -> dict:
+def _parse_antigravity(path: Path, since: str | None) -> dict[str, Any]:
     result = _provider_record("antigravity", {}, None, False, 0)
     result["completeness"] = dict.fromkeys(result["completeness"], True)
     result["per_model_complete"] = True
@@ -245,7 +245,7 @@ def _parse_session_file(path: Path, since: str | None = None) -> dict[str, Any]:
     codex_has_cost = False
     is_codex = path.name.startswith("rollout-")
     # Aggregate model attribution only when its ownership is explicit.
-    per_model: dict = {}
+    per_model: dict[str, Any] = {}
     per_model_complete = True
     codex_models: set[str] = set()
     current_model = None
@@ -487,7 +487,7 @@ def account_session_logs(
     if missing:
         complete = dict.fromkeys(complete, False)
     # Model attribution is available only for caller-declared task sources.
-    per_model: dict = {}
+    per_model: dict[str, Any] = {}
     per_model_complete = (log_dirs is not None or bool(session_files)) and not missing
 
     want_prov = provider.strip().lower()

@@ -274,7 +274,7 @@ class TestRiskAndEnvUnification(unittest.TestCase):
         self.assertFalse((root / "riglock" / "harnesses" / "ped_dispatch.py").exists())
 
         with patch.dict(os.environ, {"ORCA_CLI_COMMAND": "orca"}, clear=False), patch.object(
-            git_gate.subprocess, "run"
+            subprocess, "run"
         ) as mock_run:
             self.assertFalse(git_gate.verify_orca_dispatch_provenance("disp-1"))
             mock_run.assert_not_called()

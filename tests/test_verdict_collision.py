@@ -195,7 +195,7 @@ class TestVerdictCollisionGuard(unittest.TestCase):
         self.assertEqual(len(res["collisions"]), 1)
         self.assertEqual(res["collisions"][0]["code"], COLLISION_CODE)
 
-    def test_interleaved_collision_groups_keep_pair_order(self):
+    def test_interleaved_collision_groups_keep_pair_order(self) -> None:
         from riglock.tasks.verdict_collection import VerifierArtifact, detect_identical_byte_collisions
 
         rows = [VerifierArtifact(str(i), "", raw, str(i)) for i, raw in enumerate(
@@ -260,7 +260,7 @@ class TestVerdictCollisionGuard(unittest.TestCase):
         self.assertEqual(res_same["collisions"][0]["code"], COLLISION_CODE)
 
     # T11
-    def test_node_batch_parity(self):
+    def test_node_batch_parity(self) -> None:
         root = Path(__file__).resolve().parents[1]
         a = self._write_bytes("a", b"same")
         for content in (b"different", b"same", b" ", None):

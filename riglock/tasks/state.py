@@ -253,9 +253,48 @@ def _pid_alive(pid: Any) -> bool:
         return False
 
 
+def _venv_invoker(ppid: int) -> int:
+    """Unwrap only a kernel-identified Windows CPython venv redirector."""
+    import ctypes
+    from ctypes import wintypes
+
+    if sys.platform != "win32":
+        return ppid
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    handle = wintypes.HANDLE(kernel.OpenProcess(0x1000, False, ppid))
+    if not handle:
+        return ppid
+    try:
+        image = ctypes.create_unicode_buffer(32768)
+        size = wintypes.DWORD(len(image))
+        if not kernel.QueryFullProcessImageNameW(handle, 0, image, ctypes.byref(size)):
+            return ppid
+        launcher = Path(image.value)
+        if launcher != Path(sys.executable) or launcher.parent != Path(sys.prefix) / "Scripts":
+            return ppid
+        templates = Path(sys.base_prefix) / "Lib/venv/scripts/nt"
+        names = ("pythonw.exe", "venvwlauncher.exe") if launcher.name.lower() == "pythonw.exe" else (
+            "python.exe", "venvlauncher.exe",
+        )
+        binary = launcher.read_bytes()
+        if not any((templates / name).is_file() and (templates / name).read_bytes() == binary for name in names):
+            return ppid
+        # PROCESS_BASIC_INFORMATION ends with the inherited process ID (six pointer-sized slots).
+        info = (ctypes.c_size_t * 6)()
+        status = ctypes.windll.ntdll.NtQueryInformationProcess(handle, 0, info, ctypes.sizeof(info), None)
+        return int(info[5]) if status == 0 and info[4] == ppid and info[5] else ppid
+    except OSError:
+        return ppid
+    finally:
+        kernel.CloseHandle(handle)
+
+
 def _default_pid() -> int:
     """Return kernel-reported parent PID (never trusts forgeable RIGLOCK_PARENT_PID)."""
     ppid = os.getppid()
+    if sys.platform == "win32" and sys.prefix != sys.base_prefix and ppid > 0:
+        return _venv_invoker(ppid)
     return ppid if ppid > 0 else os.getpid()
 
 

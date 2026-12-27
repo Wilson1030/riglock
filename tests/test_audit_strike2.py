@@ -1,5 +1,6 @@
 """Strike-2 regression tests. // CHANGED"""
 
+from typing import Any
 import contextlib
 import sqlite3
 import subprocess
@@ -24,7 +25,7 @@ class TestAuditStrike2(unittest.TestCase):
             _init_repo(repo)
             _git(repo, "worktree", "add", "--detach", str(linked), "HEAD")
             paths = ["tests/test_app.py"]
-            args = dict(scope="test_edit", key_file=tmp_path / "key")
+            args: dict[str, Any] = dict(scope="test_edit", key_file=tmp_path / "key")
             issue_authorization_ticket(repo, paths=paths, **args)
             ticket = linked / AUTH_TICKET_REL
             ticket.parent.mkdir(exist_ok=True)
@@ -54,7 +55,7 @@ class TestAuditStrike2(unittest.TestCase):
             original = StateStore.renew_lease
             attempts = 0
 
-            def renew(store, scope, owner, **kwargs):
+            def renew(store: Any, scope: Any, owner: Any, **kwargs: Any) -> None:
                 nonlocal attempts
                 attempts += 1
                 if attempts == 1:
@@ -71,7 +72,7 @@ class TestAuditStrike2(unittest.TestCase):
             tmp_path = Path(td)
             lost = threading.Event()
 
-            def renew(store, scope, owner, **kwargs):
+            def renew(store: Any, scope: Any, owner: Any, **kwargs: Any) -> None:
                 lost.set()
                 raise LeaseContentionError(scope, owner_id="other", host_pid=1, expires_at=10)
 

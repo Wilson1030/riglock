@@ -48,7 +48,7 @@ def model_identity(model: str) -> tuple[str, str, tuple[int, ...]]:
     return prefix, family, version
 
 
-def _object(raw: bytes | str) -> dict:
+def _object(raw: bytes | str) -> dict[str, Any]:
     try:
         value = json.loads(raw)
     except (ValueError, RecursionError):
@@ -56,7 +56,7 @@ def _object(raw: bytes | str) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def _read_catalog(path: Path) -> dict:
+def _read_catalog(path: Path) -> dict[str, Any]:
     try:
         with path.open("rb") as stream:
             raw = stream.read(MAX_CATALOG_BYTES + 1)
@@ -65,7 +65,7 @@ def _read_catalog(path: Path) -> dict:
     return _object(raw) if len(raw) <= MAX_CATALOG_BYTES else {}
 
 
-def _atomic_json(path: Path, payload: dict, mode: int = 0o600) -> None:
+def _atomic_json(path: Path, payload: dict[str, Any], mode: int = 0o600) -> None:
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
         pending = Path(stream.name)
         try:
@@ -86,7 +86,7 @@ def _state_dir() -> Path:
     return Path(base) / "riglock" / "models"
 
 
-def _entries(payload: dict, provider: str, agent: str) -> list:
+def _entries(payload: dict[str, Any], provider: str, agent: str) -> list[Any]:
     result = payload.get("result")
     if isinstance(result, dict):
         matches = result.get("agent") == agent
@@ -102,7 +102,7 @@ def _entries(payload: dict, provider: str, agent: str) -> list:
     return fallback
 
 
-def _codex_entries() -> list:
+def _codex_entries() -> list[Any]:
     base = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     data = _read_catalog(base / "models_cache.json")
     models = data.get("models")
@@ -112,7 +112,7 @@ def _codex_entries() -> list:
             for item in models if isinstance(item, dict)]
 
 
-def _safe_entries(entries: list) -> list:
+def _safe_entries(entries: list[Any]) -> list[Any]:
     safe = []
     for entry in entries:
         model = _candidate(entry, None)
@@ -123,7 +123,7 @@ def _safe_entries(entries: list) -> list:
     return safe
 
 
-def _probe(orca: str, agent: str) -> dict | None:
+def _probe(orca: str, agent: str) -> dict[str, Any] | None:
     try:
         output = subprocess.run(
             [orca, "agent", "models", "--agent", agent, "--environment", "local", "--json"],
@@ -160,7 +160,7 @@ def _resolves_only_to_public(host: str, port: int) -> bool:
     return bool(addresses) and all(_is_public_address(address) for address in addresses)
 
 
-def _fetch_catalog(url: str) -> dict | None:
+def _fetch_catalog(url: str) -> dict[str, Any] | None:
     import threading
     from http.client import HTTPException
     from urllib.parse import urlsplit
@@ -170,7 +170,7 @@ def _fetch_catalog(url: str) -> dict | None:
         def redirect_request(self, *args: Any, **kwargs: Any) -> Any:
             return None
 
-    result: dict | None = None
+    result: dict[str, Any] | None = None
 
     def fetch() -> None:
         nonlocal result
@@ -196,7 +196,7 @@ def _fetch_catalog(url: str) -> dict | None:
     return None if worker.is_alive() else result
 
 
-def _cached_catalog(key: str, options: argparse.Namespace, load: Callable[[], dict | None]) -> dict | None:
+def _cached_catalog(key: str, options: argparse.Namespace, load: Callable[[], dict[str, Any] | None]) -> dict[str, Any] | None:
     if options.no_cache or getattr(options, "dry_run", False):
         return load()
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
@@ -244,7 +244,7 @@ def _candidate(entry: object, effort: object) -> str:
     return model if isinstance(model, str) else ""
 
 
-def _configured_tiers(manifest: dict) -> list[tuple[str, dict, str, str]]:
+def _configured_tiers(manifest: dict[str, Any]) -> list[tuple[str, dict[str, Any], str, str]]:
     tiers = manifest.get("model_tiers")
     if not isinstance(tiers, dict):
         return []
@@ -262,7 +262,7 @@ def _configured_tiers(manifest: dict) -> list[tuple[str, dict, str, str]]:
     return configured
 
 
-def _local_catalogs(agents: list[str], options: argparse.Namespace) -> dict[str, list]:
+def _local_catalogs(agents: list[str], options: argparse.Namespace) -> dict[str, list[Any]]:
     result = {"codex": _codex_entries()} if "codex" in agents else {}
     if options.offline:
         return result
@@ -279,13 +279,13 @@ def _local_catalogs(agents: list[str], options: argparse.Namespace) -> dict[str,
     return result
 
 
-def _public_catalogs(configured: list, options: argparse.Namespace) -> dict:
+def _public_catalogs(configured: list[Any], options: argparse.Namespace) -> dict[tuple[str, str], list[Any]]:
     if options.offline or not options.catalog_url:
         return {}
     pairs = sorted({(provider, agent) for _, _, provider, agent in configured})
     keys = [json.dumps(pair) for pair in pairs]
 
-    def read_public() -> dict | None:
+    def read_public() -> dict[str, Any] | None:
         raw = _fetch_catalog(options.catalog_url)
         return None if raw is None else {key: _safe_entries(_entries(raw, *pair)) for pair, key in zip(pairs, keys)}
 
@@ -295,7 +295,7 @@ def _public_catalogs(configured: list, options: argparse.Namespace) -> dict:
     return {pair: cached[key] for pair, key in zip(pairs, keys) if isinstance(cached.get(key), list)}
 
 
-def collect_updates(manifest: dict, options: argparse.Namespace) -> list[dict]:
+def collect_updates(manifest: dict[str, Any], options: argparse.Namespace) -> list[dict[str, Any]]:
     configured = _configured_tiers(manifest)
     if not configured:
         return []
@@ -331,7 +331,7 @@ def _manifest_lock(path: Path) -> Iterator[None]:
         yield
 
 
-def _apply(path: Path, updates: list[dict]) -> list[str]:
+def _apply(path: Path, updates: list[dict[str, Any]]) -> list[str]:
     path = path.resolve()
     with _manifest_lock(path):
         manifest = _object(path.read_bytes())
@@ -369,7 +369,7 @@ def _interactive(options: argparse.Namespace, stream: TextIO) -> bool:
             and not os.environ.get("CI") and sys.stdin.isatty() and stream.isatty())
 
 
-def _show(updates: list[dict], stream: TextIO, color: bool = False) -> None:
+def _show(updates: list[dict[str, Any]], stream: TextIO, color: bool = False) -> None:
     blue, reset = ("\x1b[38;2;10;132;255m", "\x1b[0m") if color else ("", "")
     print(f"{blue}Tier · Current Model -> Available Model{reset}", file=stream)
     for update in updates:
@@ -378,7 +378,7 @@ def _show(updates: list[dict], stream: TextIO, color: bool = False) -> None:
         print(f"{blue}{update['tier']}{reset} · {update['old']} -> {update['new']}{effort}", file=stream)
 
 
-def _choose(updates: list[dict], stream: TextIO) -> list[dict]:
+def _choose(updates: list[dict[str, Any]], stream: TextIO) -> list[dict[str, Any]]:
     try:
         print("Apply Model Updates? [a] All / [s] Select / [Enter] Skip: ", end="", file=stream, flush=True)
         choice = input().strip().lower()

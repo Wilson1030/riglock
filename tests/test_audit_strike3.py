@@ -1,5 +1,6 @@
 """Strike-3 regressions. // CHANGED"""
 
+from typing import Any
 import contextlib
 import sqlite3
 import tempfile
@@ -55,7 +56,7 @@ class TestAuditStrike3(unittest.TestCase):
                 acquired = threading.Event()
                 renew = StateStore.renew_lease
 
-                def pause_after_timeout(*args, **kwargs):
+                def pause_after_timeout(*args: Any, **kwargs: Any) -> Any:
                     try:
                         return renew(*args, **kwargs)
                     except LeaseContentionError as exc:
@@ -87,7 +88,9 @@ class TestAuditStrike3(unittest.TestCase):
                             manager.save({"task_id": "one", "value": "stale"})
                             self.fail("stale write returned successfully")
                     self.assertEqual(lost.exception.code, "LOCK_LOST")
-                    self.assertEqual(store.get_task("one")["value"], "fresh")
+                    task = store.get_task("one")
+                    assert task is not None
+                    self.assertEqual(task["value"], "fresh")
 
     def test_expired_fence(self) -> None:
         with tempfile.TemporaryDirectory() as td:

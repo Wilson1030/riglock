@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 import tempfile
+import venv
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -42,10 +45,22 @@ class TestSqliteLeaseLock(unittest.TestCase):
 
     def test_default_pid_ignores_forgeable_riglock_parent_pid(self) -> None:
         with patch.dict(os.environ, {"RIGLOCK_PARENT_PID": "999999"}, clear=False):
-            pid = _default_pid()
+            with patch.object(sys, "prefix", sys.base_prefix):
+                pid = _default_pid()
         self.assertNotEqual(pid, 999999)
         expected = os.getppid() if os.getppid() > 0 else os.getpid()
         self.assertEqual(pid, expected)
+
+    def test_venv_lock_owner_is_live_invoker_after_launcher_exits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            venv.EnvBuilder(with_pip=False).create(tmp)
+            exe = Path(tmp) / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+            code = "from riglock.tasks.state import _default_pid; print(_default_pid())"
+            result = subprocess.check_output(
+                [str(exe), "-B", "-c", code], cwd=Path(__file__).resolve().parents[1],
+                env={**os.environ, "RIGLOCK_PARENT_PID": "999999"}, text=True,
+            )
+            self.assertEqual(int(result), os.getpid())
 
     def test_legacy_state_json_migrated_read_only_into_sqlite(self) -> None:
         from riglock.storage.store import StateStore

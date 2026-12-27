@@ -88,6 +88,13 @@ _TS_REQUIRE_RE = re.compile(
 _JSONC_COMMENT_RE = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/')
 _JSONC_COMMA_RE = re.compile(r'"(?:\\.|[^"\\])*"|,(\s*[}\]])')
 
+INSTALL_HINTS = {
+    "ruff": "python -m pip install ruff",
+    "mypy": "python -m pip install mypy",
+    "pytest": "python -m pip install pytest",
+    "tsc": "npm install --save-dev typescript",
+}
+
 TOOL_DEFS: dict[str, dict[str, Any]] = {
     "ruff": {"cmd": ["ruff", "check", "."], "kind": "python"},
     "mypy": {"cmd": ["mypy", "."], "kind": "python"},
@@ -1747,7 +1754,7 @@ def run_toolchain_probe(
                 is_req = tool in required_set
                 results.append({
                     "tool": tool, "required": is_req, "status": "FAIL" if is_req else "SKIP",
-                    "exit_code": 1 if is_req else None, "reason": f"Tool {tool!r} not found on PATH",
+                    "exit_code": 1 if is_req else None, "reason": f"Tool {tool!r} not found on PATH. {INSTALL_HINTS.get(tool, 'Check PATH.')}",
                     "stdout": "", "stderr": "",
                 })
                 continue

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from typing import Any
 import argparse
 import json
 import math
@@ -79,7 +80,7 @@ def _tokens(row: dict[str, object]) -> int | float | None:
 
 
 def _recent_metrics(path: Path) -> dict[str, float]:
-    rows: deque[dict] = deque(maxlen=8)
+    rows: deque[dict[str, Any]] = deque(maxlen=8)
     with path.open(encoding="utf-8", errors="replace") as stream:
         for line in stream:
             try:
@@ -123,7 +124,7 @@ def add_audit_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def run_audit(args: argparse.Namespace) -> int:
-    recommendations: list[dict] = []
+    recommendations: list[dict[str, Any]] = []
     try:
         limits = (args.max_doc_bytes, args.max_single_doc_bytes, args.max_loc_growth,
                   args.max_strike_rate, args.max_latency_ms, args.max_tokens)

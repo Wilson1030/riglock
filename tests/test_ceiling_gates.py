@@ -5,6 +5,7 @@ wired into git_gate and ci-verify, architecture_boundaries enforced in both
 gates, strike -> rule promotion, and RigLock dogfooding its own .riglock/.
 """
 
+import shutil
 import contextlib
 import io
 import json
@@ -30,7 +31,7 @@ def _commit_all(root: Path, message: str) -> str:
 
 
 class CommentNoiseTests(unittest.TestCase):
-    def test_narration_comment_fails_with_actionable_fix_hint(self):
+    def test_narration_comment_fails_with_actionable_fix_hint(self) -> None:
         source = "# CHANGED: renamed helper\nVALUE = 1\n"
         hits = sqg.detect_comment_noise("app.py", [(1, "# CHANGED: renamed helper")], source=source)
         self.assertEqual(len(hits), 1)
@@ -38,14 +39,14 @@ class CommentNoiseTests(unittest.TestCase):
         self.assertEqual(hits[0]["line"], 1)
         self.assertIn("Delete narration/dead-code comment", hits[0]["fix_hint"])
 
-    def test_narration_trailing_comment_and_ts_slashes_are_detected(self):
+    def test_narration_trailing_comment_and_ts_slashes_are_detected(self) -> None:
         source = "VALUE = 1  # FIXED: off by one\n"
         hits = sqg.detect_comment_noise("app.py", [(1, source.rstrip())], source=source)
         self.assertEqual([h["rule_id"] for h in hits], ["COMMENT_NOISE"])
         ts_hits = sqg.detect_comment_noise("app.ts", [(1, "// UPDATED: new flag")])
         self.assertEqual([h["line"] for h in ts_hits], [1])
 
-    def test_clean_why_comments_directives_and_docstrings_pass(self):
+    def test_clean_why_comments_directives_and_docstrings_pass(self) -> None:
         source = (
             '"""Module docstring: why this exists."""\n'
             "# Retry once because the provider drops the first connection.\n"
@@ -56,11 +57,11 @@ class CommentNoiseTests(unittest.TestCase):
         added = [(idx, line) for idx, line in enumerate(source.splitlines(), 1)]
         self.assertEqual(sqg.detect_comment_noise("app.py", added, source=source), [])
 
-    def test_narration_inside_string_literal_is_not_flagged(self):
+    def test_narration_inside_string_literal_is_not_flagged(self) -> None:
         source = 'MESSAGE = "# CHANGED: not a comment"\n'
         self.assertEqual(sqg.detect_comment_noise("app.py", [(1, source.rstrip())], source=source), [])
 
-    def test_commented_out_dead_code_block_fails_and_prose_block_passes(self):
+    def test_commented_out_dead_code_block_fails_and_prose_block_passes(self) -> None:
         dead = "# total = compute_total()\n# print(total)\n# return total\n"
         hits = sqg.detect_comment_noise(
             "app.py", list(enumerate(dead.splitlines(), 1)), source=dead,
@@ -72,7 +73,7 @@ class CommentNoiseTests(unittest.TestCase):
         prose = "# Retry once because the upstream proxy drops idle connections\n# and the CLI would otherwise exit with a confusing timeout error\n# before the user sees the actionable hint.\n"
         self.assertEqual(sqg.detect_comment_noise("app.py", list(enumerate(prose.splitlines(), 1)), source=prose), [])
 
-    def test_license_header_and_type_directive_block_pass(self):
+    def test_license_header_and_type_directive_block_pass(self) -> None:
         license_block = (
             "# Copyright 2025 RigLock Authors\n"
             "# Licensed under the MIT License\n"
@@ -83,13 +84,13 @@ class CommentNoiseTests(unittest.TestCase):
         )
         self.assertEqual(hits, [])
 
-    def test_js_commented_out_block_is_detected(self):
+    def test_js_commented_out_block_is_detected(self) -> None:
         js = "// const total = computeTotal();\n// console.log(total);\n// return total;\n"
         hits = sqg.detect_comment_noise("app.ts", list(enumerate(js.splitlines(), 1)))
         self.assertEqual(len(hits), 1)
         self.assertEqual(hits[0]["rule_id"], "COMMENT_NOISE")
 
-    def test_git_gate_check_comment_noise_is_diff_scoped_red_then_green(self):
+    def test_git_gate_check_comment_noise_is_diff_scoped_red_then_green(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             _init_repo(repo, {"app.py": "VALUE = 1\n"})
@@ -104,7 +105,7 @@ class CommentNoiseTests(unittest.TestCase):
             _commit_all(repo, "green")
             self.assertEqual(git_gate.check_comment_noise(repo, ("HEAD~1..HEAD",)), [])
 
-    def test_pre_commit_check_blocks_staged_comment_noise(self):
+    def test_pre_commit_check_blocks_staged_comment_noise(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             _init_repo(repo, {"app.py": "VALUE = 1\n"})
@@ -126,7 +127,7 @@ class CommentNoiseTests(unittest.TestCase):
 
 
 class ToolchainProbeGateTests(unittest.TestCase):
-    def test_git_gate_static_check_fails_closed_on_missing_required_tool(self):
+    def test_git_gate_static_check_fails_closed_on_missing_required_tool(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             _write_files(repo, {"pkg/app.py": "VALUE = 1\n"})
@@ -136,11 +137,11 @@ class ToolchainProbeGateTests(unittest.TestCase):
             self.assertEqual([v["rule_id"] for v in violations], ["REQUIRED_TOOL_MISSING"])
             self.assertEqual(status["status"], "FAIL")
 
-    def test_git_gate_static_check_optional_toolchain_skips_cleanly_when_absent(self):
+    def test_git_gate_static_check_optional_toolchain_skips_cleanly_when_absent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             _write_files(repo, {"pkg/app.py": "VALUE = 1\n"})
-            with patch.object(sqg.shutil, "which", return_value=None):
+            with patch.object(shutil, "which", return_value=None):
                 violations, status = git_gate._run_static_quality_check(
                     repo, {"toolchain": {"typecheck": True}}, ["pkg/app.py"],
                 )
@@ -148,12 +149,12 @@ class ToolchainProbeGateTests(unittest.TestCase):
             self.assertEqual(status["status"], "PASS")
             self.assertEqual(status["toolchain"]["status"], "SKIP")
 
-    def test_toolchain_failure_fails_closed_when_tool_runs_and_fails(self):
+    def test_toolchain_failure_fails_closed_when_tool_runs_and_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             _write_files(repo, {"pkg/app.py": "VALUE = 1\n"})
-            with patch.object(sqg.shutil, "which", return_value="/usr/bin/mypy"), patch.object(
-                sqg.subprocess, "run",
+            with patch.object(shutil, "which", return_value="/usr/bin/mypy"), patch.object(
+                subprocess, "run",
                 return_value=subprocess.CompletedProcess(["mypy"], 1, "", "app.py:1: error"),
             ):
                 violations, status = git_gate._run_static_quality_check(
@@ -162,7 +163,7 @@ class ToolchainProbeGateTests(unittest.TestCase):
             self.assertEqual([v["rule_id"] for v in violations], ["TOOLCHAIN_PROBE_FAILED"])
             self.assertEqual(status["toolchain"]["status"], "FAIL")
 
-    def test_evaluate_repo_reads_policy_require_tools_and_fails_closed(self):
+    def test_evaluate_repo_reads_policy_require_tools_and_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             _write_files(repo, {
@@ -178,7 +179,7 @@ class ToolchainProbeGateTests(unittest.TestCase):
             _write_files(repo, {".project/RISK_POLICY.json": json.dumps({"toolchain": {"typecheck": False}})})
             self.assertTrue(sqg.evaluate_repo(repo)["passed"])
 
-    def test_ci_verify_enforces_required_tool_red_then_green(self):
+    def test_ci_verify_enforces_required_tool_red_then_green(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             base = _init_repo(repo, {
@@ -200,7 +201,7 @@ class ToolchainProbeGateTests(unittest.TestCase):
 
 
 class ArchitectureBoundaryGateTests(unittest.TestCase):
-    def test_git_gate_static_check_rejects_cross_layer_import_and_passes_clean(self):
+    def test_git_gate_static_check_rejects_cross_layer_import_and_passes_clean(self) -> None:
         policy = {
             "architecture_boundaries": [{
                 "rule_id": "CORE_NO_CLI",
@@ -223,7 +224,7 @@ class ArchitectureBoundaryGateTests(unittest.TestCase):
             self.assertEqual(violations, [])
             self.assertEqual(status["status"], "PASS")
 
-    def test_pinned_main_boundaries_cannot_be_bypassed_from_worktree(self):
+    def test_pinned_main_boundaries_cannot_be_bypassed_from_worktree(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             base = _init_repo(repo, {
@@ -250,7 +251,7 @@ class ArchitectureBoundaryGateTests(unittest.TestCase):
             )
             self.assertEqual([v["rule_id"] for v in violations], ["CORE_NO_CLI"])
 
-    def test_ci_verify_enforces_architecture_boundaries_red_then_green(self):
+    def test_ci_verify_enforces_architecture_boundaries_red_then_green(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             base = _init_repo(repo, {
@@ -284,7 +285,7 @@ class ArchitectureBoundaryGateTests(unittest.TestCase):
 
 
 class PromotionTests(unittest.TestCase):
-    def test_promote_pattern_to_invariant_is_self_verified_and_blocks_red(self):
+    def test_promote_pattern_to_invariant_is_self_verified_and_blocks_red(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             _write_files(repo, {"src/app.py": "VALUE = 1\n"})
@@ -302,7 +303,7 @@ class PromotionTests(unittest.TestCase):
             self.assertEqual(red["status"], "fail")
             self.assertEqual(red["violations"][0]["id"], "no-print-debug")
 
-    def test_promote_rejects_pattern_whose_red_example_never_triggers(self):
+    def test_promote_rejects_pattern_whose_red_example_never_triggers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             _write_files(repo, {"src/app.py": "VALUE = 1\n"})
@@ -313,7 +314,7 @@ class PromotionTests(unittest.TestCase):
             self.assertEqual(out["status"], "fail")
             self.assertFalse((repo / ".riglock" / "invariants" / "never-matches.json").exists())
 
-    def test_promote_pattern_to_custom_diff_rule_blocks_matching_diff(self):
+    def test_promote_pattern_to_custom_diff_rule_blocks_matching_diff(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             _init_repo(repo, {"src/app.py": "VALUE = 1\n", ".project/RISK_POLICY.json": "{}"})
@@ -335,7 +336,7 @@ class PromotionTests(unittest.TestCase):
             _commit_all(repo, "green")
             self.assertEqual(git_gate.check_custom_diff_rules(repo, policy, ("HEAD~1..HEAD",)), [])
 
-    def test_cli_promote_emits_json_and_exit_code(self):
+    def test_cli_promote_emits_json_and_exit_code(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             _write_files(repo, {"src/app.py": "VALUE = 1\n"})
@@ -351,7 +352,7 @@ class PromotionTests(unittest.TestCase):
             self.assertEqual(payload["target"], "invariant")
             self.assertTrue(payload["self_verified"])
 
-    def test_git_gate_promote_cli_still_appends_custom_diff_rule(self):
+    def test_git_gate_promote_cli_still_appends_custom_diff_rule(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             _init_repo(repo, {".project/RISK_POLICY.json": json.dumps({"custom_diff_rules": []})})
@@ -368,7 +369,7 @@ class PromotionTests(unittest.TestCase):
 
 
 class SkeletonCeilingTests(unittest.TestCase):
-    def test_python_lib_skeleton_ships_strict_config_invariants_and_boundaries(self):
+    def test_python_lib_skeleton_ships_strict_config_invariants_and_boundaries(self) -> None:
         from riglock.tasks import skeleton
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -402,13 +403,13 @@ class SkeletonCeilingTests(unittest.TestCase):
 
 
 class DogfoodRigLockTests(unittest.TestCase):
-    def test_riglock_invariants_are_self_verified_and_pass(self):
+    def test_riglock_invariants_are_self_verified_and_pass(self) -> None:
         verified = invariants.verify_invariants(PROJECT_ROOT, all_rules=True)
         self.assertEqual(verified["status"], "pass", verified)
         self.assertGreaterEqual(verified["verified"], 3)
         self.assertEqual(invariants.check_invariants(PROJECT_ROOT)["status"], "pass")
 
-    def test_riglock_architecture_boundaries_isolate_layers(self):
+    def test_riglock_architecture_boundaries_isolate_layers(self) -> None:
         rules = sqg.load_boundary_rules(PROJECT_ROOT, None)
         rule_ids = {r["rule_id"] for r in rules}
         self.assertIn("HARNESS_NO_UPWARD_IMPORT", rule_ids)
@@ -417,7 +418,7 @@ class DogfoodRigLockTests(unittest.TestCase):
         report = sqg.evaluate_repo(PROJECT_ROOT, typecheck=False)
         self.assertTrue(report["passed"], report["violations"])
 
-    def test_riglock_ratchet_and_render_are_green(self):
+    def test_riglock_ratchet_and_render_are_green(self) -> None:
         self.assertEqual(ratchet.check_ratchet(PROJECT_ROOT)["status"], "pass")
         from riglock.tasks import renderer
 

@@ -148,6 +148,27 @@ def infer_install_context(
     }
 
 
+def _tool_checks(root: Path) -> list[dict[str, Any]]:
+    from riglock.harnesses.static_quality_gate import (
+        INSTALL_HINTS, _resolve_tool_executable, load_policy_strict, toolchain_settings,
+    )
+
+    checks: list[dict[str, Any]] = []
+    policy, errors = load_policy_strict(root / ".project" / "RISK_POLICY.json")
+    if errors:
+        checks.append(_check_entry("policy", "fail", ", ".join(errors)))
+    required = toolchain_settings(policy)["require_tools"]
+    for tool in dict.fromkeys([*INSTALL_HINTS, *required]):
+        exe = _resolve_tool_executable(tool, root)
+        if exe:
+            checks.append(_check_entry(tool, "ok", exe))
+        else:
+            level = "fail" if tool in required else "skip"
+            checks.append(_check_entry(tool, level, f"{tool} missing ({'required' if tool in required else 'optional'})",
+                                       INSTALL_HINTS.get(tool, f"Add {tool} to PATH.")))
+    return checks
+
+
 def run_doctor(
     repo_root: Path | str | None = None,
     manifest_path: Path | str | None = None,
@@ -200,6 +221,7 @@ def run_doctor(
     except DispatchError as exc:
         key_status = ("fail", str(exc), "Use a file with 64 hexadecimal characters outside repositories and evidence.")
     checks.append(_check_entry("hmac_key", *key_status))
+    checks.extend(_tool_checks(Path(repo_root or ".").resolve()))
 
     if repo_root is not None:
         root = Path(repo_root).resolve()

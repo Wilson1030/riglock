@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from riglock.policy import assertions
+import os
+from typing import Any
 import contextlib
 import hashlib
 import io
@@ -16,7 +19,7 @@ from pathlib import Path
 
 from riglock import cli
 from riglock.harnesses import git_gate
-from riglock.tasks import TaskManager, proof, renderer, snapshot, spec_compiler
+from riglock.tasks import TaskManager, renderer, snapshot, spec_compiler
 from riglock.tasks.state import TaskError
 from riglock.tasks.prompt import (
     PER_FEATURE_DELTA_MARKER,
@@ -94,11 +97,11 @@ def _make_repo(
     *,
     implemented: bool = False,
     with_mul: bool = False,
-    fmap_mutator=None,
-    test_mutator=None,
+    fmap_mutator: Any=None,
+    test_mutator: Any=None,
     extra_files: dict[str, str] | None = None,
-    fast_test_cmd=None,
-    acceptance_tests=None,
+    fast_test_cmd: Any=None,
+    acceptance_tests: Any=None,
 ) -> Path:
     repo = tmp / "repo"
     repo.mkdir(parents=True, exist_ok=True)
@@ -115,7 +118,7 @@ def _make_repo(
     (repo / "tests" / "test_app.py").write_text(_test_source("app", "add", 3), encoding="utf-8")
 
     skeleton_defaults: dict[str, str] = {"app.py": APP_STUB}
-    features: dict[str, dict] = {
+    features: dict[str, dict[str, Any]] = {
         "add": {
             "summary": "Integer addition",
             "risk_tier": "fast",
@@ -144,7 +147,7 @@ def _make_repo(
             "invariants": [],
         }
 
-    fmap: dict = {
+    fmap: dict[str, Any] = {
         "version": 1,
         "goal": "Expose deterministic integer arithmetic helpers.",
         "non_goals": ["No floating point math", "No CLI entrypoint"],
@@ -201,14 +204,14 @@ def _make_repo(
     return repo
 
 
-def _prepared_repo(tmp: Path, **kwargs) -> Path:
+def _prepared_repo(tmp: Path, **kwargs: Any) -> Path:
     repo = _make_repo(tmp, **kwargs)
     out = renderer.render_and_write(repo)
     assert out["status"] == "ok", out
     return repo
 
 
-def _snapshot_state(repo: Path, *, feature: str = "add", paths: list[str] | None = None, **overrides) -> dict:
+def _snapshot_state(repo: Path, *, feature: str = "add", paths: list[str] | None = None, **overrides: Any) -> dict[str, Any]:
     state = {
         "task_id": "t1",
         "state": "approved",
@@ -250,7 +253,7 @@ class TestItem5ContractAndSpecCompiler(unittest.TestCase):
             self.assertEqual(contract["features"]["mul"]["prerequisites"], ["add"])
 
     def test_contract_rejects_gotchas_at_root_and_feature(self) -> None:
-        def mutate(fmap: dict) -> dict:
+        def mutate(fmap: dict[str, Any]) -> dict[str, Any]:
             fmap["gotchas"] = ["root gotcha must not enter contract"]
             fmap["features"]["add"]["gotchas"] = ["feature gotcha must not enter contract"]
             return fmap
@@ -265,7 +268,7 @@ class TestItem5ContractAndSpecCompiler(unittest.TestCase):
             self.assertGreaterEqual(len(gotcha_violations), 2)
 
     def test_contract_rejects_missing_root_fields_and_bad_skeleton_hash(self) -> None:
-        def mutate(fmap: dict) -> dict:
+        def mutate(fmap: dict[str, Any]) -> dict[str, Any]:
             fmap["goal"] = "  "
             fmap["non_goals"] = []
             fmap["io_contract"] = {}
@@ -282,7 +285,7 @@ class TestItem5ContractAndSpecCompiler(unittest.TestCase):
             self.assertIn("CONTRACT_IO_INVALID", codes)
             self.assertIn("CONTRACT_SKELETON_HASH_MISMATCH", codes)
 
-        def missing(fmap: dict) -> dict:
+        def missing(fmap: dict[str, Any]) -> dict[str, Any]:
             for key in ("goal", "non_goals", "io_contract", "skeleton_defaults", "skeleton_defaults_hash"):
                 fmap.pop(key, None)
             return fmap
@@ -294,7 +297,7 @@ class TestItem5ContractAndSpecCompiler(unittest.TestCase):
             self.assertGreaterEqual(len(res["violations"]), 5)
 
     def test_contract_rejects_missing_prerequisites_and_public_interfaces(self) -> None:
-        def mutate(fmap: dict) -> dict:
+        def mutate(fmap: dict[str, Any]) -> dict[str, Any]:
             fmap["features"]["add"].pop("prerequisites")
             fmap["features"]["add"].pop("public_interfaces")
             return fmap
@@ -406,7 +409,7 @@ class TestItem5ContractAndSpecCompiler(unittest.TestCase):
         with self.assertRaises(ValueError):
             spec_compiler.parse_public_interface("def _private(a: int) -> int")
 
-        def mutate(fmap: dict) -> dict:
+        def mutate(fmap: dict[str, Any]) -> dict[str, Any]:
             fmap["features"]["add"]["public_interfaces"] = ["def add(a, b) -> int"]
             return fmap
 
@@ -417,7 +420,7 @@ class TestItem5ContractAndSpecCompiler(unittest.TestCase):
             self.assertIn("PUBLIC_INTERFACE_INVALID", {v["rule_id"] for v in res["violations"]})
 
     def test_stub_precompile_rejects_skeleton_syntax_error(self) -> None:
-        def mutate(fmap: dict) -> dict:
+        def mutate(fmap: dict[str, Any]) -> dict[str, Any]:
             fmap["skeleton_defaults"] = {"app.py": "def add(a: int, b: int) -> int\n    raise NotImplementedError\n"}
             fmap["skeleton_defaults_hash"] = _sha(_canonical(fmap["skeleton_defaults"]))
             return fmap
@@ -431,7 +434,7 @@ class TestItem5ContractAndSpecCompiler(unittest.TestCase):
     def test_contract_rejects_skeleton_stub_signature_mismatch(self) -> None:
         mismatched = 'def add(x: str, y: str, z: int = 0) -> str:\n    raise NotImplementedError("add")\n'
 
-        def mutate(fmap: dict) -> dict:
+        def mutate(fmap: dict[str, Any]) -> dict[str, Any]:
             fmap["skeleton_defaults"] = {"app.py": mismatched}
             fmap["skeleton_defaults_hash"] = _sha(_canonical(fmap["skeleton_defaults"]))
             return fmap
@@ -445,7 +448,7 @@ class TestItem5ContractAndSpecCompiler(unittest.TestCase):
     def test_contract_rejects_untyped_vararg_kwarg_in_skeleton(self) -> None:
         vararg_stub = 'def add(*args, **kwargs) -> int:\n    raise NotImplementedError("add")\n'
 
-        def mutate(fmap: dict) -> dict:
+        def mutate(fmap: dict[str, Any]) -> dict[str, Any]:
             fmap["skeleton_defaults"] = {"app.py": vararg_stub}
             fmap["skeleton_defaults_hash"] = _sha(_canonical(fmap["skeleton_defaults"]))
             return fmap
@@ -527,7 +530,7 @@ class TestItem5ContractAndSpecCompiler(unittest.TestCase):
             self.assertGreaterEqual(report["cases"]["happy"]["nontrivial_assertions"], 1)
 
     def test_fast_feature_without_behavioral_flag_still_enforces_density_and_red(self) -> None:
-        def drop_behavioral(fmap: dict) -> dict:
+        def drop_behavioral(fmap: dict[str, Any]) -> dict[str, Any]:
             fmap["features"]["add"].pop("behavioral", None)
             return fmap
 
@@ -562,8 +565,8 @@ class TestItem5ContractAndSpecCompiler(unittest.TestCase):
     def test_constant_fold_pow_is_bounded(self) -> None:
         import ast as _ast
 
-        def fold(expr: str):
-            return proof._constant_fold(_ast.parse(expr, mode="eval").body)
+        def fold(expr: str) -> tuple[bool, Any]:
+            return assertions.constant_fold(_ast.parse(expr, mode="eval").body)
 
         ok, value = fold("2 ** 10")
         self.assertTrue(ok)
@@ -577,7 +580,8 @@ class TestItem5ContractAndSpecCompiler(unittest.TestCase):
         self.assertEqual(fold("2 ** -100000"), (False, None))
         # Tautology via an unbounded pow must not be treated as a constant tautology.
         tree = _ast.parse("assert 2 ** 100000 == 0")
-        self.assertFalse(proof._is_trivial_py_assert(tree.body[0]))
+        assert isinstance(tree.body[0], _ast.Assert)
+        self.assertFalse(assertions.is_trivial_py_assert(tree.body[0]))
 
     def test_fast_test_cmd_argv_array_and_no_shell_true(self) -> None:
         argv = spec_compiler.parse_fast_test_cmd(["{PYTHON}", "-B", "tests/test_app.py"])
@@ -1141,7 +1145,7 @@ class TestItem6Renderer(unittest.TestCase):
 
 
 class TestItem7Prompt(unittest.TestCase):
-    def test_dependency_signature_once(self):
+    def test_dependency_signature_once(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
             (repo / "a.py").write_text("import b", encoding="utf-8")
@@ -1150,7 +1154,7 @@ class TestItem7Prompt(unittest.TestCase):
             self.assertEqual(pack["prompt"].count("def neighbor("), 1)
             self.assertEqual(pack["sliced_skeleton_files"], ["b.py"])
 
-    def test_byte_cap_manifest(self):
+    def test_byte_cap_manifest(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
             for name in ("a.py", "b.py"):
@@ -1323,29 +1327,29 @@ class TestItem7Prompt(unittest.TestCase):
             self.assertIn("AssertionError: last_non_empty_1", location_block)
 
 
-def _publish_snapshot(repo, target, barrier, results):
+def _publish_snapshot(repo: Path, target: Path, barrier: Any, results: Any) -> None:
     from unittest.mock import patch
 
-    publish = snapshot.os.link
-    replace = snapshot.os.replace
+    publish = os.link
+    replace = os.replace
     resolved_target = Path(target).resolve()
 
-    def synchronized(fn):
-        def write(src, dst):
+    def synchronized(fn: Any) -> Any:
+        def write(src: Any, dst: Any) -> Any:
             if Path(dst).resolve() == resolved_target:
                 barrier.wait(timeout=30)
             return fn(src, dst)
         return write
 
-    with patch.object(snapshot.os, "link", synchronized(publish)), patch.object(
-        snapshot.os, "replace", synchronized(replace)
+    with patch.object(os, "link", synchronized(publish)), patch.object(
+        os, "replace", synchronized(replace)
     ):
         result = snapshot.build_confirmation_snapshot(repo, out_path=target)
         results.put((result["code"], result.get("snapshot_sha256")))
 
 
 class TestItem8SnapshotConfirm(unittest.TestCase):
-    def test_concurrent_publish(self):
+    def test_concurrent_publish(self) -> None:
         ctx = multiprocessing.get_context("spawn")
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1441,7 +1445,7 @@ class TestItem8SnapshotConfirm(unittest.TestCase):
             self.assertFalse((repo / ".project" / "SNAPSHOT.json").exists())
 
     def test_confirm_rejects_overlapping_owned_files_without_prerequisites(self) -> None:
-        def mutate(fmap: dict) -> dict:
+        def mutate(fmap: dict[str, Any]) -> dict[str, Any]:
             fmap["skeleton_defaults"]["extra.py"] = 'def add2(a: int, b: int) -> int:\n    raise NotImplementedError("add2")\n'
             fmap["skeleton_defaults_hash"] = _sha(_canonical(fmap["skeleton_defaults"]))
             fmap["features"]["add2"] = {
@@ -1467,7 +1471,7 @@ class TestItem8SnapshotConfirm(unittest.TestCase):
             self.assertEqual(res["status"], "fail")
             self.assertIn("OWNED_FILES_OVERLAP_UNORDERED", {v["rule_id"] for v in res["violations"]})
 
-        def ordered(fmap: dict) -> dict:
+        def ordered(fmap: dict[str, Any]) -> dict[str, Any]:
             mutate(fmap)
             fmap["features"]["add2"]["prerequisites"] = ["add"]
             return fmap
@@ -1482,7 +1486,7 @@ class TestItem8SnapshotConfirm(unittest.TestCase):
             self.assertEqual(res["status"], "pass", res.get("violations"))
 
     def test_confirm_rejects_gotchas(self) -> None:
-        def mutate(fmap: dict) -> dict:
+        def mutate(fmap: dict[str, Any]) -> dict[str, Any]:
             fmap["features"]["add"]["gotchas"] = ["watch out"]
             return fmap
 
