@@ -1070,6 +1070,9 @@ class TaskManager:
                 worktree, decision.get("changed_files", []), computed_risk, policy, commands, main_sha, timeout,
                 allow_env=allow_env,
             )
+            if mutation == "UNMEASURED":  # // CHANGED
+                state["risk"] = "high"
+                return CheckOutcome(id="mutation_probe", status="missing", evidence={"reason": mutation_reason})
             if mutation == "FAIL":
                 return CheckOutcome(
                     id="mutation_probe",
@@ -1148,6 +1151,13 @@ class TaskManager:
         state["checks"] = checks
         state["mutation"], state["mutation_reason"] = mutation, mutation_reason
 
+        if mutation == "UNMEASURED":
+            if current_state in {"gated", "ready_to_merge"}:
+                state["state"] = "approved"
+            state["oracle_direct"] = state["hmac_verified"] = False
+            self.save(state)
+            self._append_ledger(state, event="gate", verdict="UNMEASURED", risk="high")
+            raise TaskError("MUTATION_UNMEASURED", mutation_reason)
         if not ok:
             fingerprint = compute_failure_fingerprint(checks, mutation=mutation, mutation_reason=mutation_reason)
             prev_fingerprint = str(state.get("last_failure_fingerprint") or "")
@@ -1296,21 +1306,24 @@ class TaskManager:
         if risk not in {"standard", "high"}:
             return "SKIP", f"risk_tier is {risk}"
         test_cmd = git_gate._find_python_test_command(policy, commands)
-        if not test_cmd:
-            return "SKIP", "no Python test command in VERIFY_COMMANDS.json"
+
         try:
             from riglock.harnesses import mutation_probe
         except ImportError:
             import mutation_probe  # type: ignore
         report = mutation_probe.run_mutation_probe(
-            repo=worktree, test_cmd=test_cmd, base=main_sha,
+            repo=worktree, test_cmd=test_cmd or "", base=main_sha, allow_untracked=policy.get("allow_untracked") is True,
             max_mutants=int(policy.get("max_mutants", 8)),
-            timeout=min(60, max(5, int(timeout))),
+            timeout=max(5, int(timeout)),
             env=scrubbed_env(allow_env, extra={"PED_REPO_ROOT": str(worktree)}),
         )
         status = str(report.get("status", "FAIL"))
         if status in {"PASS", "NO_MUTANTS_IN_DIFF"}:
             return status, ""
+        if status == "UNMEASURED":
+            return status, str(report.get("reason", "timeout"))
+        if report.get("survivors"):
+            return "FAIL", json.dumps(report["survivors"][0], sort_keys=True)
         return "FAIL", (f"mutation_probe {status}: survived={report.get('survived')} "
                         f"tested={report.get('mutants_tested')}")
 
