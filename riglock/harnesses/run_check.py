@@ -39,6 +39,9 @@ ERROR_PATTERNS = re.compile(
 )
 
 
+BYPASS_CACHE_OPTION = "--no-cache"  # // CHANGED Explicit standalone diagnostic only.
+
+
 def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
 
@@ -308,7 +311,7 @@ def main() -> int:
     parser.add_argument("--assertion-id", default="", help="Optional assertion ID key in verify_ledger.json.")
     parser.add_argument("--input-digest", default="", help="Optional input digest override for verify_ledger.json.")
     parser.add_argument("--input-files", default="", help="Comma-separated declared input files to hash for cache safety.")
-    parser.add_argument("--no-cache", action="store_true", help="Bypass verify_ledger.json cache and force execution.")
+    parser.add_argument(BYPASS_CACHE_OPTION, action="store_true", help="Bypass verify_ledger.json cache and force execution.")
     args = parser.parse_args()
 
     if not args.cmd and not args.eval_project and not args.eval_proof:

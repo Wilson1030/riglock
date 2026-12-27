@@ -13,7 +13,6 @@ os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
 sys.dont_write_bytecode = True
 
 from riglock import __version__  # noqa: E402
-from riglock.adapters import SUPPORTED_HOSTS  # noqa: E402
 
 COST_PROFILES = ("lean", "balanced", "full")
 PRESETS = ("auto", "dual", "single", "gate-only")
@@ -38,7 +37,18 @@ class _RigLockVersionAction(argparse.Action):
         parser.exit()
 
 
+def _check_options(p_pre: argparse.ArgumentParser) -> None:  # // CHANGED
+    p_pre.add_argument("--repo", default=".", help="Target git repository root")
+    p_pre.add_argument("--spine", choices=("auto", "python", "bitelock"), default="auto",
+                       help="Auto enforces the Python staged guard and accepts compatible BiteLock results")
+    p_pre.add_argument("--format", choices=("text", "json"), default="text")
+
+    p_pre.add_argument("--fix", action="store_true", help="Remove staged Python narration comments and recheck")
+    p_pre.add_argument("--dry-run", action="store_true", help="Preview --fix without editing files")
+
+
 def build_parser() -> argparse.ArgumentParser:
+    from riglock.adapters import SUPPORTED_HOSTS
     from riglock.harnesses.context_audit_monitor import add_audit_arguments
     from riglock.models import add_catalog_arguments
     from riglock.wizard import add_wizard_arguments
@@ -146,10 +156,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp.add_argument("--manifest", default=None, help=argparse.SUPPRESS)
 
     p_pre = sub.add_parser("pre-commit", aliases=["check"], help="Run staged pre-commit check via GateSpine (BiteLock or Python)")
-    p_pre.add_argument("--repo", default=".", help="Target git repository root")
-    p_pre.add_argument("--spine", choices=("auto", "python", "bitelock"), default="auto",
-                       help="Auto enforces the Python staged guard and accepts compatible BiteLock results")
-    p_pre.add_argument("--format", choices=("text", "json"), default="text")
+    _check_options(p_pre)
 
     p_init = sub.add_parser("init", help="Run the 5-step RigLock interactive setup wizard")
     add_wizard_arguments(p_init)
@@ -298,6 +305,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_inv = sub.add_parser("invariant", help="Self-compiling portable invariants (.riglock/invariants/)")
     inv_sub = p_inv.add_subparsers(dest="invariant_command", required=True)
+    draft_parser = inv_sub.add_parser("draft")
+    draft_parser.add_argument("--from-failure", required=True)
+    draft_parser.add_argument("--repo", type=Path, default=Path("."))
     p_inv_add = inv_sub.add_parser("add", help="Self-verify and add an invariant JSON spec")
     p_inv_add.add_argument("--repo", default=".")
     p_inv_add.add_argument("--file", default="", help="Path to invariant JSON spec file")
@@ -601,8 +611,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     from riglock.stdio import configure_utf8_stdio
 
     configure_utf8_stdio()
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    if tokens[:1] == ["check"]:
+        parser = argparse.ArgumentParser(prog="riglock check")
+        _check_options(parser)
+        args = parser.parse_args(tokens[1:])
+        args.command = "check"
+        if args.spine in ("python", "auto") and not args.fix:
+            from riglock.harnesses.tree_index import reuse
+            if reuse(Path(args.repo).resolve(), args.format):
+                return 0
+    else:
+        parser = build_parser()
+        args = parser.parse_args(argv)
+    if args.command == "invariant" and args.invariant_command == "draft":
+        from riglock.events import draft
+        try:
+            return _emit_json(draft(args.repo, args.from_failure))
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            return _emit_json({"status": "error", "message": str(exc)})
 
     if args.command not in ("config", "upgrade", "defaults", "apply", "mcp", "solve", "detect"):
         from riglock.lifecycle import maybe_lazy_refresh_repo
@@ -908,7 +935,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         from riglock.harnesses import spine_adapter
 
         repo_root = Path(args.repo).resolve()
-        res = spine_adapter.run_with_spine(args.spine, "pre-commit-check", ["--repo", str(repo_root), "--format", args.format], repo_root)
+        options = ["--repo", str(repo_root), "--format", args.format]
+        if args.fix:
+            if args.spine == "bitelock":
+                parser.error("--fix requires the Python staged guard")
+            options.append("--fix")
+            if args.dry_run:
+                options.append("--dry-run")
+        res = spine_adapter.run_with_spine(args.spine, "pre-commit-check", options, repo_root)
         if res.get("stdout"):
             sys.stdout.write(res["stdout"])
         if res.get("stderr"):

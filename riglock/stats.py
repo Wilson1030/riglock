@@ -640,12 +640,17 @@ def run_stats(args: argparse.Namespace) -> int:
         print(json.dumps({"status": "error", "message": str(exc)}), file=sys.stderr)
         return 2
 
+    from riglock.events import metrics  # // CHANGED
+    cutoff = parse_since_window(args.since)[2]
+    stats.update(metrics(args.repo, cutoff.timestamp() if cutoff else 0))
     if args.html is not None:
         args.html.parent.mkdir(parents=True, exist_ok=True)
         args.html.write_text(render_html(stats), encoding="utf-8")
 
     if args.json:
         print(json.dumps(stats, indent=2, ensure_ascii=False))
+        if not stats["ledger_verified"]:
+            return 1
     else:
         print(render_terminal(stats, theme=args.theme, no_color=args.no_color))
         if args.html is not None:

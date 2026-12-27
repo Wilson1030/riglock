@@ -41,6 +41,7 @@ from riglock.dispatch import (
     validate_hmac_key, validate_task_id,
 )
 from riglock.gate.contract import CheckOutcome
+from riglock.harnesses import tree_index  # // CHANGED
 from riglock.gate.engine import (
     UnifiedGateEngine,
     run_assertion_preservation_outcome,
@@ -72,9 +73,9 @@ POLICY: str = POLICY_REL
 VERIFY: str = VERIFY_REL
 FEATURE_MAP: str = FEATURE_MAP_REL
 try:
-    from riglock.harnesses.run_check import compute_input_digest, sha256_text
+    from riglock.harnesses.run_check import BYPASS_CACHE_OPTION, compute_input_digest, sha256_text
 except ImportError:  # standalone script execution without the package on sys.path
-    from run_check import compute_input_digest, sha256_text  # type: ignore[import-not-found, no-redef]
+    from run_check import BYPASS_CACHE_OPTION, compute_input_digest, sha256_text  # type: ignore[import-not-found, no-redef]
 
 DEPT = Path(__file__).resolve().parent.parent
 RUN_CHECK = Path(__file__).resolve().parent / "run_check.py"
@@ -1345,7 +1346,7 @@ def check_ast_anti_watering(
             continue
         try:
             src = loader(norm)
-            tree = ast.parse(src, filename=norm)
+            tree = tree_index.parse(src, filename=norm)
         except (OSError, SyntaxError):
             continue
         for node in ast.walk(tree):
@@ -1498,7 +1499,7 @@ def check_ast_simplicity(
         if not norm.endswith(".py") or not added:
             continue
         try:
-            tree = ast.parse(loader(norm), filename=norm)
+            tree = tree_index.parse(loader(norm), filename=norm)
         except (OSError, SyntaxError):
             continue
         violations.extend(_check_file_simplicity(norm, tree, added, limits, stats))
@@ -2245,7 +2246,8 @@ def _mutation_violations(mut_rep: dict[str, Any]) -> list[dict[str, Any]]:
         violations.append(make_violation(
             "MUTATION_SURVIVOR", str(surv.get("file", ".")), int(surv.get("line", 0)),
             f"Mutant survived ({surv.get('original')} -> {surv.get('mutated')}): {surv.get('context', '')}",
-            str(surv.get("fix_hint", "Strengthen tests to kill surviving mutant.")),
+            str(surv.get("fix_hint", "Strengthen tests to kill surviving mutant."))
+            + (f" Run: {surv['test_command']}" if surv.get("test_command") else ""),
         ))
     for inc in mut_rep.get("inconclusive_mutants", []):
         violations.append(make_violation(
@@ -2276,8 +2278,7 @@ def _run_mutation_gate(
     if commands is None:  # Reuse the same pinned command definitions as ordinary verification.
         commands = main_json(repo, VERIFY, main_sha).get("commands", [])
     py_test_cmd = _find_python_test_command(policy, commands)
-    if not py_test_cmd:
-        return {"status": "SKIP", "reason": "no Python test command in VERIFY_COMMANDS.json"}
+    py_test_cmd = py_test_cmd or ""  # // CHANGED
     venv = resolve_venv_python(repo)
     if venv != Path(sys.executable):
         py_test_cmd = py_test_cmd.replace("{PYTHON}", f'"{venv}"')
@@ -2285,13 +2286,13 @@ def _run_mutation_gate(
         from riglock.harnesses import mutation_probe
     except ImportError:  # pragma: no cover - standalone script mode
         import mutation_probe  # type: ignore[import-not-found, no-redef]
-    mut_timeout = min(60, max(5, int(float(getattr(a, "timeout", 60)))))
+    mut_timeout = max(5, int(float(getattr(a, "timeout", 60))))
     mut_rep = mutation_probe.run_mutation_probe(
         repo=worktree,
         test_cmd=py_test_cmd,
         base=main_sha,
         max_mutants=int(policy.get("max_mutants", 8)),
-        timeout=mut_timeout,
+        timeout=mut_timeout, allow_untracked=policy.get("allow_untracked") is True,
     )
     if mut_rep["status"] in {"PASS", "NO_MUTANTS_IN_DIFF"}:
         return {
@@ -2300,12 +2301,16 @@ def _run_mutation_gate(
             "killed": mut_rep.get("killed", 0),
             "survived": mut_rep.get("survived", 0),
         }
+    if mut_rep["status"] == "UNMEASURED":
+        risk_tier = "high"
     violations = _mutation_violations(mut_rep)
     mut_status = {"status": mut_rep.get("status", "FAIL"), "mutants_tested": mut_rep.get("mutants_tested", 0)}
     sp = write_summary(p, a.task, head, main_sha, mode, decision, evidence, False, skipped,
                        risk_tier=risk_tier, static_quality=static_quality, mutation_status=mut_status)
     write_audit_brief(repo, worktree, a.task, json.loads(sp.read_text(encoding="utf-8")),
                       violations=violations, max_diff_lines=int(getattr(a, "max_diff_lines", 400)))
+    if mut_rep["status"] == "UNMEASURED":
+        raise GateError("mutation_probe UNMEASURED: high-risk review required", violations, exit_code=3)
     raise GateError(f"mutation_probe failed ({mut_rep.get('status')}): {len(violations)} issue(s)", violations)
 
 
@@ -2385,6 +2390,9 @@ def _run_verify_commands(
         raise GateError("Verification commands must have distinct evidence filenames.")
     # Compute the worktree digest once per gate cycle and reuse it across all verify commands.
     shared_tree_digest = compute_input_digest(worktree, "__riglock_gate_tree__")
+    revision = out(worktree, "rev-parse", "HEAD^{tree}")
+    runner_hash = hashlib.sha256(RUN_CHECK.read_bytes()).hexdigest()
+    shared_tree_digest = sha256_text(f"{revision}:{shared_tree_digest}:{sys.version}:{runner_hash}")
     for item, raw_name, filename in zip(commands, names, filenames):
         ev, command = p["active"] / filename, item["cmd"].replace("{PYTHON}", py)
         cmd_digest = sha256_text(f"{shared_tree_digest}:{command}")
@@ -2430,7 +2438,7 @@ def _execute_verify_command(a: argparse.Namespace, repo: Path, worktree: Path, n
     if input_digest:
         cmd.extend(["--input-digest", input_digest])
     if getattr(a, "no_cache", False):
-        cmd.append("--no-cache")
+        cmd.append(BYPASS_CACHE_OPTION)
     proc = sh(cmd, repo, env=env, check=False)
     if proc.returncode != 0:
         msg = f"gate command '{name}' failed; evidence={ev}\n{(proc.stdout + proc.stderr).strip()}"
@@ -3168,7 +3176,7 @@ def _staged_syntax_errors(staged_files: list[str], _staged_loader: Callable[[str
     for f in staged_files:
         if f.endswith(".py"):
             try:
-                ast.parse(_staged_loader(f), filename=f)
+                tree_index.parse(_staged_loader(f), filename=f)
             except SyntaxError as exc:
                 violations.append(make_violation(
                     "SYNTAX_ERROR", f, exc.lineno or 1,
@@ -3188,20 +3196,52 @@ def _emit_staged_errors(violations: list[dict[str, Any]], fmt: str) -> int:
     return exit_code_for_status("fail")
 
 
+def _fix_noise(repo: Path, violations: list[dict[str, Any]], preview: bool) -> list[str]:
+    """Only remove complete Python narration lines from fully staged files."""
+    changed = []
+    for rel in sorted({v["file"] for v in violations if v["rule_id"] == "COMMENT_NOISE"}):
+        path = repo / rel
+        if not rel.endswith(".py") or path.is_symlink() or not path.resolve().is_relative_to(repo):
+            continue
+        if not path.is_file() or git(repo, "diff", "--quiet", "--", rel, check=False).returncode:
+            continue
+        raw = path.read_bytes()
+        if raw.replace(b"\r\n", b"\n") != git(repo, "show", f":{rel}").stdout.encode("utf8"):
+            continue
+        lines = raw.splitlines(keepends=True)
+        for v in violations:
+            if v["file"] != rel or v["rule_id"] != "COMMENT_NOISE":
+                continue
+            i = int(v["line"]) - 1
+            if 0 <= i < len(lines) and re.match(rb"^\s*# CHANGED:", lines[i]) and b"coding" not in lines[i]:
+                lines[i] = lines[i][len(lines[i].rstrip(b"\r\n")):]
+        updated = b"".join(lines)
+        try:
+            if raw == updated or ast.dump(ast.parse(raw)) != ast.dump(ast.parse(updated)):
+                continue
+        except (SyntaxError, ValueError):
+            continue
+        changed.append(rel)
+        if not preview:
+            path.write_bytes(updated)
+            git(repo, "--literal-pathspecs", "add", "--", rel)
+    return changed
+
+
 def cmd_pre_commit_check(a: argparse.Namespace) -> int:
     """Fast staged-files pre-commit check (syntax, anti-watering, simplicity, comments, rules, tools)."""
     repo = Path(a.repo).resolve()
     fmt = getattr(a, "format", "text")
-    rows = [ln.split("\t") for ln in out(repo, "diff", "--cached", "--name-status").splitlines() if ln]
-    if not rows:
+    started = time.perf_counter()
+    raw = git(repo, "diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z").stdout
+    if not raw:
         emit("ok", "", "", "pre-commit", "0 staged files", str(repo), fmt=fmt)
         return 0
-    staged_files: list[str] = []
-    for row in rows:
-        if row[0][0] != "D":
-            staged_files.append(normalize_posix_path(row[-1]))
-    staged_files = sorted(set(staged_files))
+    entries = raw.rstrip("\0").split("\0")
+    staged_files = sorted(normalize_posix_path(name) for meta, name in zip(entries[::2], entries[1::2])
+                          if not meta.endswith(" D"))
     policy = _staged_policy(repo)
+    change = tree_index.fingerprint(repo, raw.encode(), policy)
 
     _staged_loader = _staged_source_loader(repo)
     violations = _staged_syntax_errors(staged_files, _staged_loader)
@@ -3223,10 +3263,39 @@ def cmd_pre_commit_check(a: argparse.Namespace) -> int:
         typecheck=bool(getattr(a, "typecheck", False)),
         require_tools=list(getattr(a, "require_tool", None) or []),
     ))
+    _record_staged(repo, a, raw, change, staged_files, policy, violations, _staged_loader, started)
+    if violations and getattr(a, "fix", False) and all(v["rule_id"] == "COMMENT_NOISE" for v in violations):
+        changed = _fix_noise(repo, violations, a.dry_run)
+        if changed:
+            print(json.dumps({"would_fix" if a.dry_run else "fixed": changed}), file=sys.stderr)
+            if not a.dry_run:
+                a.fix = False
+                return cmd_pre_commit_check(a)
     if violations:
         return _emit_staged_errors(violations, fmt)
     emit("ok", "", "", "pre-commit", f"{len(staged_files)} staged files", str(repo), fmt=fmt)
     return 0
+
+
+def _record_staged(repo: Path, a: argparse.Namespace, raw: str, change: str, staged_files: list[str],
+                   policy: dict[str, Any], violations: list[dict[str, Any]], _staged_loader: Callable[[str], str],
+                   started: float) -> None:
+    from riglock.events import record
+    entries = raw.rstrip("\0").split("\0")
+    failures = []
+    for v in violations:
+        lines = _staged_loader(v["file"]).splitlines() if v["file"] in staged_files else []
+        n = int(v["line"])
+        failures.append({**v, "example": lines[n-1] if 0 < n <= len(lines) else ""})
+    try:
+        reusable = (not policy and not violations and len(staged_files) == len(entries)//2
+                    and not getattr(a, "typecheck", False) and not getattr(a, "require_tool", None)
+                    and all(re.fullmatch(r"[\w./-]+\.py", f) and not is_anti_gaming_test_file(f)
+                            and not f.endswith("conftest.py") for f in staged_files))
+        record(repo, change, not violations, (time.perf_counter()-started)*1000, failures,
+               receipt=tree_index.receipt(raw.encode()) if reusable else "")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise GateError(f"Event ledger unavailable: {exc}", []) from exc
 
 
 def cmd_audit_brief(a: argparse.Namespace) -> int:
@@ -3268,6 +3337,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         p.add_argument("--format", choices=["text", "json"], default=argparse.SUPPRESS,
                        help="Output format: text (default) or json.")
         p.add_argument("--repo", required=True)
+        if name == "pre-commit-check":
+            p.add_argument("--fix", action="store_true")
+            p.add_argument("--dry-run", action="store_true")
         if name in ("spawn", "gate", "bind-verifier", "merge", "verify-receipt"):
             p.add_argument("--hmac-key-file", default=argparse.SUPPRESS, help="External coordinator HMAC key file.")
         if name in ("spawn", "gate", "bind-verifier", "merge", "abort", "audit-brief"):
@@ -3301,7 +3373,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             p.add_argument("--requested-mode", choices=["fast", "standard"], default="standard")
             p.add_argument("--risk-tier", choices=["fast", "standard", "high"], default="")
             p.add_argument("--timeout", type=float, default=1800.0)
-            p.add_argument("--no-cache", action="store_true", help="Bypass verify_ledger.json cache.")
         if "scope" in extra:
             p.add_argument("--allowed-paths", default="", help="Comma-separated allowed file/glob paths.")
             p.add_argument("--feature", default="", help="Feature ID in .project/FEATURE_MAP.json for owned_files scope.")
