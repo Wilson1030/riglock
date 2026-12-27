@@ -294,16 +294,10 @@ def validate_feature_map(repo: Path, *, strict: bool = False) -> list[dict[str, 
 
 
 def _walk_python_files(repo: Path) -> list[tuple[str, Path]]:
-    results: list[tuple[str, Path]] = []
-    root_resolved = repo.resolve()
-    for root, dirnames, filenames in os.walk(root_resolved):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not getattr(os.path, "isjunction", lambda _: False)(Path(root) / d))
-        for fname in sorted(filenames):
-            if fname.endswith(".py") and not (Path(root) / fname).is_symlink():
-                fpath = Path(root) / fname
-                results.append((fpath.relative_to(root_resolved).as_posix(), fpath))
-    results.sort(key=lambda item: item[0])
-    return results
+    from riglock.harnesses.symbol_graph import _sources  # // CHANGED
+    root = repo.resolve()
+    return [(p.relative_to(root).as_posix(), p) for p in _sources(root) if p.suffix == ".py"]
+
 
 
 def _extract_symbol_source(file_path: Path, symbol: str, cache: dict[Path, tuple[list[str], ast.Module | SyntaxError]] | None = None) -> str:

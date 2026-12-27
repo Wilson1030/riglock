@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from riglock import events
 from riglock.cli import main
-from riglock.harnesses import context_slice, mutation_probe, symbol_graph, tree_index
+from riglock.harnesses import context_slice, git_gate, mutation_probe, symbol_graph, tree_index
 from riglock.policy.authorization import issue_authorization_ticket
 from riglock.tasks.invariants import verify_invariant_spec
 from riglock.tasks.ledger import repo_state_dir
@@ -140,3 +140,91 @@ class StageOne(unittest.TestCase):
             tree_index.fingerprint(self.repo, raw, {}), tree_index.fingerprint(self.repo, raw, {"comment_noise": False})
         )
         self.assertLessEqual(assemble_prompt_pack({"worktree": str(self.repo)})["prompt_bytes"], 1576 * 0.8)
+
+    def test_diff_attributes_and_hardlink(self) -> None:
+        self.write("lib.py", "# CHANGED: narration\nx=1\n")
+        self.write(".gitattributes", "*.py -diff\n")
+        self.git("add", "lib.py")
+        self.assertEqual(self.check(), 2)
+        (self.repo / ".gitattributes").unlink()
+        self.assertEqual(self.check(), 2)
+        outside = self.repo.parent / "outside.py"
+        os.link(self.repo / "lib.py", outside)
+        self.assertEqual(self.check("--fix"), 2)
+        self.assertEqual(outside.read_bytes(), b"# CHANGED: narration\nx=1\n")
+
+    def test_preview_then_consume(self) -> None:
+        name = "test_demo.py"
+        self.write(name, "def test_a():\n    assert 1 + 1 == 2\n")
+        self.git("add", name)
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "commit", "-qm", "base")
+        self.write(name, "def test_a():\n    pass\n")
+        self.git("add", name)
+        with patch.dict(os.environ, RIGLOCK_HMAC_KEY_FILE=str(self.repo.parent / "owner.key")):
+            self.assertEqual(self.check(), 2)
+            issue_authorization_ticket(self.repo, paths=[name], scope="test_edit")
+            self.assertEqual(self.check("--fix", "--dry-run"), 0)
+            self.assertEqual(self.check(), 0)
+            self.assertEqual(self.check(), 2)
+        rows = [json.loads(line) for line in (self.root / "events.jsonl").read_bytes().splitlines()]
+        self.assertEqual([e["override"] for e in rows], [False, True, True, False])
+        self.assertEqual([e["preview"] for e in rows], [False, True, False, False])
+        self.assertEqual(rows[2]["authorized_paths"], [name])
+        self.assertEqual(rows[2]["failures"][0]["violation_code"], "anti_gaming_assertion_drop")
+
+    def test_selector_and_unicode(self) -> None:
+        self.write("lib.py", "def f(x): return x > 0\n")
+        self.git("add", "lib.py")
+        prefix = "import unittest\nfrom lib import f\nclass C(unittest.TestCase):\n    def test_f(self): "
+        self.write("test_one.py", prefix + "self.assertTrue(f(1))\n")
+        self.write("test_two.py", prefix + "self.assertFalse(f(0))\n")
+        report = mutation_probe.run_mutation_probe(self.repo, "{PYTHON} -m unittest discover -p test_one.py",
+                                                   files=["lib.py"], allow_untracked=True)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertNotIn("test_two", report["survivors"][0]["test_command"])
+        self.write("lib.py", "def f():\n    变量 = True\n    return 变量\n")
+        report = mutation_probe.run_mutation_probe(self.repo, "", files=["lib.py"])
+        self.assertEqual(report["status"], "UNMEASURED")
+        self.assertFalse(report["baseline_passed"])
+        self.assertEqual(report["reason"], "no_selector")
+
+    def test_graph_visibility_and_shadow(self) -> None:
+        self.write(".gitignore", "vendor/\n")
+        (self.repo / "vendor").mkdir()
+        self.write("lib.py", "def f(x): return x > 0\n")
+        self.write("vendor/test_hidden.py", "from lib import f\ndef test_x(): f(1)\n")
+        self.write("vendor/a.ts", "require(x)\n")
+        self.write("client.py", "from lib import f\ndef f(x): return x\nf(1)\n")
+        self.write("live.ts", "import {f} from './lib.js'\nimport('./' + name)\n")
+        callers = context_slice.find_reverse_callers(self.repo, ["lib.py", "lib.ts"])
+        self.assertFalse(any("vendor/" in c or "client.py:3" in c for c in callers))
+        self.assertIn("live.ts:1 (file lib.js)", callers)
+        self.assertIn("live.ts:2 (file unknown:dynamic)", callers)
+        self.assertEqual(symbol_graph.test_closure(symbol_graph.testmap(self.repo), "lib.py", 1), [])
+
+    def test_prompt_safety(self) -> None:
+        for role, base in (("build", 1576), ("verify", 1374)):
+            pack = assemble_prompt_pack({"worktree": str(self.repo)}, role=role)
+            self.assertLessEqual(pack["prompt_bytes"], base * 0.8)
+            self.assertIn("bypass gates", pack["prompt"])
+            if role == "build":
+                self.assertIn("Never read or write outside", pack["prompt"])
+                self.assertIn("RED before implementation, then GREEN", pack["prompt"])
+
+    def test_changed_blob_uses_pinned_source_and_obeys_new_policy(self) -> None:
+        self.write("lib.py", "x=1\n")
+        self.git("add", "lib.py")
+        self.assertEqual(self.check(), 0)
+        self.write("lib.py", "x=2\n")
+        self.git("add", "lib.py")
+        self.write("lib.py", "x=)\n")
+        with patch.object(git_gate, "_staged_source_loader", side_effect=AssertionError):
+            self.assertEqual(self.check(), 0)
+        (self.repo / ".project").mkdir()
+        self.write(".project/RISK_POLICY.json", "{invalid")
+        self.assertNotEqual(self.check(), 0)
+
+    def test_operator_column_in_brief(self) -> None:
+        issue = git_gate._mutation_violations({"survivors": [{"column": 12, "line": 2, "file": "lib.py"}]})
+        self.assertIn("column 12", issue[0]["reason"])

@@ -56,6 +56,7 @@ class _Bindings(ast.NodeVisitor):
     def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> None:
         old, outer = self.scope, self.names
         self.scope = old + "." + node.name
+        outer[node.name] = self.scope  # // CHANGED Rebind shadowed imports.
         self.defs[self.scope] = (node.lineno, node.end_lineno or node.lineno)
         self.names = outer.copy()
         if not isinstance(node, ast.ClassDef):
@@ -77,22 +78,29 @@ def bindings(path: str, tree: ast.Module) -> _Bindings:
     return result
 
 
+def _sources(repo: Path) -> list[Path]:
+    from riglock.harnesses.static_quality_gate import _git_visible_files
+    visible = _git_visible_files(repo)
+    if visible is not None:
+        return sorted(p for p in visible if not p.is_symlink())
+    files: list[Path] = []
+    for root, dirs, names in os.walk(repo):
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in {
+            "venv", "node_modules", "__pycache__", "build", "dist"
+        } and not getattr(os.path, "isjunction", lambda _: False)(Path(root) / d))
+        files.extend(Path(root) / n for n in sorted(names) if not (Path(root) / n).is_symlink())
+    return files
+
+
 def testmap(repo: Path) -> dict[str, _Bindings]:
     result = {}
-    for root, dirs, files in os.walk(repo):
-        dirs[:] = sorted(
-            d
-            for d in dirs
-            if not d.startswith(".") and d not in {"venv", "node_modules", "__pycache__", "build", "dist"}
-        )
-        for name in sorted(files):
-            path = Path(root) / name
-            if name.endswith(".py") and not path.is_symlink():
-                rel = path.relative_to(repo).as_posix()
-                try:
-                    result[rel] = bindings(rel, ast.parse(path.read_bytes()))
-                except (SyntaxError, ValueError):
-                    continue
+    for path in _sources(repo):
+        if path.suffix == ".py":
+            rel = path.relative_to(repo).as_posix()
+            try:
+                result[rel] = bindings(rel, ast.parse(path.read_bytes()))
+            except (SyntaxError, ValueError):
+                continue
     return result
 
 
@@ -117,23 +125,22 @@ def test_closure(graph: dict[str, _Bindings], path: str, line: int) -> list[str]
 
 def script_edges(repo: Path, owned: set[str]) -> list[dict[str, str]]:
     edges = []
-    for root, dirs, files in os.walk(repo):
-        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in {"node_modules", "dist", "build"})
-        for name in sorted(files):
-            path = Path(root) / name
-            rel = path.relative_to(repo).as_posix()
-            if rel in owned or path.suffix not in {".ts", ".js", ".tsx", ".jsx"} or path.is_symlink():
-                continue
-            for n, line in enumerate(path.read_text(encoding="utf8", errors="replace").splitlines(), 1):
-                for m in re.finditer(r"""(?:\bfrom\s*|\bimport\s*\(?|\brequire\s*\()\s*(['"])([^'"]+)\1""", line):
-                    spec = m[2]
-                    base = posixpath.normpath(posixpath.join(posixpath.dirname(rel), spec))
-                    if spec.startswith(".") and any(
-                        p == base or posixpath.splitext(p)[0] in {base, base + "/index"} for p in owned
-                    ):
-                        edges.append(dict(source=f"{rel}:{n}", target=base, granularity="file"))
-                    elif not spec.startswith("."):
-                        edges.append(dict(source=f"{rel}:{n}", target="unknown:" + spec, granularity="file"))
-                if re.search(r"""(?:import|require)\s*\(\s*(?![\s'"])""", line):
-                    edges.append(dict(source=f"{rel}:{n}", target="unknown:dynamic", granularity="file"))
+    for path in _sources(repo):
+        rel = path.relative_to(repo).as_posix()
+        if rel in owned or path.suffix not in {".ts", ".js", ".tsx", ".jsx"}:
+            continue
+        for n, line in enumerate(path.read_text(encoding="utf8", errors="replace").splitlines(), 1):
+            source = f"{rel}:{n}"
+            for m in re.finditer(r"""(?:\bfrom\s*|\bimport\s*\(?|\brequire\s*\()\s*(['"])([^'"]+)\1""", line):
+                spec = m[2]
+                base = posixpath.normpath(posixpath.join(posixpath.dirname(rel), spec))
+                stem = base.removesuffix(".js").removesuffix(".jsx")
+                if spec.startswith(".") and any(
+                    p == base or posixpath.splitext(p)[0] in {stem, base + "/index"} for p in owned
+                ):
+                    edges.append(dict(source=source, target=base, granularity="file"))
+                elif not spec.startswith("."):
+                    edges.append(dict(source=source, target="unknown:" + spec, granularity="file"))
+            if re.search(r"""(?:import|require)\s*\(\s*(?![\s'"]|$)|(?:import|require)\s*\(\s*['"][^'"]*['"]\s*[^)\s]""", line):
+                edges.append(dict(source=source, target="unknown:dynamic", granularity="file"))
     return edges

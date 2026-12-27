@@ -296,13 +296,14 @@ def collect_mutants_in_file(
         if target_lines is not None and s_line not in target_lines:
             continue
 
+        byte_col = len(raw_lines[s_line - 1][:s_col].encode("utf8"))  # // CHANGED AST columns are bytes.
         allowed = False
         if tok.string in COMPARE_TOKENS:
-            allowed = any(_pos_in_span(s_line, s_col, sp) for sp in compare_spans)
+            allowed = any(_pos_in_span(s_line, byte_col, sp) for sp in compare_spans)
         elif tok.string in BOOLOP_TOKENS:
-            allowed = any(_pos_in_span(s_line, s_col, sp) for sp in boolop_spans)
+            allowed = any(_pos_in_span(s_line, byte_col, sp) for sp in boolop_spans)
         elif tok.string in BOOLCONST_TOKENS:
-            allowed = any(_pos_in_span(s_line, s_col, sp) for sp in boolconst_spans)
+            allowed = any(_pos_in_span(s_line, byte_col, sp) for sp in boolconst_spans)
 
         if not allowed:
             continue
@@ -452,9 +453,33 @@ def run_mutation_probe(
         if not selected_mutants:
             if all_mutants:
                 return _early_report("zero_budget", t0)
-            return {**_early_report("no_mutants", t0, baseline_passed=True, kill_rate=1.0),
+            return {**_early_report("no_mutants", t0),
                     "status": "PASS", "risk_tier": None}
         return _measure(ws.resolve(), selected_mutants, formatted_cmd, timeout, env, t0)
+
+
+def _discovered(names: list[str], args: list[str]) -> list[str]:
+    from fnmatch import fnmatchcase
+    start, pattern = ".", "test*.py"
+    while args:
+        option = args.pop(0)
+        if option in ("-v", "--verbose", "-q", "--quiet"):
+            continue
+        if not args:
+            return []
+        if option in ("-s", "--start-directory"):
+            start = args.pop(0)
+        elif option in ("-p", "--pattern"):
+            pattern = args.pop(0)
+        else:
+            return []
+    prefix = Path(start).as_posix()
+    selected = []
+    for name in names:
+        module = name.rsplit(".", 2)[0].replace(".", "/") + ".py"
+        if (prefix == "." or module.startswith(prefix + "/")) and fnmatchcase(module.split("/")[-1], pattern):
+            selected.append(name)
+    return selected
 
 
 def _measure(ws: Path, mutants: list[Mutant], test_cmd: str, timeout: int,
@@ -472,7 +497,9 @@ def _measure(ws: Path, mutants: list[Mutant], test_cmd: str, timeout: int,
                 all(part.isidentifier() for part in name.split(".")) for name in names):
             return _early_report("no_selector", t0, file=candidate.file, line=candidate.line)
         runner, _, options = test_cmd.partition("-m unittest")
-        if options.strip() and not options.strip().startswith("discover"):
+        if options.strip().startswith("discover"):
+            names = _discovered(names, options.split()[1:])
+        elif options.strip():
             requested = [arg for arg in options.split() if not arg.startswith("-")]
             if requested:
                 names = [n for n in names if any(n == t or n.startswith(t + ".") for t in requested)]
