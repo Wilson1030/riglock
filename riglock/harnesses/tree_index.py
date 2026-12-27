@@ -59,6 +59,18 @@ def receipt(raw: bytes) -> str:
     return digest.hexdigest()
 
 
+def index_generation(repo: Path) -> tuple[int, ...]:
+    """Detect Git index replacement across separate readers, including linked worktrees."""
+    directory = repo / ".git"
+    if directory.is_file():
+        directory = repo / directory.read_text(encoding="utf8").strip().removeprefix("gitdir: ")
+    try:
+        info = (directory / "index").stat()
+    except FileNotFoundError:
+        return ()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def reuse(repo: Path, fmt: str) -> bool:
     return _probe(repo, fmt, [])
 
@@ -77,11 +89,12 @@ def _probe(repo: Path, fmt: str, pending: list[bytes]) -> bool:
         if (repo / policy).exists():
             return False
         env = scrubbed_env()
+        generation = index_generation(repo)
         with subprocess.Popen(["git", "ls-files", "--", policy], cwd=repo, env=env, stdout=subprocess.PIPE) as proc:
             raw = subprocess.check_output(
                 ["git", *DIFF_ARGS], cwd=repo, env=env
             )
-            if proc.communicate()[0] or proc.returncode:
+            if proc.communicate()[0] or proc.returncode or generation != index_generation(repo) or (repo / policy).exists():
                 return False
         raw = raw.replace(b"\r\n", b"\n")
         token = receipt(raw)

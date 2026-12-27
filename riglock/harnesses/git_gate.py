@@ -3214,6 +3214,55 @@ def _emit_staged_errors(violations: list[dict[str, Any]], fmt: str) -> int:
     return exit_code_for_status("fail")
 
 
+def _install_repair(repo: Path, rel: str, initial: os.stat_result, raw: bytes, updated: bytes, oid: str) -> bool:
+    """Stage only the calculated bytes and never reopen a checked path for truncation."""
+    path = repo / rel
+    index = Path(out(repo, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+    lock = index.with_name("index.lock")
+    try:
+        locked = lock.open("xb")
+    except FileExistsError:
+        return False
+    published = False
+    try:
+        with locked, index.open("rb") as original:
+            shutil.copyfileobj(original, locked)
+        entry = git(repo, "--literal-pathspecs", "ls-files", "--stage", "--", rel).stdout.split()
+        if len(entry) < 3 or entry[0] not in ("100644", "100755") or entry[1] != oid:
+            return False
+        blob = subprocess.check_output(["git", "hash-object", "-w", "--path", rel, "--stdin"],
+                                       cwd=repo, input=updated, env=scrubbed_env()).decode("ascii").strip()
+        sh(["git", "update-index", "--cacheinfo", entry[0], blob, rel], repo, env={"GIT_INDEX_FILE": str(lock)})
+        if git(repo, "rev-parse", "--verify", f":{rel}", check=False).stdout.strip() != oid:
+            return False
+        if not _write_repair(repo, path, initial, raw, updated):
+            return False
+        lock.replace(index)
+        published = True
+        return True
+    finally:
+        if not published:
+            lock.unlink(missing_ok=True)
+
+
+def _write_repair(repo: Path, path: Path, initial: os.stat_result, raw: bytes, updated: bytes) -> bool:
+    """Revalidate the open file after the last Git process."""
+    try:
+        with path.open("r+b", buffering=0) as stream:
+            if stream.read() != raw:
+                return False
+            current = os.fstat(stream.fileno())
+            if (not os.path.samestat(initial, current) or current.st_nlink != 1 or path.is_symlink()
+                    or not path.resolve().is_relative_to(repo) or not os.path.samestat(current, path.lstat())):
+                return False
+            stream.seek(0)
+            stream.write(updated)
+            stream.truncate()
+    except OSError:
+        return False
+    return True
+
+
 def _fix_noise(repo: Path, violations: list[dict[str, Any]], preview: bool, blobs: dict[str, str]) -> list[str]:
     """Only remove complete Python narration lines from fully staged files."""
     changed = []
@@ -3223,7 +3272,8 @@ def _fix_noise(repo: Path, violations: list[dict[str, Any]], preview: bool, blob
             continue
         if not path.is_file() or git(repo, "diff", "--quiet", "--", rel, check=False).returncode:
             continue
-        if path.stat().st_nlink != 1:
+        initial = path.lstat()
+        if initial.st_nlink != 1:
             continue
         raw = path.read_bytes()
         if raw.replace(b"\r\n", b"\n") != git(repo, "cat-file", "blob", blobs[rel]).stdout.encode("utf8"):
@@ -3241,12 +3291,8 @@ def _fix_noise(repo: Path, violations: list[dict[str, Any]], preview: bool, blob
                 continue
         except (SyntaxError, ValueError):
             continue
-        if git(repo, "rev-parse", "--verify", f":{rel}", check=False).stdout.strip() != blobs[rel]:
-            continue
-        changed.append(rel)
-        if not preview:
-            path.write_bytes(updated)
-            git(repo, "--literal-pathspecs", "add", "--", rel)
+        if preview or _install_repair(repo, rel, initial, raw, updated, blobs[rel]):
+            changed.append(rel)
     return changed
 
 
@@ -3255,6 +3301,7 @@ def cmd_pre_commit_check(a: argparse.Namespace) -> int:
     repo = Path(a.repo).resolve()
     fmt = getattr(a, "format", "text")
     started = time.perf_counter()
+    generation = tree_index.index_generation(repo)
     snapshot = getattr(a, "snapshot", None) or git(repo, *tree_index.DIFF_ARGS).stdout
     raw, _, cached_diff = snapshot.partition("\0\0")
     if not raw:
@@ -3289,6 +3336,9 @@ def cmd_pre_commit_check(a: argparse.Namespace) -> int:
         typecheck=bool(getattr(a, "typecheck", False)),
         require_tools=list(getattr(a, "require_tool", None) or []),
     ))
+    if not hasattr(a, "snapshot") and generation != tree_index.index_generation(repo):
+        violations.append(make_violation("INDEX_CHANGED", ".", 0, "Index changed during validation.",
+                                         "Retry the check against a stable index."))
     _record_staged(repo, a, snapshot, change, staged_files, policy, violations, _staged_loader, started, authorized)
     if violations and getattr(a, "fix", False) and all(v["rule_id"] == "COMMENT_NOISE" for v in violations):
         changed = _fix_noise(repo, violations, a.dry_run, blobs)

@@ -1,4 +1,4 @@
-"""Bound call edges and unittest reachability. # // CHANGED"""
+"""Bound call edges and unittest reachability."""
 
 import ast
 import os
@@ -56,7 +56,8 @@ class _Bindings(ast.NodeVisitor):
     def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> None:
         old, outer = self.scope, self.names
         self.scope = old + "." + node.name
-        outer[node.name] = self.scope  # // CHANGED Rebind shadowed imports.
+        if old != self.owner:  # Keep final module bindings during the body pass.
+            outer[node.name] = self.scope
         self.defs[self.scope] = (node.lineno, node.end_lineno or node.lineno)
         self.names = outer.copy()
         if not isinstance(node, ast.ClassDef):
@@ -71,7 +72,7 @@ class _Bindings(ast.NodeVisitor):
 
 def bindings(path: str, tree: ast.Module) -> _Bindings:
     result = _Bindings(path)
-    # // CHANGED Function bodies resolve globals after module declarations.
+    # Function bodies resolve globals after module declarations.
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             result.names[node.name] = result.owner + "." + node.name
@@ -135,7 +136,7 @@ def script_edges(repo: Path, owned: set[str]) -> list[dict[str, str]]:
         if rel in owned or path.suffix not in {".ts", ".js", ".tsx", ".jsx"}:
             continue
         text = path.read_text(encoding="utf8", errors="replace")
-        pattern = r"""(?:\b(?:import|require)\s*\(([^)]*)|\b(?:from|import)\s*(['"])([^'"]+)\2)"""
+        pattern = r"""(?:\b(?:import|require)\s*\((?=([^)]*))|\b(?:from|import)\s*(['"])([^'"]+)\2)"""
         for call in re.finditer(pattern, text):
             source = f"{rel}:{text.count(chr(10), 0, call.start()) + 1}"
             spec = call[3]

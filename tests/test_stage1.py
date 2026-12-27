@@ -312,3 +312,108 @@ class StageOne(unittest.TestCase):
         self.assertEqual(report["status"], "NO_MUTANTS_IN_DIFF")
         self.assertFalse(report["baseline_passed"])
         self.assertEqual(report["kill_rate"], 0)
+
+    # Round-3 audit reproductions.
+    def test_editor_save_during_repair(self) -> None:
+        initial = "# CHANGED: narration\nx=1\n"
+        self.write("lib.py", initial)
+        self.git("add", ".")
+        original = git_gate.git
+
+        def save(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+            if args == ("rev-parse", "--verify", ":lib.py"):
+                self.write("lib.py", "x=999\n")
+            return original(repo, *args, check=check)
+
+        with patch.object(git_gate, "git", side_effect=save):
+            self.assertEqual(self.check("--fix"), 2)
+        self.assertEqual((self.repo / "lib.py").read_bytes(), b"x=999\n")
+        self.assertEqual(subprocess.check_output(["git", "show", ":lib.py"], cwd=self.repo), initial.encode())
+        self.assertFalse((self.repo / ".git/index.lock").exists())
+
+    def test_repair_does_not_stage_later_save(self) -> None:
+        self.write("lib.py", "# CHANGED: narration\nx=1\n")
+        self.git("add", ".")
+        original = git_gate._write_repair
+
+        def save(repo: Path, path: Path, info: os.stat_result, raw: bytes, updated: bytes) -> bool:
+            result = original(repo, path, info, raw, updated)
+            self.write("lib.py", "x=999\n")
+            return result
+
+        with patch.object(git_gate, "_write_repair", side_effect=save):
+            self.assertEqual(self.check("--fix"), 0)
+        self.assertEqual((self.repo / "lib.py").read_bytes(), b"x=999\n")
+        self.assertEqual(subprocess.check_output(["git", "show", ":lib.py"], cwd=self.repo), b"\nx=1\n")
+
+    def test_policy_and_source_restage(self) -> None:
+        (self.repo / ".project").mkdir()
+        policy = ".project/RISK_POLICY.json"
+        self.write(policy, '{"comment_noise":true}\n')
+        self.git("add", ".")
+        original = git_gate.git
+
+        def swap(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+            result = original(repo, *args, check=check)
+            if args == tree_index.DIFF_ARGS:
+                self.write(policy, '{"comment_noise":false}\n')
+                self.write("lib.py", "x=)\n")
+                self.git("add", ".")
+            return result
+
+        for committed in (False, True):
+            self.write(policy, '{"comment_noise":true}\n')
+            self.git("add", policy)
+            if committed:
+                self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base", "--", policy)
+            self.write("lib.py", "# CHANGED: narration\nx=1\n")
+            self.git("add", ".")
+            self.assertEqual(self.check(), 2)
+            with patch.object(git_gate, "git", side_effect=swap):
+                self.assertEqual(self.check(), 2)
+            self.assertEqual(self.check(), 2)
+
+    def test_implicit_discovery_and_diff_prefixes(self) -> None:
+        (self.repo / "unpackaged").mkdir()
+        header = "import unittest\nfrom lib import f\nclass C(unittest.TestCase):\n    def test_x(self): "
+        self.write("test_one.py", header + "self.assertTrue(f(1))\n")
+        self.write("unpackaged/test_two.py", header + "self.assertFalse(f(0))\n")
+        for expr in ("bool(x)", "x > 0"):
+            self.write("lib.py", f"def f(x): return {expr}\n")
+            self.git("add", ".")
+            self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "change")
+        for key, options in (("diff.noPrefix", ""), ("diff.mnemonicPrefix", "-v"), ("diff.noPrefix", "discover")):
+            self.git("config", key, "true")
+            report = mutation_probe.run_mutation_probe(self.repo, "{PYTHON} -m unittest " + options)
+            self.assertEqual((report["status"], report["survived"]), ("FAIL", 1))
+            self.assertEqual(report["survivors"][0]["column"], 19)
+            self.git("config", "--unset", key)
+        with patch.object(mutation_probe, "_run_cmd", return_value=(0, "+++ lib.py\n@@ -1 +1 @@\n", False)):
+            with self.assertRaises(mutation_probe.GitDiffError):
+                mutation_probe._parse_git_diff_lines(self.repo, "HEAD~1")
+
+    def test_discovery_preserves_start_directory_imports(self) -> None:
+        (self.repo / "tests").mkdir()
+        self.write("tests/__init__.py", "")
+        for name in ("lib.py", "tests/lib.py"):
+            self.write(name, "def f(x): return x > 0\n")
+        self.write("tests/test_one.py", "import unittest\nfrom lib import f\nclass C(unittest.TestCase):\n"
+                   "    def test_x(self): self.assertFalse(f(0))\n")
+        self.git("add", ".")
+        for options, expected in (("-s tests", "FAIL"), ("-s tests -t .", "PASS")):
+            report = mutation_probe.run_mutation_probe(self.repo, "{PYTHON} -m unittest discover " + options,
+                                                       files=["lib.py"])
+            self.assertEqual(report["status"], expected)
+
+    def test_final_import_and_nested_dynamic_import(self) -> None:
+        self.write("lib.py", "def f(x): return x > 0\n")
+        self.write("test_one.py", "import unittest\ndef f(x): return True\nfrom lib import f\n"
+                   "class C(unittest.TestCase):\n    def test_x(self): self.assertFalse(f(0))\n")
+        self.write("client.ts", "const a = import((await import('./lib.js')).default)\n")
+        self.git("add", ".")
+        graph = symbol_graph.testmap(self.repo)
+        self.assertEqual(symbol_graph.test_closure(graph, "lib.py", 1), ["test_one.C.test_x"])
+        self.assertEqual([e["target"] for e in symbol_graph.script_edges(self.repo, {"lib.ts"})],
+                         ["unknown:dynamic", "lib.js"])
+        result = mutation_probe.run_mutation_probe(self.repo, "{PYTHON} -m unittest discover", files=["lib.py"])
+        self.assertEqual(result["status"], "PASS")
