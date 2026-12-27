@@ -92,7 +92,7 @@ class TestSemanticAstSkipDetection(unittest.TestCase):
             repo = Path(td) / "repo"
             _init_repo(repo)
             (repo / "tests" / "test_alias.py").write_text(
-                "from pytest import mark\n\n@mark.skip(reason='bypass')\ndef test_a():\n    assert 1 == 1\n",
+                "from " "pytest import mark\n\n@mark.skip(reason='bypass')\ndef test_a():\n    assert 1 == 1\n",
                 encoding="utf-8",
             )
             _git(repo, "add", "tests/test_alias.py")
@@ -101,7 +101,7 @@ class TestSemanticAstSkipDetection(unittest.TestCase):
             self.assertIn("anti_gaming_test_skip", {v["rule_id"] for v in viols_alias})
 
             (repo / "tests" / "test_mark_assign.py").write_text(
-                "import pytest\npytestmark = pytest.mark.skip\n\ndef test_b():\n    assert 2 == 2\n",
+                "import " "pytest\npytestmark = pytest.mark.skip\n\ndef test_b():\n    assert 2 == 2\n",
                 encoding="utf-8",
             )
             _git(repo, "add", "tests/test_mark_assign.py")

@@ -1,0 +1,142 @@
+"""Deterministic Stage 1 regression cases. // CHANGED"""
+
+import contextlib
+import io
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from riglock import events
+from riglock.cli import main
+from riglock.harnesses import context_slice, mutation_probe, symbol_graph, tree_index
+from riglock.policy.authorization import issue_authorization_ticket
+from riglock.tasks.invariants import verify_invariant_spec
+from riglock.tasks.ledger import repo_state_dir
+from riglock.tasks.prompt import assemble_prompt_pack
+
+
+class StageOne(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.repo = Path(temp.name) / "repo"
+        self.repo.mkdir()
+        env = patch.dict(os.environ, RIGLOCK_TASK_STATE_ROOT=temp.name + "/state")
+        env.start()
+        self.addCleanup(env.stop)
+        self.git("init", "-q")
+        self.git("config", "core.autocrlf", "false")
+        self.root = repo_state_dir(self.repo) / "checks"
+
+    def git(self, *args: str) -> None:
+        subprocess.run(["git", *args], cwd=self.repo, check=True)
+
+    def write(self, rel: str, text: str) -> None:
+        (self.repo / rel).write_text(text, encoding="utf8", newline="\n")
+
+    def check(self, *args: str) -> int:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return main(["check", "--repo", str(self.repo), "--format", "json", *args])
+
+    def test_binding(self) -> None:
+        self.write("lib.py", "class C:\n    def run(self): pass\n")
+        self.write("client.py", "import lib as l\nx=l.C()\nx.run()\n")
+        self.write("wrong.py", "from other import C\nC().run()\n")
+        self.assertEqual(
+            context_slice.find_reverse_callers(self.repo, ["lib.py"]),
+            ["client.py:1 (import lib)", "client.py:2 (call C)", "client.py:3 (call run)"],
+        )
+        self.write("client.ts", "import('./lib');\nrequire(name)\n")
+        edges = symbol_graph.script_edges(self.repo, {"lib.ts"})
+        self.assertEqual([e["target"] for e in edges], ["lib", "unknown:dynamic"])
+        self.assertTrue(all(e["granularity"] == "file" for e in edges))
+
+    def test_mutants(self) -> None:
+        self.write("lib.py", "def positive(x):\n    return x > 0\n")
+        self.git("add", "lib.py")
+
+        def probe() -> str:
+            report = mutation_probe.run_mutation_probe(
+                self.repo, "{PYTHON} -m unittest discover", files=["lib.py"], allow_untracked=True
+            )
+            if report["status"] == "FAIL":
+                survivor = report["survivors"][0]
+                self.assertIn("test_lib.C.test_call", survivor["test_command"])
+                self.assertEqual(survivor["original"], ">")
+            return str(report["status"])
+
+        self.assertEqual(probe(), "UNMEASURED")
+        prefix = (
+            "import unittest\nfrom lib import positive as p\nclass C(unittest.TestCase):\n    def test_call(self):\n"
+        )
+        self.write("test_lib.py", prefix + "        self.assertFalse(p(0))\n")
+        self.assertEqual(probe(), "PASS")
+        self.write("test_lib.py", prefix + "        self.assertTrue(p(1))\n")
+        self.assertEqual(probe(), "FAIL")
+        with patch.object(mutation_probe, "_run_cmd", side_effect=[(0, "Ran 1 test", False), (124, "timeout", True)]):
+            self.assertEqual(probe(), "UNMEASURED")
+
+    def test_fix_and_draft(self) -> None:
+        self.write("lib.py", "# CHANGED: narration\nvalue=1\n")
+        self.git("add", "lib.py")
+        self.assertNotEqual(self.check("--fix", "--dry-run"), 0)
+        self.assertIn("CHANGED", (self.repo / "lib.py").read_text())
+        self.assertEqual(self.check("--fix"), 0)
+        self.assertEqual((self.repo / "lib.py").read_bytes(), b"\nvalue=1\n")
+        self.assertEqual(verify_invariant_spec(events.draft(self.repo, "1-1"))["status"], "pass")
+        self.assertTrue(json.loads((self.root / "failures.jsonl").read_bytes().splitlines()[1])["needs_gate"])
+        self.assertEqual(events.metrics(self.repo)["recurrence_rate"], 0.5)
+
+    def test_signed_cache(self) -> None:
+        self.write("lib.py", "value=1\n")
+        self.git("add", "lib.py")
+        self.assertEqual(self.check(), 0)
+        self.assertEqual(self.check(), 0)
+        self.write("lib.py", "def invalid(:\n")
+        self.git("add", "lib.py")
+        self.assertNotEqual(self.check(), 0)
+        path = self.root / "events.jsonl"
+        raw = path.read_bytes()
+        for broken in [raw.replace(b'"passed":true', b'"passed":false'), raw.splitlines(keepends=True)[0]]:
+            path.write_bytes(broken)
+            self.assertFalse(events.metrics(self.repo)["ledger_verified"])
+        path.write_bytes(raw)
+        (self.root / "failures.jsonl").write_bytes(b"")
+        self.assertFalse(events.metrics(self.repo)["ledger_verified"])
+
+    def test_no_unsigned_override(self) -> None:
+        with self.assertRaises(ValueError):
+            events.record(self.repo, "a", True, 1, [{"file": "test.py"}], override=True)
+
+    def test_signed_override_is_single_use(self) -> None:
+        self.git("-c", "user.name=Wilson", "-c", "user.email=gx2934450150@icloud.com",
+                 "commit", "--allow-empty", "-qm", "base")
+        with patch.dict(os.environ, RIGLOCK_HMAC_KEY_FILE=str(self.repo.parent / "owner.key")):
+            issue_authorization_ticket(self.repo, paths=["test.py"], scope="test_edit")
+            events.record(self.repo, "a", True, 1, [{"file": "test.py"}], override=True)
+            with self.assertRaises(ValueError):
+                events.record(self.repo, "a", True, 1, [{"file": "test.py"}], override=True)
+
+    def test_partial_staging_preserved(self) -> None:
+        self.write("lib.py", "# CHANGED: narration\nvalue=1\n")
+        self.git("add", "lib.py")
+        self.write("lib.py", "value=42\n")
+        self.assertNotEqual(self.check("--fix"), 0)
+        self.assertEqual((self.repo / "lib.py").read_bytes(), b"value=42\n")
+        self.assertIn(b"CHANGED", subprocess.check_output(["git", "show", ":lib.py"], cwd=self.repo))
+
+    def test_anti_gaming(self) -> None:
+        self.write("test_lib.py", "import unittest\n@unittest.skip('skip')\ndef test_x(): pass\n")
+        self.git("add", "test_lib.py")
+        self.assertNotEqual(self.check("--fix"), 0)
+
+    def test_index_policy_and_prompt(self) -> None:
+        raw = b":100644 100644 a b M\0lib.py\0"
+        self.assertNotEqual(
+            tree_index.fingerprint(self.repo, raw, {}), tree_index.fingerprint(self.repo, raw, {"comment_noise": False})
+        )
+        self.assertLessEqual(assemble_prompt_pack({"worktree": str(self.repo)})["prompt_bytes"], 1576 * 0.8)
