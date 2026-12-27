@@ -558,6 +558,18 @@ class TaskManager:
         return out
 
     def _role_provider(self, providers: list[str], role: str, explicit: str | None = None) -> str:
+        path = self._manifest_path()
+        if path is not None:
+            from riglock.routing import resolve
+            config = json.loads(path.read_bytes())
+            if "model_tiers" in config:
+                catalog = os.environ.get("RIGLOCK_AVAILABLE_ROUTES")
+                entries = json.loads(Path(catalog).read_bytes()) if catalog else [
+                    row for row in config["model_tiers"].values() if row.get("enabled", True)]
+                selected = str(resolve(role, config, entries)["provider"]).lower()
+                if explicit and explicit.strip().lower() != selected:
+                    raise TaskError("PROVIDER_CONFLICT", "Provider differs from the resolved role.")
+                return selected
         if explicit and str(explicit).strip():
             return str(explicit).strip().lower()
         if providers:
@@ -920,7 +932,7 @@ class TaskManager:
         self._ensure_lock(state)
         providers = self.providers() or list(state.get("providers") or [])
         state["providers"] = providers
-        state_provider = provider or state.get("provider") or self._role_provider(providers, state.get("role") or "TIER_BUILD")
+        state_provider = self._role_provider(providers, state.get("role") or "TIER_BUILD", provider or state.get("provider"))
         state["provider"] = str(state_provider).strip().lower()
 
         worktree, head, main_sha = self._prepare_worktree(state)
@@ -1324,7 +1336,7 @@ class TaskManager:
         providers = self.providers() or list(state.get("providers") or [])
         provider_in = (verifier_provider or "").strip().lower()
         if len(providers) >= 2:
-            effective = provider_in or self._role_provider(providers, "TIER_VERIFY", None)
+            effective = self._role_provider(providers, "TIER_VERIFY", provider_in)
             if effective == provenance:
                 raise TaskError("VERIFIER_PROVIDER_CONFLICT",
                                 f"Verifier provider {effective} must differ from author provider {provenance}.")

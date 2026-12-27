@@ -145,9 +145,9 @@ def _build_repo(
         "green_example": "int('1')\n",
     }, indent=2) + "\n", encoding="utf-8")
     manifest_tiers = tiers if tiers is not None else {
-        "TIER_BUILD": {"enabled": True, "agent": "mock-builder", "model": "mock-model-build",
+        "TIER_BUILD": {"enabled": True, "provider": "mock", "agent": "mock-builder", "model": "mock-model-build",
                        "effort": "medium", "role": "BUILD"},
-        "TIER_CORE": {"enabled": True, "agent": "mock-core", "model": "mock-model-core",
+        "TIER_CORE": {"enabled": True, "provider": "mock", "agent": "mock-core", "model": "mock-model-core",
                       "effort": "high", "role": "CORE"},
     }
     (repo / "manifest.json").write_text(

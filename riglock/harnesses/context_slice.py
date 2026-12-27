@@ -461,7 +461,8 @@ def _git_changed_files(repo: Path) -> list[str]:
         if b"R" in entry[:2] or b"C" in entry[:2]:
             next(entries, None)
         rel = os.fsdecode(entry[3:])
-        if rel and "03_EVIDENCE" not in Path(rel).parts:
+        parts = Path(rel).parts
+        if "03_EVIDENCE" not in parts and not (parts and (parts[-1] == ".env" or parts[-1].startswith(".env."))):
             found.append(rel)
     return found
 
@@ -572,28 +573,37 @@ def build_fallback_slice(repo: Path, target_files: list[str], feature_id: str = 
     checked = _checked_slice_paths(repo, files)
     cache: dict[Path, tuple[list[str], ast.Module | SyntaxError]] = {}
     title = feature_id or "degrade-open"
-    header = [
+    lines: list[str] = [
         f"# Feature Slice: {title} (degrade-open fallback)",
         f"- **Target Files**: {', '.join(files)}",
     ]
-    body: list[str] = []
-    if _slice_full(header, max_lines):
-        return _render_bounded_slice(header, [], [], max_lines)
-    for norm, fpath in checked.items():
-        body.append(f"### `{norm}`")
+    local = os.environ.get("RIGLOCK_PED_PROFILE") == "1"
+    split = len(lines)
+    for norm in files:
+        if local and _slice_full(lines, max_lines):  # All paths were checked before skipping source reads.
+            return _truncate_slice_lines(lines + ["..."], max_lines)
+        fpath = checked[norm]
+        lines.append(f"### `{norm}`")
         if not fpath.is_file():
-            body.append(f"(missing file: {norm})")
+            lines.append(f"(missing file: {norm})")
             continue
         if norm.endswith(".py"):
-            body.append("```python")
-            body.extend(_extract_python_skeleton(fpath, cache))
-            body.append("```")
+            lines.append("```python")
+            lines.extend(_extract_python_skeleton(fpath, cache))
+            lines.append("```")
         else:
-            body.append("```")
-            body.extend(fpath.read_text(encoding="utf-8", errors="replace").splitlines()[:30])
-            body.append("```")
+            lines.append("```")
+            lines.extend(fpath.read_text(encoding="utf-8", errors="replace").splitlines()[:30])
+            lines.append("```")
+    # the mandatory callers heading and body would be truncated anyway.
+    if local and len("\n".join(lines).splitlines()) >= max_lines:
+        return _truncate_slice_lines(lines + ["..."], max_lines)
     callers = find_reverse_callers(repo, files, cache)
-    return _render_bounded_slice(header, body, callers, max_lines)
+    if not local:
+        return _render_bounded_slice(lines[:split], lines[split:], callers, max_lines)
+    lines.append("\n## Reverse Callers (0-Token AST Scan)")
+    lines.extend([f"- `{c}`" for c in callers] if callers else ["- (no external callers found)"])
+    return _truncate_slice_lines(lines, max_lines)
 
 
 def build_feature_slice(
@@ -677,44 +687,53 @@ def _render_feature(repo: Path, feature_id: str, feat: dict[str, Any], max_lines
     checked = _checked_slice_paths(repo, feat.get("owned_files", [])
                                    + [_entrypoint_file(e) for e in feat.get("entrypoints", [])])
     cache: dict[Path, tuple[list[str], ast.Module | SyntaxError]] = {}
-    header: list[str] = [
+    lines: list[str] = [
         f"# Feature Slice: {feature_id}",
         f"- **Summary**: {feat.get('summary', '')}",
         f"- **Risk Tier**: {feat.get('risk_tier', 'standard')}",
         f"- **Owned Files**: {', '.join(feat.get('owned_files', [])) or 'none'}",
-        f"- **Fast Test Cmd**: `{_display_fast_test_cmd(feat.get('fast_test_cmd'))}`",
+        f"- **Fast Test Cmd**: `{feat.get('fast_test_cmd', '')}`",
         f"- **Shared Locks**: {', '.join(feat.get('shared_locks', [])) or 'none'}",
     ]
     for label, key in (("Prerequisites", "prerequisites"), ("Invariants", "invariants"), ("Gotchas", "gotchas")):
         items = feat.get(key) or []
         if items:
-            header.append(f"- **{label}**: " + "; ".join(str(x) for x in items))
+            lines.append(f"- **{label}**: " + "; ".join(str(x) for x in items))
 
-    if _slice_full(header, max_lines):
-        return _render_bounded_slice(header, [], [], max_lines)
-    body: list[str] = ["", "## Target Entrypoints"]
+    lines.append("\n## Target Entrypoints")
+    local = os.environ.get("RIGLOCK_PED_PROFILE") == "1"
+    split = len(lines)
     for entry in feat.get("entrypoints", []):
-        if ":" in entry:
-            raw_file, symbol = entry.split(":", 1)
-        else:
-            raw_file, symbol = entry, ""
+        if local and _slice_full(lines, max_lines):
+            return _truncate_slice_lines(lines + ["..."], max_lines)
+        raw_file, symbol = (entry.split(":", 1) + [""])[:2]
         norm = _norm(raw_file)
         fpath = checked[norm]
-        body.append(f"### `{entry}`")
+        lines.append(f"### `{entry}`")
         if not fpath.exists():
-            body.append(f"(missing file: {norm})")
+            lines.append(f"(missing file: {norm})")
             continue
         if norm.endswith(".py") and symbol:
-            body.append("```python")
-            body.extend(_extract_symbol_source(fpath, symbol, cache).splitlines())
-            body.append("```")
+            lines.append("```python")
+            lines.extend(_extract_symbol_source(fpath, symbol, cache).splitlines())
+            lines.append("```")
         else:
-            body.append("```")
-            body.extend(fpath.read_text(encoding="utf-8", errors="replace").splitlines()[:30])
-            body.append("```")
+            lines.append("```")
+            lines.extend(fpath.read_text(encoding="utf-8", errors="replace").splitlines()[:30])
+            lines.append("```")
 
+    if local and len("\n".join(lines).splitlines()) >= max_lines:
+        return _truncate_slice_lines(lines + ["..."], max_lines)
     callers = find_reverse_callers(repo, feat.get("owned_files", []), cache)
-    return _render_bounded_slice(header, body, callers, max_lines)
+    if not local:
+        return _render_bounded_slice(lines[:split], lines[split:], callers, max_lines)
+    lines.append("\n## Reverse Callers (0-Token AST Scan)")
+    if callers:
+        lines.extend(f"- `{c}`" for c in callers)
+    else:
+        lines.append("- (no external callers found)")
+
+    return _truncate_slice_lines(lines, max_lines)
 
 
 def main() -> int:

@@ -1822,6 +1822,63 @@ def policy_schema_errors(policy: Any) -> list[str]:
     return errors
 
 
+class ToolchainPolicyError(ValueError):
+    """Raised when RISK_POLICY.json contains malformed toolchain settings."""
+
+
+def runner_toolchain_settings(
+    policy: dict[str, Any] | None,
+    typecheck: bool = False,
+    require_tools: list[str] | None = None,
+) -> tuple[bool, list[str]]:
+    """Resolve effective (run_typecheck, required_tools); invalid policy fails closed."""
+    if policy is not None and not isinstance(policy, dict):
+        raise ToolchainPolicyError("RISK_POLICY.json must contain a JSON object.")
+    data = policy or {}
+    if "toolchain" in data and not isinstance(data["toolchain"], dict):
+        raise ToolchainPolicyError("RISK_POLICY.json toolchain must be an object.")
+    cfg = data.get("toolchain", {})
+    if "typecheck" in cfg:
+        if not isinstance(cfg["typecheck"], bool):
+            raise ToolchainPolicyError("toolchain.typecheck must be a boolean.")
+        cfg_typecheck = cfg["typecheck"]
+    elif "enabled" in cfg:
+        if not isinstance(cfg["enabled"], bool):
+            raise ToolchainPolicyError("toolchain.enabled must be a boolean.")
+        cfg_typecheck = cfg["enabled"]
+    elif "typecheck" in data:
+        if not isinstance(data["typecheck"], bool):
+            raise ToolchainPolicyError("typecheck must be a boolean.")
+        cfg_typecheck = data["typecheck"]
+    else:
+        cfg_typecheck = False
+    if "require_tools" in cfg:
+        raw_required = cfg["require_tools"]
+    elif "require_tool" in cfg:
+        raw_required = cfg["require_tool"]
+    elif "require_tools" in data:
+        raw_required = data["require_tools"]
+    else:
+        raw_required = []
+    if not isinstance(raw_required, list):
+        raise ToolchainPolicyError("toolchain.require_tools must be a list of tool names.")
+    required: list[str] = []
+    for item in raw_required:
+        if not isinstance(item, str) or not item.strip() or any(ch.isspace() for ch in item.strip()):
+            raise ToolchainPolicyError("toolchain.require_tools entries must be non-empty single tool names.")
+        name = item.strip()
+        if name not in required:
+            required.append(name)
+    for tool in require_tools or []:
+        if not isinstance(tool, str) or not tool.strip():
+            raise ToolchainPolicyError("CLI --require-tool entries must be non-empty tool names.")
+        name = tool.strip()
+        if name not in required:
+            required.append(name)
+    base = toolchain_settings(data)
+    return bool(typecheck or cfg_typecheck or base["typecheck"]), list(dict.fromkeys(required + base["require_tools"]))
+
+
 def toolchain_settings(policy: dict[str, Any] | None) -> dict[str, Any]:
     """Resolve {typecheck, require_tools} from RISK_POLICY toolchain keys (opt-in, fail-closed).
 

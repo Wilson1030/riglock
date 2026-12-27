@@ -128,7 +128,7 @@
     "riglock/harnesses/git_gate.py:def write_audit_brief(repo: Path, worktree: Path, task: str, summary_payload: dict[str, Any], violations: list[dict[str, Any]] | None=None, max_diff_lines: int=400)",
     "riglock/harnesses/git_gate.py:def write_ignore(repo: Path, extra: list[str])",
     "riglock/harnesses/git_gate.py:def write_signed_record(path: Path, key: bytes, kind: str, payload: dict[str, Any])",
-    "riglock/harnesses/git_gate.py:def write_summary(p: dict[str, Any], task: str, head: str, main: str, mode: str, d: dict[str, Any], ev: list[Any], ok: bool, skipped: list[str] | None=None, diff_sha256: str='', receipt_sha256: str='', warnings: list[dict[str, Any]] | None=None, simplicity_stats: dict[str, Any] | None=None, oracle_passed: bool=False, risk_tier: str='', static_quality: dict[str, Any] | None=None, mutation_status: dict[str, Any] | None=None)",
+    "riglock/harnesses/git_gate.py:def write_summary(p: dict[str, Any], task: str, head: str, main: str, mode: str, d: dict[str, Any], ev: list[Any], ok: bool, skipped: list[str] | None=None, diff_sha256: str='', receipt_sha256: str='', warnings: list[dict[str, Any]] | None=None, simplicity_stats: dict[str, Any] | None=None, oracle_passed: bool=False, risk_tier: str='', static_quality: dict[str, Any] | None=None, mutation_status: dict[str, Any] | None=None, oracle_scope: dict[str, Any] | None=None)",
     "riglock/harnesses/mutation_probe.py:class GitDiffError(RuntimeError)",
     "riglock/harnesses/mutation_probe.py:class Mutant",
     "riglock/harnesses/mutation_probe.py:class TargetPathError(ValueError)",
