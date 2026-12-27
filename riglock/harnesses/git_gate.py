@@ -389,8 +389,25 @@ def cmd_init_repo(a: argparse.Namespace) -> int:
     return 0
 
 
+def _ped_admission(dispatch: str, task: str, purpose: str, scoped: bool = False) -> None:
+    if scoped or os.environ.get("RIGLOCK_PED_PROFILE") == "1":
+        from riglock.admission import require
+        try:
+            require(dispatch, task, purpose)
+        except ValueError as exc:
+            raise GateError(str(exc)) from exc
+
+
 def cmd_spawn(a: argparse.Namespace) -> int:
     repo, task = Path(a.repo).resolve(), require_task_id(a.task)
+    author = (getattr(a, "author_dispatch_id", "") or os.environ.get("PED_DISPATCH_ID", "")).strip()
+    _ped_admission(author, task, "author")
+    if os.environ.get("RIGLOCK_PED_PROFILE") == "1":
+        from riglock.admission import claim
+        try:
+            claim(gate_metadata_path(repo, task, "spawn.json").parent, author, task)
+        except ValueError as exc:
+            raise GateError(str(exc)) from exc
     sync_hooks(repo)
     require_locks(repo)
     if not clean(repo):
@@ -436,6 +453,8 @@ def cmd_spawn(a: argparse.Namespace) -> int:
         "worktree": str(worktree.resolve()), "base_sha": base, "warm_lane": warm_lane,
         "author_dispatch_id": author_id, "spawn_id": secrets.token_hex(16),
     }
+    if os.environ.get("RIGLOCK_PED_PROFILE") == "1":
+        binding["ped_profile"] = True
     write_signed_record(gate_metadata_path(repo, task, "spawn.json"), key, "spawn", binding)
     p["meta"].write_text(json.dumps({**binding, "task": task,
         "main_sha_at_spawn": base, "created_at": datetime.now().astimezone().isoformat(timespec="seconds")},
@@ -1804,6 +1823,9 @@ def _verified_spawn(repo: Path, task: str, meta: dict[str, Any], key: bytes) -> 
     if ((binding["task_id"], binding["repo_root"], binding["branch"]) != (task, str(repo), f"task/{task}")
             or any(meta.get(field) != binding[field] for field in SPAWN_FIELDS)):
         raise GateError("Signed spawn binding does not match the repository, task, branch, or spawn metadata.")
+    if binding.get("ped_profile") and os.environ.get("RIGLOCK_PED_PROFILE") != "1":
+        raise GateError("PED spawn requires the guarded launcher.")
+    _ped_admission(binding["author_dispatch_id"],task,"author")
     return binding
 
 
@@ -1875,7 +1897,7 @@ def classify(worktree: Path, policy: dict[str, Any], totals: tuple[int, int] | N
     new_tests = [f for f in files if tests(f) and statuses[f] == {"A"}]
     edit_tests = [f for f in files if tests(f) and bool(statuses[f] & set("MDRC"))]
     hits = sorted({f for f in files for pat in prot_pats
-                   if (fnmatch.fnmatch(f, pat) or f.startswith(pat.rstrip("*"))) and f not in new_tests})
+                   if (fnmatch.fnmatch(f, pat) or f.startswith(pat.rstrip("*")))})
     policy_touch = [f for f in files if f in (POLICY, VERIFY)]
     max_files = int(policy.get("max_files_changed", 5))
     max_lines = int(policy.get("max_lines_changed", 150))
@@ -1886,6 +1908,8 @@ def classify(worktree: Path, policy: dict[str, Any], totals: tuple[int, int] | N
         reasons.append(f"lines={lines}>{max_lines}")
     if hits:
         reasons.append(f"protected:{hits}")
+        if set(hits).intersection(new_tests):
+            reasons.append("POLICY_OR_TEST_MODIFIED:protected_new_test")
     if policy_touch:
         reasons.append("POLICY_OR_TEST_MODIFIED:policy")
     if edit_tests and not policy.get("allow_existing_test_modification", False):
@@ -1951,11 +1975,80 @@ def report_skipped(rec: dict[str, Any]) -> bool:
     return rec.get("verdict") == "SKIP" or bool(lines and lines[-1].startswith("SKIP:"))
 
 
+# Coverage is explicit authorization from main, never inferred from green syntax checks.
+def _nonbehavioral_command(command: str) -> bool:
+    if re.search(r"(?:^|\s)(?:--version|--help|--collect-only|--co|--fixtures|--markers|-h|-V)(?:\s|$)", command):
+        return True
+    if re.search(r"\b(?:ast\s*\.\s*parse|import\s+ast\b|from\s+ast\s+import|py_compile|compileall|compile\s*\()", command):
+        return True
+    inline = re.search(r"(?:^|\s)-c\s+([\"'])(.*?)\1\s*$", command)
+    if not inline:
+        return False
+    try:
+        body = ast.parse(inline[2]).body
+    except SyntaxError:
+        return False
+    return all(isinstance(node, ast.Pass) or (isinstance(node, ast.Expr) and (
+        isinstance(node.value, ast.Constant) or (isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Name) and node.value.func.id == "print"))) for node in body)
+
+
+# Validate a single positive relative path glob before it can grant authorization.
+def _valid_cover_pattern(pattern: object) -> bool:
+    return (isinstance(pattern, str) and bool(pattern.strip())
+            and not pattern.lstrip().startswith(("!", "/", "\\"))
+            and not re.match(r"^[A-Za-z]:", pattern.lstrip())
+            and ".." not in pattern.replace("\\", "/").split("/"))
+
+
+# Keep scope authorization checks separately testable and within the complexity limit.
+def _coverage_gap(command: dict[str, Any], passed: set[Any]) -> str:
+    covers = command.get("covers")
+    if not isinstance(covers, list) or not covers or not all(_valid_cover_pattern(p) for p in covers):
+        return "invalid or missing covers"
+    cmd = str(command.get("cmd", "")).strip()
+    if not re.fullmatch(r"(?:(?:python(?:3)?|\{PYTHON\})\s+-m\s+)?(?:pytest|unittest)(?:\s+[\w./:=+-]+)*", cmd):
+        return "unrecognized behavioral test command"
+    if _nonbehavioral_command(cmd):
+        return "syntax-only or no-op command"
+    if command.get("name", "check") not in passed:
+        return "no PASS evidence"
+    return ""
+
+
+# Control-plane policy edits always require independent verification.
+def _uncovered_oracle_paths(changed_files: list[str], patterns: list[str]) -> list[str]:
+    return sorted(p for p in changed_files if p in HARD_PROTECTED_POLICY_PATHS
+                  or not any(glob_to_regex(pattern).fullmatch(p) for pattern in patterns))
+
+
+# Require positive scope grants for all actual paths; control-plane edits stay independent.
+def _oracle_scope(commands: list[dict[str, Any]], changed_files: list[str], evidence: list[dict[str, Any]]) -> dict[str, Any]:
+    passed = {c.get("name") for c in evidence if c.get("verdict") == "PASS" and c.get("exit_code") == 0}
+    patterns: list[str] = []
+    gaps: list[str] = []
+    for command in commands:
+        gap = _coverage_gap(command, passed)
+        if gap:
+            gaps.append(f"{command.get('name', 'check')}: {gap}")
+        else:
+            patterns.extend(command["covers"])
+    uncovered = _uncovered_oracle_paths(changed_files, patterns)
+    eligible = bool(changed_files) and bool(patterns) and not uncovered
+    reason = "Behavioral coverage explicitly authorizes every changed path."
+    if not eligible:
+        reason = ("Oracle-Direct requires explicit behavioral covers in main:" + VERIFY
+                  + "; uncovered paths=" + str(uncovered) + "; command gaps=" + str(gaps)
+                  + ". Add reviewed covers for real behavioral checks on main, or supply an independent bound VERDICT.md.")
+    return {"eligible": eligible, "uncovered_paths": uncovered, "command_gaps": gaps, "reason": reason}
+
+
 def write_summary(p: dict[str, Any], task: str, head: str, main: str, mode: str, d: dict[str, Any], ev: list[Any], ok: bool,
                   skipped: list[str] | None = None, diff_sha256: str = "", receipt_sha256: str = "",
                   warnings: list[dict[str, Any]] | None = None, simplicity_stats: dict[str, Any] | None = None,
                   oracle_passed: bool = False, risk_tier: str = "",
-                  static_quality: dict[str, Any] | None = None, mutation_status: dict[str, Any] | None = None) -> Path:
+                  static_quality: dict[str, Any] | None = None, mutation_status: dict[str, Any] | None = None,
+                  oracle_scope: dict[str, Any] | None = None) -> Path:
     payload = {
         "task": task, "head_sha": head, "main_sha": main, "computed_mode": mode,
         "risk_tier": risk_tier or mode, "oracle_passed": bool(oracle_passed),
@@ -1967,6 +2060,8 @@ def write_summary(p: dict[str, Any], task: str, head: str, main: str, mode: str,
         "warnings": warnings or [], "simplicity_stats": simplicity_stats or {},
         "all_passed": ok, "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
     }
+    if oracle_scope is not None:
+        payload["oracle_scope"] = oracle_scope
     if static_quality is not None:
         payload["static_quality"] = static_quality
     if mutation_status is not None:
@@ -2431,7 +2526,12 @@ def cmd_gate(a: argparse.Namespace) -> int:
     fp = compute_tree_fingerprint(worktree)
     evidence, skipped, mode = _run_verify_commands(a, repo, worktree, p, head, main_sha, mode, decision, prior_passes, commands)
     _require_stable_gate_tree(worktree, fp, head)
+    scope = None
     oracle_passed = (not skipped) and (len(evidence) >= 1)
+    if os.environ.get("RIGLOCK_PED_PROFILE") == "1":
+        scope = _oracle_scope(commands, decision["changed_files"], evidence)
+        oracle_passed = oracle_passed and scope["eligible"] and not (
+            decision["protected_hits"] or decision["policy_or_test_modified"])
     risk_tier = _resolve_risk_tier(repo, a, meta, policy, mode, revision=main_sha, decision=decision)
     mutation_status = _run_mutation_gate(
         a, repo, worktree, p, head, main_sha, mode, decision, evidence, skipped, policy, risk_tier, static_quality, commands
@@ -2456,6 +2556,9 @@ def cmd_gate(a: argparse.Namespace) -> int:
         "executed_commands": [{k: v for k, v in e.items() if k != "path"} for e in evidence],
         "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
     }
+
+    if scope is not None:
+        receipt_payload["oracle_scope"] = scope
 
     def _hmac_outcome() -> CheckOutcome:
         write_signed_record(p["receipt"], key, "gate", receipt_payload)
@@ -2505,7 +2608,7 @@ def cmd_gate(a: argparse.Namespace) -> int:
     sp = write_summary(p, task, head, main_sha, mode, decision, evidence, True, skipped,
                        diff_sha256=fp["diff_sha256"], receipt_sha256=receipt_sha,
                        warnings=warnings, simplicity_stats=simplicity_stats,
-                       oracle_passed=oracle_passed, risk_tier=risk_tier,
+                       oracle_passed=oracle_passed, risk_tier=risk_tier, oracle_scope=scope,
                        static_quality=static_quality, mutation_status=mutation_status)
     _maybe_write_audit_brief(a, repo, worktree, task, sp, risk_tier, oracle_passed, mode)
     emit("pass", task, head, mode, decision["diff_stat"], str(p["active"] if evidence else sp), fmt=fmt,
@@ -2585,6 +2688,7 @@ def _validate_verdict_doc(p: dict[str, Any], s: dict[str, Any], trusted_author: 
 def _verifier_binding(a: argparse.Namespace, p: dict[str, Any], spawn: dict[str, Any], receipt: dict[str, Any]) -> dict[str, Any]:
     author = spawn["author_dispatch_id"]
     verifier = (getattr(a, "verifier_dispatch_id", "") or os.environ.get("PED_VERIFIER_DISPATCH_ID", "")).strip()
+    _ped_admission(verifier, spawn["task_id"], "review", "oracle_scope" in receipt)
     digest = _validate_verdict_doc(p, {"head_sha": receipt["head"]}, author, verifier)
     return {"task_id": spawn["task_id"], "repo_root": spawn["repo_root"], "spawn_id": spawn["spawn_id"],
             "author_dispatch_id": author, "verifier_dispatch_id": verifier, "head_sha": receipt["head"],
@@ -2636,7 +2740,14 @@ def verify_orca_dispatch_provenance(
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return False
     record = envelope.get("result") if isinstance(envelope, dict) and envelope.get("ok") is True else None
-    return isinstance(record, dict) and record.get("dispatchId") == dispatch_id
+    if not isinstance(record, dict) or record.get("dispatchId") != dispatch_id:
+        return False
+    if provenance_cmd:
+        return True
+    settings = record.get("settings")
+    runtime = settings.get("runtime") if isinstance(settings, dict) else None
+    return bool(record.get("state") == "ready" and isinstance(runtime, dict)
+                and runtime.get("source") == "admitted" and runtime.get("model") and runtime.get("effort"))
 
 
 def _verify_merge_binding(a: argparse.Namespace, repo: Path, p: dict[str, Any], spawn: dict[str, Any], receipt: dict[str, Any], key: bytes,
@@ -2656,8 +2767,11 @@ def _verify_merge_binding(a: argparse.Namespace, repo: Path, p: dict[str, Any], 
         raise GateError("Signed verifier binding does not match the task, commit, dispatch IDs, or verdict.")
     a.merge_audit["hmac_verified"] = True
     provenance_cmd = getattr(a, "provenance_cmd", "") or os.environ.get("PED_PROVENANCE_CMD", "")
+    local = os.environ.get("RIGLOCK_PED_PROFILE") == "1" or "oracle_scope" in receipt
+    if local and provenance_cmd:
+        raise GateError("PED requires native provenance.")
     orca_opt_in = (
-        bool(getattr(a, "orca_provenance", False))
+        local or bool(getattr(a, "orca_provenance", False))
         or os.environ.get("RIGLOCK_ORCA_PROVENANCE") == "1"
         or required
         or bool(provenance_cmd)
@@ -2782,6 +2896,11 @@ def cmd_merge(a: argparse.Namespace) -> int:
     oracle_passed = (receipt["oracle_passed"] is True and bool(expected_cmds) and not skipped_reports
                      and all(c["verdict"] == "PASS" and c["exit_code"] == 0 for c in executed_map.values()))
     touched = classify(worktree, main_policy, None, f"{receipt['main_sha']}..{receipt['head']}")
+    if os.environ.get("RIGLOCK_PED_PROFILE") == "1" or "oracle_scope" in receipt:
+        _ped_admission(spawn["author_dispatch_id"],task,"author",True)
+        commands = main_json(repo, VERIFY, receipt["main_sha"])["commands"]
+        scope = _oracle_scope(commands, touched["changed_files"], list(executed_map.values()))
+        oracle_passed = oracle_passed and scope["eligible"] and scope == receipt.get("oracle_scope")
     needs_verdict = (risk_tier == "high") or (not oracle_passed) or bool(touched["protected_hits"]) \
         or touched["policy_or_test_modified"]
     binding = _verify_merge_binding(a, repo, p, spawn, receipt, key, needs_verdict)

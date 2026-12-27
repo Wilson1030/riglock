@@ -334,6 +334,8 @@ class QueueRunner:
         return checks
 
     def _call_executor(self, context: dict[str, Any]) -> dict[str, Any]:
+        if os.environ.get("RIGLOCK_PED_PROFILE") == "1":
+            return {"ok": False, "error": "Generic executor cannot attest Orca admission", "diff": ""}
         self._calls += 1
         if self.executor is None:
             return {"ok": False, "error": "no worker executor configured", "diff": "", "failure_location": ""}

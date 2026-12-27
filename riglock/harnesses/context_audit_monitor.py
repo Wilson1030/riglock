@@ -79,6 +79,58 @@ def _tokens(row: dict[str, object]) -> int | float | None:
     return sum(value for value in values if value is not None)
 
 
+def _extract_stage_ms_total(row: dict[str, Any]) -> float | None:
+    stage_ms = row.get("stage_ms")
+    if isinstance(stage_ms, dict):
+        # total includes all individual stages.
+        total = stage_ms.get("total")
+        if total is not None and type(total) in (int, float) and total >= 0:
+            return round(float(total), 2)
+        vals = [float(v) for v in stage_ms.values() if isinstance(v, (int, float)) and not isinstance(v, bool)]
+        return round(sum(vals), 2) if vals else None
+    if isinstance(stage_ms, (int, float)) and not isinstance(stage_ms, bool):
+        return round(float(stage_ms), 2)
+    return None
+
+
+def _extract_token_total(row: dict[str, Any]) -> int | None:
+    tin = row.get("tokens_in")
+    tout = row.get("tokens_out")
+    # partial rows are not measurements of a whole task.
+    if type(tin) is not int or type(tout) is not int or min(tin, tout) < 0:
+        return None
+    return tin + tout
+
+
+def _telemetry_summary(rows: list[dict[str, Any]], window: int = 8) -> dict[str, Any]:
+    recent = rows[-window:]
+    # no strike data is distinct from zero strikes.
+    observed = [r["strikes"] for r in recent if type(r.get("strikes")) is int and r["strikes"] >= 0]
+    strike_rows = sum(1 for n in observed if n >= 2)
+    rate = round(strike_rows / len(observed), 3) if observed else None
+
+    latencies = [v for v in (_extract_stage_ms_total(r) for r in recent) if v is not None]
+    tokens = [v for v in (_extract_token_total(r) for r in recent) if v is not None]
+
+    return {
+        "strikes": {
+            "window_rows": len(observed),
+            "strike_rows": strike_rows,
+            "strike_rate": rate,
+        },
+        "performance": {
+            "window_rows": len(recent),
+            "latency_samples": len(latencies),
+            "median_stage_ms": round(statistics.median(latencies), 2) if latencies else None,
+            "token_samples": len(tokens),
+            "unknown_token_rows": len(recent) - len(tokens),
+            "merged": sum(r.get("status") == "MERGED" for r in recent),
+            "halted": sum(r.get("status") in {"HALTED", "awaiting_repair"} for r in recent),
+            "median_tokens": round(statistics.median(tokens), 2) if tokens else None,
+        },
+    }
+
+
 def _recent_metrics(path: Path) -> dict[str, float]:
     rows: deque[dict[str, Any]] = deque(maxlen=8)
     with path.open(encoding="utf-8", errors="replace") as stream:

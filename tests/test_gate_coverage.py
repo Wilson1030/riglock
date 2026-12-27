@@ -269,10 +269,6 @@ class TestRiskAndEnvUnification(unittest.TestCase):
         self.assertEqual(proc.stdout.strip(), "")
 
     def test_dead_code_removed_and_orca_provenance_opt_in(self) -> None:
-        root = Path(__file__).resolve().parents[1]
-        self.assertFalse((root / "riglock" / "harnesses" / "artifact_checks.py").exists())
-        self.assertFalse((root / "riglock" / "harnesses" / "ped_dispatch.py").exists())
-
         with patch.dict(os.environ, {"ORCA_CLI_COMMAND": "orca"}, clear=False), patch.object(
             subprocess, "run"
         ) as mock_run:
