@@ -1,5 +1,8 @@
 """Unit tests for riglock.harnesses.static_quality_gate."""
 
+from typing import Iterator
+import shutil
+from typing import Any
 import json
 import os
 import subprocess
@@ -22,7 +25,7 @@ def _write_files(root: Path, files: dict[str, str]) -> Path:
 
 
 class StaticQualityGateTests(unittest.TestCase):
-    def test_top_level_circular_import_detected_and_fails(self):
+    def test_top_level_circular_import_detected_and_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = _write_files(
                 Path(tmp),
@@ -36,7 +39,7 @@ class StaticQualityGateTests(unittest.TestCase):
             self.assertEqual(report["cycles"], ["a -> b -> a"])
             self.assertEqual(report["violations"][0]["rule_id"], "CIRCULAR_IMPORT")
 
-    def test_function_local_lazy_import_breaks_cycle(self):
+    def test_function_local_lazy_import_breaks_cycle(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = _write_files(
                 Path(tmp),
@@ -57,7 +60,7 @@ class StaticQualityGateTests(unittest.TestCase):
             self.assertEqual(report["cycles"], [])
             self.assertEqual(report["violations"], [])
 
-    def test_type_checking_imports_do_not_trigger_circular_import(self):
+    def test_type_checking_imports_do_not_trigger_circular_import(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = _write_files(
                 Path(tmp),
@@ -80,7 +83,7 @@ class StaticQualityGateTests(unittest.TestCase):
             self.assertEqual(report["cycles"], [])
             self.assertEqual(report["violations"], [])
 
-    def test_architecture_boundaries_enforced_for_top_level_and_local_imports(self):
+    def test_architecture_boundaries_enforced_for_top_level_and_local_imports(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = _write_files(
                 Path(tmp),
@@ -119,14 +122,14 @@ class StaticQualityGateTests(unittest.TestCase):
             self.assertEqual(rule_ids, {"NO_INFRA_IN_DOMAIN", "NO_UI_IN_DOMAIN"})
             self.assertEqual(files, {"domain/top_level.py", "domain/local_only.py"})
 
-    def test_run_toolchain_probe_resolves_cmd_and_local_tsc_and_reports_skip_vs_fail(self):
+    def test_run_toolchain_probe_resolves_cmd_and_local_tsc_and_reports_skip_vs_fail(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "tsconfig.json").write_text("{}", encoding="utf-8")
 
             # Case 1: shutil.which returns a Windows .cmd shim path -> subprocess receives full exe path.
-            with patch.object(gate.shutil, "which", return_value=r"C:\tools\tsc.cmd"), patch.object(
-                gate.subprocess,
+            with patch.object(shutil, "which", return_value=r"C:\tools\tsc.cmd"), patch.object(
+                subprocess,
                 "run",
                 return_value=subprocess.CompletedProcess(["tsc"], 0, "ok", ""),
             ) as run_mock:
@@ -141,8 +144,8 @@ class StaticQualityGateTests(unittest.TestCase):
             local_tsc.parent.mkdir(parents=True, exist_ok=True)
             local_tsc.write_text("", encoding="utf-8")
 
-            with patch.object(gate.shutil, "which", return_value=None), patch.object(
-                gate.subprocess,
+            with patch.object(shutil, "which", return_value=None), patch.object(
+                subprocess,
                 "run",
                 return_value=subprocess.CompletedProcess([str(local_tsc)], 0, "", ""),
             ) as run_mock:
@@ -152,7 +155,7 @@ class StaticQualityGateTests(unittest.TestCase):
 
             # Case 3: Missing tool -> SKIP when optional, FAIL when required.
             local_tsc.unlink()
-            with patch.object(gate.shutil, "which", return_value=None):
+            with patch.object(shutil, "which", return_value=None):
                 skip_res = gate.run_toolchain_probe(root, has_py=False, run_typecheck=True, required_tools=[])
                 fail_res = gate.run_toolchain_probe(root, has_py=False, run_typecheck=False, required_tools=["tsc"])
             self.assertEqual(skip_res[0]["status"], "SKIP")
@@ -161,7 +164,7 @@ class StaticQualityGateTests(unittest.TestCase):
             self.assertTrue(fail_res[0]["required"])
             self.assertEqual(fail_res[0]["exit_code"], 1)
 
-    def test_riglock_repo_self_check_passes(self):
+    def test_riglock_repo_self_check_passes(self) -> None:
         report = gate.evaluate_repo(REPO_ROOT)
         self.assertTrue(report["passed"], report)
         self.assertEqual(report["cycles"], [])
@@ -171,7 +174,7 @@ class StaticQualityGateTests(unittest.TestCase):
         self.assertGreater(ts_count, 0)
         self.assertEqual(report["files_scanned"], py_count + ts_count)
 
-    def test_ts_js_circular_imports_esm_extensionless_and_index(self):
+    def test_ts_js_circular_imports_esm_extensionless_and_index(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = _write_files(
                 Path(tmp),
@@ -191,7 +194,7 @@ class StaticQualityGateTests(unittest.TestCase):
             self.assertEqual(report["violations"][0]["file"], "src/a.ts")
             self.assertEqual(report["violations"][0]["line"], 1)
 
-    def test_ts_js_type_only_imports_do_not_trigger_cycles(self):
+    def test_ts_js_type_only_imports_do_not_trigger_cycles(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = _write_files(
                 Path(tmp),
@@ -212,7 +215,7 @@ class StaticQualityGateTests(unittest.TestCase):
             self.assertEqual(report["cycles"], [])
             self.assertEqual(report["violations"], [])
 
-    def test_ts_js_ignores_comments_and_template_literals_with_exact_lines(self):
+    def test_ts_js_ignores_comments_and_template_literals_with_exact_lines(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = _write_files(
                 Path(tmp),
@@ -250,7 +253,7 @@ class StaticQualityGateTests(unittest.TestCase):
             self.assertEqual(report["violations"][0]["rule_id"], "NO_REACT_IN_ENGINE")
             self.assertEqual(report["violations"][0]["line"], 10)
 
-    def test_ts_js_architecture_boundaries_internal_external_and_type_only(self):
+    def test_ts_js_architecture_boundaries_internal_external_and_type_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = _write_files(
                 Path(tmp),
@@ -281,7 +284,7 @@ class StaticQualityGateTests(unittest.TestCase):
             self.assertEqual([v["line"] for v in report["violations"]], [1, 2])
             self.assertTrue(all(v["rule_id"] == "NO_UI_OR_REACT_IN_DOMAIN" for v in report["violations"]))
 
-    def test_ts_js_tsconfig_jsonc_paths_and_baseurl_resolution(self):
+    def test_ts_js_tsconfig_jsonc_paths_and_baseurl_resolution(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = _write_files(
                 Path(tmp),
@@ -319,7 +322,7 @@ class StaticQualityGateTests(unittest.TestCase):
             rule_ids = {v["rule_id"] for v in report["violations"]}
             self.assertEqual(rule_ids, {"NO_UI_IN_CORE", "CIRCULAR_IMPORT"})
 
-    def test_mixed_python_and_ts_repo_and_pure_ts_skips_python_tools(self):
+    def test_mixed_python_and_ts_repo_and_pure_ts_skips_python_tools(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             mixed_root = _write_files(
                 Path(tmp) / "mixed",
@@ -340,13 +343,13 @@ class StaticQualityGateTests(unittest.TestCase):
                     "src/index.ts": "export const ok = true;\n",
                 },
             )
-            with patch.object(gate.shutil, "which", return_value=None):
+            with patch.object(shutil, "which", return_value=None):
                 ts_report = gate.evaluate_repo(ts_only_root, typecheck=True)
             self.assertTrue(ts_report["passed"], ts_report)
             self.assertEqual(ts_report["files_scanned"], 1)
             self.assertEqual([tc["tool"] for tc in ts_report["tool_checks"]], ["tsc"])
 
-    def test_ts_js_ignores_imports_and_requires_inside_quoted_strings(self):
+    def test_ts_js_ignores_imports_and_requires_inside_quoted_strings(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = _write_files(
                 Path(tmp),
@@ -376,7 +379,7 @@ class StaticQualityGateTests(unittest.TestCase):
             self.assertEqual(report["cycles"], [])
             self.assertEqual(report["violations"], [])
 
-    def test_ts_js_mts_and_cts_supported_while_declarations_skipped(self):
+    def test_ts_js_mts_and_cts_supported_while_declarations_skipped(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = _write_files(
                 Path(tmp),
@@ -393,7 +396,7 @@ class StaticQualityGateTests(unittest.TestCase):
             self.assertEqual(report["files_scanned"], 3)
             self.assertEqual(report["cycles"], ["src/a.mts -> src/b.mts -> src/c.cts -> src/a.mts"])
 
-    def test_walk_prunes_ignored_dirs_before_descending(self):
+    def test_walk_prunes_ignored_dirs_before_descending(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = _write_files(
                 Path(tmp),
@@ -409,12 +412,12 @@ class StaticQualityGateTests(unittest.TestCase):
             visited_dirs: list[str] = []
             real_walk = os.walk
 
-            def tracking_walk(top, *args, **kwargs):
+            def tracking_walk(top: Any, *args: Any, **kwargs: Any) -> Iterator[tuple[str, list[str], list[str]]]:
                 for dirpath, dirnames, filenames in real_walk(top, *args, **kwargs):
                     visited_dirs.append(Path(dirpath).resolve().relative_to(root.resolve()).as_posix())
                     yield dirpath, dirnames, filenames
 
-            with patch.object(gate.os, "walk", side_effect=tracking_walk):
+            with patch.object(os, "walk", side_effect=tracking_walk):
                 report = gate.evaluate_repo(root)
 
             self.assertTrue(report["passed"], report)
@@ -423,7 +426,7 @@ class StaticQualityGateTests(unittest.TestCase):
                 any("node_modules" in d or ".git" in d or "dist" in d or "03_EVIDENCE" in d for d in visited_dirs)
             )
 
-    def test_ts_js_escaped_newline_string_and_nested_template_literals(self):
+    def test_ts_js_escaped_newline_string_and_nested_template_literals(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = _write_files(
                 Path(tmp),

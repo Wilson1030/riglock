@@ -8,6 +8,7 @@ Usage:
 
 from __future__ import annotations
 
+from typing import Any
 import argparse
 import ast
 import json
@@ -32,7 +33,7 @@ def _norm(path: str) -> str:
     return norm
 
 
-def _violation(rule_id: str, file: str, line: int, reason: str, fix_hint: str) -> dict:
+def _violation(rule_id: str, file: str, line: int, reason: str, fix_hint: str) -> dict[str, Any]:
     return {
         "rule_id": rule_id,
         "file": _norm(file) or ".",
@@ -42,7 +43,7 @@ def _violation(rule_id: str, file: str, line: int, reason: str, fix_hint: str) -
     }
 
 
-def load_feature_map(repo: Path) -> tuple[dict | None, list[dict]]:
+def load_feature_map(repo: Path) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
     """Load .project/FEATURE_MAP.json and return (data, violations)."""
     fmap_path = repo / FEATURE_MAP_REL
     if not fmap_path.exists():
@@ -85,7 +86,7 @@ def _find_symbol_node(tree: ast.Module, symbol: str) -> ast.FunctionDef | ast.As
 
 
 # Cache source lines and parse results only for the current validation/render call.
-def _parsed_python(path: Path, cache: dict) -> tuple[list[str], ast.Module | SyntaxError]:
+def _parsed_python(path: Path, cache: dict[Path, tuple[list[str], ast.Module | SyntaxError]]) -> tuple[list[str], ast.Module | SyntaxError]:
     key = path.resolve()
     if key not in cache:
         text = path.read_text(encoding="utf-8", errors="replace")
@@ -104,13 +105,13 @@ def _entrypoint_file(entry: str) -> str:
     return entry if re.match(r"^[A-Za-z]:[/\\]", entry) else entry.split(":", 1)[0]
 
 
-def _validate_feature_entrypoints(repo: Path, fid: str, entries: object, cache: dict | None = None) -> list[dict]:
+def _validate_feature_entrypoints(repo: Path, fid: str, entries: object, cache: dict[Path, tuple[list[str], ast.Module | SyntaxError]] | None = None) -> list[dict[str, Any]]:
     cache = {} if cache is None else cache
     if not isinstance(entries, list) or not all(isinstance(e, str) and e.strip() for e in entries):
         return [_violation("FEATURE_MAP_SCHEMA", FEATURE_MAP_REL, 1,
                            f"Feature '{fid}' 'entrypoints' must be a list of 'path:symbol' strings.",
                            f"Fix 'entrypoints' in feature '{fid}'.")]
-    violations: list[dict] = []
+    violations: list[dict[str, Any]] = []
     for entry in entries:
         file_part, symbol = (entry.split(":", 1) + [""])[:2]
         norm = _norm(_entrypoint_file(entry))
@@ -151,7 +152,7 @@ class FeatureMapError(ValueError):
         self.rule_id = rule_id
         self.file = file
 
-    def to_violation(self) -> dict:
+    def to_violation(self) -> dict[str, Any]:
         return _violation(self.rule_id, self.file, 0, str(self), f"Fix {self.rule_id} in {self.file}.")
 
 
@@ -178,7 +179,7 @@ def _has_fast_test_cmd(value: object) -> bool:
     return False
 
 
-def _has_behavioral_requirements(feat: dict) -> bool:
+def _has_behavioral_requirements(feat: dict[str, Any]) -> bool:
     """Return True when a feature declares behavioral requirements requiring fast_test_cmd.
 
     A feature that declares acceptance artifacts (fast_test_cmd, acceptance test files, or locked
@@ -209,11 +210,11 @@ def _has_behavioral_requirements(feat: dict) -> bool:
     return False
 
 
-def _validate_feature_entry(repo: Path, fid: str, feat: object, cache: dict | None = None, *, strict: bool = False) -> list[dict]:
+def _validate_feature_entry(repo: Path, fid: str, feat: object, cache: dict[Path, tuple[list[str], ast.Module | SyntaxError]] | None = None, *, strict: bool = False) -> list[dict[str, Any]]:
     if not isinstance(feat, dict):
         return [_violation("FEATURE_MAP_SCHEMA", FEATURE_MAP_REL, 1,
                            f"Feature '{fid}' must be an object.", f"Define feature '{fid}' as a JSON object.")]
-    violations: list[dict] = []
+    violations: list[dict[str, Any]] = []
     if not isinstance(feat.get("summary"), str) or not feat["summary"].strip():
         violations.append(_violation("FEATURE_MAP_SCHEMA", FEATURE_MAP_REL, 1,
                                      f"Feature '{fid}' missing non-empty 'summary'.",
@@ -265,7 +266,7 @@ def _validate_feature_entry(repo: Path, fid: str, feat: object, cache: dict | No
     return violations
 
 
-def validate_feature_map(repo: Path, *, strict: bool = False) -> list[dict]:
+def validate_feature_map(repo: Path, *, strict: bool = False) -> list[dict[str, Any]]:
     """Validate FEATURE_MAP.json schema and verify owned_files and entrypoints exist on disk."""
     data, violations = load_feature_map(repo)
     if data is None:
@@ -286,7 +287,7 @@ def validate_feature_map(repo: Path, *, strict: bool = False) -> list[dict]:
                                      "'features' must be a non-empty object.",
                                      "Add at least one feature entry under 'features'."))
         return violations
-    cache: dict = {}  # Reused files across features are parsed once per validation call.
+    cache: dict[Path, tuple[list[str], ast.Module | SyntaxError]] = {}  # Reused files across features are parsed once per validation call.
     for fid, feat in features.items():
         violations.extend(_validate_feature_entry(repo, fid, feat, cache, strict=strict))
     return violations
@@ -305,7 +306,7 @@ def _walk_python_files(repo: Path) -> list[tuple[str, Path]]:
     return results
 
 
-def _extract_symbol_source(file_path: Path, symbol: str, cache: dict | None = None) -> str:
+def _extract_symbol_source(file_path: Path, symbol: str, cache: dict[Path, tuple[list[str], ast.Module | SyntaxError]] | None = None) -> str:
     """Extract exact AST source lines for 'func' or 'Class.method' from a Python file."""
     # Symbol extraction and reverse-caller collection share this call's parse.
     lines, tree = _parsed_python(file_path, {} if cache is None else cache)
@@ -319,7 +320,7 @@ def _extract_symbol_source(file_path: Path, symbol: str, cache: dict | None = No
     return "\n".join(f"{ln}: {lines[ln - 1]}" for ln in range(start, min(end, len(lines)) + 1))
 
 
-def _collect_defined_symbols(repo: Path, owned_files: list[str], cache: dict | None = None) -> tuple[set[str], set[str]]:
+def _collect_defined_symbols(repo: Path, owned_files: list[str], cache: dict[Path, tuple[list[str], ast.Module | SyntaxError]] | None = None) -> tuple[set[str], set[str]]:
     """Collect top-level Python symbol names and module stems defined in owned_files."""
     symbols: set[str] = set()
     mod_stems: set[str] = set()
@@ -347,7 +348,7 @@ def _collect_defined_symbols(repo: Path, owned_files: list[str], cache: dict | N
     return symbols, mod_stems
 
 
-def find_reverse_callers(repo: Path, owned_files: list[str], cache: dict | None = None) -> list[str]:
+def find_reverse_callers(repo: Path, owned_files: list[str], cache: dict[Path, tuple[list[str], ast.Module | SyntaxError]] | None = None) -> list[str]:
     """Scan repo .py files via AST for imports and call sites referencing owned_files symbols."""
     owned_set = {_norm(f) for f in owned_files}
     cache = {} if cache is None else cache
@@ -509,7 +510,7 @@ def _outline(path: Path, focus: tuple[str, ...] = ()) -> list[str]:
             for n in tree.body if isinstance(n, definitions)] or ["(module body only)"]
 
 
-def _dispatch_slice(repo: Path, files: list[str], feature_id: str, feat: dict, max_lines: int) -> str:
+def _dispatch_slice(repo: Path, files: list[str], feature_id: str, feat: dict[str, Any], max_lines: int) -> str:
     checked = _checked_slice_paths(repo, files)
     paths = list(checked)
     lines = [f"# {feature_id or 'files'} | {feat.get('risk_tier', 'unmapped')} | outline only, callers not scanned",
@@ -546,7 +547,7 @@ def _dispatch_slice(repo: Path, files: list[str], feature_id: str, feat: dict, m
     return rendered
 
 
-def _extract_python_skeleton(fpath: Path, cache: dict) -> list[str]:
+def _extract_python_skeleton(fpath: Path, cache: dict[Path, tuple[list[str], ast.Module | SyntaxError]]) -> list[str]:
     """Extract top-level AST symbol signatures/bodies for degrade-open slicing."""
     lines, tree = _parsed_python(fpath, cache)
     if isinstance(tree, SyntaxError):
@@ -569,7 +570,7 @@ def build_fallback_slice(repo: Path, target_files: list[str], feature_id: str = 
     if not files:
         raise ValueError(f"{FEATURE_MAP_REL} does not exist and no --files or git changed files were found.")
     checked = _checked_slice_paths(repo, files)
-    cache: dict = {}
+    cache: dict[Path, tuple[list[str], ast.Module | SyntaxError]] = {}
     title = feature_id or "degrade-open"
     header = [
         f"# Feature Slice: {title} (degrade-open fallback)",
@@ -671,11 +672,11 @@ def enforce_closed_loop_slice(repo: Path, feature_id: str, *, max_lines: int = 2
     )
 
 
-def _render_feature(repo: Path, feature_id: str, feat: dict, max_lines: int) -> str:
+def _render_feature(repo: Path, feature_id: str, feat: dict[str, Any], max_lines: int) -> str:
     # Validate even hidden owned files/entrypoints before truncation; cache is call-local.
     checked = _checked_slice_paths(repo, feat.get("owned_files", [])
                                    + [_entrypoint_file(e) for e in feat.get("entrypoints", [])])
-    cache: dict = {}
+    cache: dict[Path, tuple[list[str], ast.Module | SyntaxError]] = {}
     header: list[str] = [
         f"# Feature Slice: {feature_id}",
         f"- **Summary**: {feat.get('summary', '')}",

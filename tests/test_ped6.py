@@ -13,7 +13,7 @@ from riglock.harnesses import context_slice, run_check
 
 
 class ContextTests(unittest.TestCase):
-    def test_mapped_symbol_after_early_outline_limit(self):
+    def test_mapped_symbol_after_early_outline_limit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             path = root / "many.py"
@@ -27,7 +27,7 @@ class ContextTests(unittest.TestCase):
                 self.assertIn(value, text)
             self.assertNotIn("1-1 f0", text)
 
-    def test_large_outline_keeps_scope_and_contract(self):
+    def test_large_outline_keeps_scope_and_contract(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "wide.py").write_text("".join("def f" + "x"*300 + str(i) + "(): pass\n" for i in range(50)))
@@ -38,7 +38,7 @@ class ContextTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 context_slice._dispatch_slice(root, ["wide.py"], "", {"invariants": ["x"*4097]}, 64)
 
-    def test_compact_never_walks_repo_and_full_reuses_parses(self):
+    def test_compact_never_walks_repo_and_full_reuses_parses(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / ".project").mkdir()
@@ -51,17 +51,17 @@ class ContextTests(unittest.TestCase):
                 self.assertIn("2-3 last", compact)
                 with self.assertRaises(ValueError):
                     context_slice.build_feature_slice(root, "missing", compact=True)
-            with patch.object(context_slice.ast, "parse", wraps=ast.parse) as parse:
+            with patch.object(ast, "parse", wraps=ast.parse) as parse:
                 full = context_slice.build_feature_slice(root, "a")
                 self.assertIn("client.py", full)
                 self.assertEqual(parse.call_count, 2)
-            cache = {}
+            cache: dict[Path, tuple[list[str], ast.Module | SyntaxError]] = {}
             context_slice.find_reverse_callers(root, ["m.py"], cache)
             self.assertEqual(list(cache), [(root / "m.py").resolve()])
             (root / "m.py").write_text("def f(:\n")
             self.assertIn("FEATURE_MAP_SYNTAX_ERROR", {v["rule_id"] for v in context_slice.validate_feature_map(root)})
 
-    def test_expanding_an_explicit_scope_keeps_the_same_target(self):
+    def test_expanding_an_explicit_scope_keeps_the_same_target(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / ".project").mkdir()
@@ -74,7 +74,7 @@ class ContextTests(unittest.TestCase):
                 self.assertIn("requested", rendered)
                 self.assertNotIn("def mapped()", rendered)
 
-    def test_explicit_and_hidden_paths_confined_before_render(self):
+    def test_explicit_and_hidden_paths_confined_before_render(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for escape in ("../outside.py", str(root.parent / "outside.py"), "C:/file.py"):
@@ -84,7 +84,7 @@ class ContextTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "project-relative"):
                         context_slice.build_feature_slice(root, "", files=["safe.py", escape], compact=compact)
 
-    def test_fallback_keeps_non_python_targets_and_rename_destination(self):
+    def test_fallback_keeps_non_python_targets_and_rename_destination(self) -> None:
         payload = b"R  moved file.go\0original.go\0?? new.txt\0"
         with tempfile.TemporaryDirectory() as tmp, patch.object(subprocess, "run") as git:
             git.return_value = subprocess.CompletedProcess([], 0, payload)
@@ -93,21 +93,21 @@ class ContextTests(unittest.TestCase):
             self.assertNotIn("original.go", result)
             git.assert_called_once()
 
-    def test_plain_command_needs_no_repository_or_digest(self):
+    def test_plain_command_needs_no_repository_or_digest(self) -> None:
         with patch("sys.argv", ["run_check.py", "--cmd", "test"]), redirect_stdout(io.StringIO()), \
              patch.object(run_check, "git_probe", side_effect=AssertionError), \
              patch.object(run_check, "compute_input_digest", side_effect=AssertionError), \
              patch.object(run_check, "run_command", return_value=(0, "", False)):
             self.assertEqual(run_check.main(), 0)
 
-    def test_bounded_diagnostics_keep_error_and_utf8_limit(self):  #
+    def test_bounded_diagnostics_keep_error_and_utf8_limit(self) -> None:  #
         message = "x" * 64000 + " TypeError: invalid operand"
         result = run_check.extract_bounded_snippet(["noise"] * 70 + [message], 1)
         self.assertIn("TypeError: invalid operand", result[-1])
         self.assertLessEqual(len(result[-1]), 512)
         self.assertLessEqual(len(run_check.build_tail(["\U0001f600" * 5000]).encode()), 4096)
 
-    def test_large_success_output_stays_bounded(self):  #
+    def test_large_success_output_stays_bounded(self) -> None:  #
         out = io.StringIO()
         with patch("sys.argv", ["run_check.py", "--cmd", "test"]), redirect_stdout(out), \
              patch.object(run_check, "run_command", return_value=(0, "x" * 64000, False)):
@@ -115,11 +115,11 @@ class ContextTests(unittest.TestCase):
         self.assertIn("[truncated]", out.getvalue())
         self.assertLess(len(out.getvalue()), 1024)
 
-    def test_parallel_digest_retains_exact_status_file_patch_order(self):
+    def test_parallel_digest_retains_exact_status_file_patch_order(self) -> None:
         import hashlib
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            def git(*args):
+            def git(*args: str) -> bytes:
                 return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True).stdout
             git("init", "-b", "main")
             (root / "app.py").write_text("value = 1\n")

@@ -16,6 +16,7 @@ a worktree directory locked.
 
 from __future__ import annotations
 
+from typing import Any
 import argparse
 import hashlib
 import json
@@ -112,7 +113,7 @@ def kill_tree(pid: int) -> None:
 
 def run_command(cmd: str, cwd: str, timeout_s: float | None) -> tuple[int, str, bool]:
     """Execute and return (exit_code, combined output, timed_out)."""
-    kwargs: dict = dict(
+    kwargs: dict[str, Any] = dict(
         shell=True,
         cwd=cwd,
         stdout=subprocess.PIPE,
@@ -183,13 +184,13 @@ def is_skip_output(lines: list[str]) -> bool:
     return bool(non_empty and non_empty[-1].startswith("SKIP:"))
 
 
-def load_verify_ledger(ledger_path: Path) -> dict[str, dict]:
+def load_verify_ledger(ledger_path: Path) -> dict[str, dict[str, Any]]:
     if not ledger_path.is_file():
         return {}
     try:
         data = json.loads(ledger_path.read_text(encoding="utf-8"))
         if isinstance(data, dict) and isinstance(data.get("records"), dict):
-            records: dict[str, dict] = data["records"]
+            records: dict[str, dict[str, Any]] = data["records"]
             return records
         if isinstance(data, dict):
             return {k: v for k, v in data.items() if isinstance(v, dict)}
@@ -198,13 +199,13 @@ def load_verify_ledger(ledger_path: Path) -> dict[str, dict]:
     return {}
 
 
-def save_verify_ledger(ledger_path: Path, records: dict[str, dict]) -> None:
+def save_verify_ledger(ledger_path: Path, records: dict[str, dict[str, Any]]) -> None:
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {"version": 1, "records": records}
     ledger_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
-def write_evidence(path: Path, payload: dict) -> None:
+def write_evidence(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
@@ -215,11 +216,11 @@ PLACEHOLDERS = ("- TBD", "<replace_with_real_test_cmd>", "(Record all created or
 PROOF_LABELS = ("Claim", "Command", "Exit Code", "Observed", "Unverified")
 
 
-def _violation(rule_id: str, file: Path | str, line: int, reason: str, fix_hint: str) -> dict:
+def _violation(rule_id: str, file: Path | str, line: int, reason: str, fix_hint: str) -> dict[str, Any]:
     return {"rule_id": rule_id, "file": str(file).replace("\\", "/"), "line": line, "reason": reason, "fix_hint": fix_hint}
 
 
-def eval_project_artifacts(target: Path) -> list[dict]:
+def eval_project_artifacts(target: Path) -> list[dict[str, Any]]:
     """Verify present .project/ artifacts have headings and no untouched placeholders."""
     names = ("00_PRD.md", "01_VERIFY_SPEC.md", "02_PROGRESS.md")
     root = target / ".project" if target.is_dir() and (target / ".project").is_dir() and not any(
@@ -228,7 +229,7 @@ def eval_project_artifacts(target: Path) -> list[dict]:
     if not present:
         return [_violation("EVAL_PROJECT_MISSING", root, 0, "No .project/ spec or progress files found.",
                            "Create 00_PRD.md, 01_VERIFY_SPEC.md, or 02_PROGRESS.md.")]
-    violations: list[dict] = []
+    violations: list[dict[str, Any]] = []
     for p in present:
         lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
         if not any(ln.strip() for ln in lines):
@@ -245,13 +246,13 @@ def eval_project_artifacts(target: Path) -> list[dict]:
     return violations
 
 
-def eval_proof_reports(target: Path) -> list[dict]:
+def eval_proof_reports(target: Path) -> list[dict[str, Any]]:
     """Verify verification reports contain valid [PROOF-OF-BITE] structured blocks."""
     files = sorted(target.glob("*.md")) if target.is_dir() else ([target] if target.is_file() else [])
     if not files:
         return [_violation("EVAL_PROOF_MISSING", target, 0, "Verification report file not found.",
                            "Provide a markdown report with [PROOF-OF-BITE] blocks.")]
-    violations: list[dict] = []
+    violations: list[dict[str, Any]] = []
     for p in files:
         lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
         starts = [i for i, ln in enumerate(lines) if ln.strip().startswith("[PROOF-OF-BITE]")]
@@ -278,7 +279,7 @@ def eval_proof_reports(target: Path) -> list[dict]:
     return violations
 
 
-def emit_json_result(violations: list[dict]) -> None:
+def emit_json_result(violations: list[dict[str, Any]]) -> None:
     payload = {"status": "fail" if violations else "pass", "violations": violations}
     print(json.dumps(payload, separators=(",", ":"), ensure_ascii=False), flush=True)
 
@@ -385,7 +386,7 @@ def main() -> int:
     exit_code = 0
     combined = ""
     timed_out = False
-    violations: list[dict] = []
+    violations: list[dict[str, Any]] = []
 
     if args.cmd:
         exit_code, combined, timed_out = run_command(args.cmd, args.cwd, args.timeout or None)

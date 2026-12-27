@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import argparse
+import sys
+import os
+from typing import Any
 import subprocess
 import tempfile
 import unittest
@@ -33,19 +37,19 @@ class TestCrossPlatformVenvAndGitignore(unittest.TestCase):
             posix_py.parent.mkdir(parents=True)
             posix_py.write_text("#!/bin/sh\n", encoding="utf-8")
 
-            with patch.object(git_gate.os, "name", "posix"):
+            with patch.object(os, "name", "posix"):
                 self.assertEqual(git_gate.resolve_venv_python(repo), posix_py)
 
             win_py = repo / ".venv" / "Scripts" / "python.exe"
             win_py.parent.mkdir(parents=True)
             win_py.write_bytes(b"")
 
-            with patch.object(git_gate.os, "name", "nt"):
+            with patch.object(os, "name", "nt"):
                 self.assertEqual(git_gate.resolve_venv_python(repo), win_py)
 
             empty_repo = Path(td) / "empty"
             empty_repo.mkdir()
-            self.assertEqual(git_gate.resolve_venv_python(empty_repo), Path(git_gate.sys.executable))
+            self.assertEqual(git_gate.resolve_venv_python(empty_repo), Path(sys.executable))
 
     def test_static_quality_gate_excludes_gitignored_directories(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -73,13 +77,13 @@ class TestCrossPlatformVenvAndGitignore(unittest.TestCase):
             ev = repo / "ev.json"
             ledger = repo / "ledger.json"
 
-            class Args:
+            class Args(argparse.Namespace):
                 timeout = 30.0
                 no_cache = False
 
             captured: list[list[str]] = []
 
-            def fake_sh(cmd, cwd, env=None, check=True):
+            def fake_sh(cmd: Any, cwd: Any, env: Any=None, check: Any=True) -> Any:
                 captured.append(list(cmd))
                 return subprocess.CompletedProcess(cmd, 0, "", "")
 

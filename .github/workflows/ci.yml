@@ -38,6 +38,9 @@ jobs:
       - name: Ruff lint
         run: python -m ruff check .
 
+      - name: Strict typing across the repository
+        run: python -m mypy --strict .
+
       - name: Static quality gate (cycles, boundaries, strict types, fail closed)
         run: python -B riglock/harnesses/static_quality_gate.py --repo . --typecheck --require-tool mypy --require-tool ruff
 

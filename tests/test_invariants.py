@@ -44,7 +44,7 @@ class _ZeroReadEnv(Mapping[str, str]):
     def __getitem__(self, key: str) -> str:
         raise AssertionError(f"Secret value read via __getitem__({key!r})")
 
-    def get(self, key: str, default: str | None = None) -> str | None:
+    def get(self, key: str, default: object = None) -> str:
         raise AssertionError(f"Secret value read via .get({key!r})")
 
     def __iter__(self) -> Iterator[str]:

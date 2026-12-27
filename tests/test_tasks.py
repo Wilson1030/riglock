@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from typing import Any
 import json
 import os
 import subprocess
@@ -72,13 +73,15 @@ class TaskHarness(unittest.TestCase):
             env=self.env, check=False,
         )
 
-    def ok(self, proc: subprocess.CompletedProcess[str]) -> dict:
+    def ok(self, proc: subprocess.CompletedProcess[str]) -> dict[str, Any]:
         self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
-        return json.loads(proc.stdout)
+        payload: dict[str, Any] = json.loads(proc.stdout)
+        return payload
 
-    def fail_json(self, proc: subprocess.CompletedProcess[str]) -> dict:
+    def fail_json(self, proc: subprocess.CompletedProcess[str]) -> dict[str, Any]:
         self.assertNotEqual(proc.returncode, 0, f"expected failure, stdout={proc.stdout}")
-        return json.loads(proc.stdout)
+        payload: dict[str, Any] = json.loads(proc.stdout)
+        return payload
 
     def commit(self, worktree: str | Path, name: str, content: str) -> str:
         path = Path(worktree) / name

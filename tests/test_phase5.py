@@ -177,6 +177,7 @@ class TestPhase5MCPServer(unittest.TestCase):
             "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test"}},
         })
         self.assertIsNotNone(init_resp)
+        assert init_resp is not None
         self.assertEqual(init_resp["result"]["serverInfo"]["name"], "riglock")
 
         # notifications/initialized returns None
@@ -184,6 +185,7 @@ class TestPhase5MCPServer(unittest.TestCase):
 
         # tools/list returns exactly 4 tools
         list_resp = server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        assert list_resp is not None
         tool_names = [t["name"] for t in list_resp["result"]["tools"]]
         self.assertEqual(
             tool_names,
@@ -207,6 +209,7 @@ class TestPhase5MCPServer(unittest.TestCase):
                 },
             },
         })
+        assert acq is not None
         self.assertFalse(acq["result"]["isError"], acq["result"]["content"][0]["text"])
         acq_data = json.loads(acq["result"]["content"][0]["text"])
         worktree = Path(acq_data["worktree"])
@@ -222,6 +225,7 @@ class TestPhase5MCPServer(unittest.TestCase):
                 "arguments": {"task_id": "mcp-t1", "goal": "Add helper function", "max_tokens": 2000},
             },
         })
+        assert ctx is not None
         self.assertFalse(ctx["result"]["isError"])
         ctx_data = json.loads(ctx["result"]["content"][0]["text"])
         self.assertIn("Part 1:", ctx_data["prompt"])
@@ -245,6 +249,7 @@ class TestPhase5MCPServer(unittest.TestCase):
                 },
             },
         })
+        assert inv_ok is not None
         self.assertFalse(inv_ok["result"]["isError"])
         self.assertTrue((self.repo / ".riglock" / "invariants" / "no-eval.json").is_file())
 
@@ -265,6 +270,7 @@ class TestPhase5MCPServer(unittest.TestCase):
                 },
             },
         })
+        assert inv_bad is not None
         self.assertTrue(inv_bad["result"]["isError"])
 
         # 4. verify_change
@@ -281,6 +287,7 @@ class TestPhase5MCPServer(unittest.TestCase):
             "method": "tools/call",
             "params": {"name": "verify_change", "arguments": {"task_id": "mcp-t1", "timeout": 60}},
         })
+        assert ver is not None
         self.assertFalse(ver["result"]["isError"], ver["result"]["content"][0]["text"])
         ver_data = json.loads(ver["result"]["content"][0]["text"])
         self.assertEqual(ver_data["gate"]["status"], "ok")
@@ -293,8 +300,10 @@ class TestPhase5MCPServer(unittest.TestCase):
             "method": "tools/call",
             "params": {"name": "nonexistent", "arguments": {}},
         })
+        assert unk_tool is not None
         self.assertEqual(unk_tool["error"]["code"], -32601)
         unk_method = server.handle_request({"jsonrpc": "2.0", "id": 9, "method": "foo/bar"})
+        assert unk_method is not None
         self.assertEqual(unk_method["error"]["code"], -32601)
 
     def test_serve_stdio_handles_parse_error_and_clean_stdout(self) -> None:

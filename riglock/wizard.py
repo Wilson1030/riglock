@@ -478,7 +478,7 @@ def resolve_wizard_defaults(
     }
 
 
-def existing_routing(target_dir: str, host: str | None, solved: dict) -> dict:
+def existing_routing(target_dir: str, host: str | None, solved: dict[str, Any]) -> dict[str, Any]:
     manifest = infer_install_context(target_root=target_dir, host=host)["manifest"]
     tiers = manifest.get("model_tiers")
     if not isinstance(tiers, dict):

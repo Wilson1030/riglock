@@ -97,7 +97,9 @@ class HmacEnvelopeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             key_file = Path(tmp) / "secrets" / "hmac.key"
             ensure_hmac_key(key_file)
-            key = decode_hmac_key(validate_hmac_key(key_file))
+            validated = validate_hmac_key(key_file)
+            assert validated is not None
+            key = decode_hmac_key(validated)
             payload = {"task_id": "t1", "commit_sha": "a" * 40}
 
             canonical = json.dumps(

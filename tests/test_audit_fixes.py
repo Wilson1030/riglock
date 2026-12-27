@@ -5,6 +5,7 @@ repositories or temp trees; nothing reads or mutates the real worktree except
 the read-only lint/type and npm-pack checks.
 """
 
+from typing import Any
 import contextlib
 import importlib.util
 import io
@@ -41,7 +42,7 @@ def _commit_all(root: Path, files: dict[str, str], message: str) -> str:
     return _git(root, "rev-parse", "HEAD")
 
 
-def _pre_commit(repo: Path) -> tuple[int, dict]:
+def _pre_commit(repo: Path) -> tuple[int, dict[str, Any]]:
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         rc = git_gate.main(["pre-commit-check", "--repo", str(repo), "--format", "json"])
@@ -50,7 +51,7 @@ def _pre_commit(repo: Path) -> tuple[int, dict]:
 
 
 class CiVerifySnapshotAndPolicyTests(unittest.TestCase):
-    def test_ci_verify_invariants_run_against_head_snapshot_not_worktree(self):
+    def test_ci_verify_invariants_run_against_head_snapshot_not_worktree(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             base = _init_repo(repo, {
@@ -78,7 +79,7 @@ class CiVerifySnapshotAndPolicyTests(unittest.TestCase):
             green = proof.ci_verify(repo, base, clean_head)
             self.assertEqual(green["status"], "pass", green["violations"])
 
-    def test_ci_verify_ratchet_runs_against_head_snapshot_not_worktree(self):
+    def test_ci_verify_ratchet_runs_against_head_snapshot_not_worktree(self) -> None:
         baseline = json.dumps({
             "schema": "riglock-ratchet-v1", "import_cycles": 0, "public_api": [],
             "max_cyclomatic_complexity": 1,
@@ -103,7 +104,7 @@ class CiVerifySnapshotAndPolicyTests(unittest.TestCase):
             green = proof.ci_verify(repo, base, _git(repo, "rev-parse", "HEAD"))
             self.assertEqual(green["status"], "pass", green["violations"])
 
-    def test_ci_verify_toolchain_probe_runs_on_snapshot_and_resolves_local_tsc(self):
+    def test_ci_verify_toolchain_probe_runs_on_snapshot_and_resolves_local_tsc(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             base = _init_repo(repo, {
@@ -120,7 +121,7 @@ class CiVerifySnapshotAndPolicyTests(unittest.TestCase):
             local_tsc.write_text("", encoding="utf-8")
             calls: list[tuple[list[str], Path, str]] = []
 
-            def fake_run(cmd, cwd=None, **_kwargs):
+            def fake_run(cmd: list[str], cwd: str | None = None, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
                 work = Path(str(cwd))
                 content = ""
                 target = work / "src" / "a.ts"
@@ -131,7 +132,7 @@ class CiVerifySnapshotAndPolicyTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, rc, "", "type error" if rc else "")
 
             with patch.object(sqg, "_link_node_modules", return_value=None), patch.object(
-                sqg.shutil, "which", return_value=None,
+                shutil, "which", return_value=None,
             ), patch.object(sqg, "subprocess", SimpleNamespace(run=fake_run)):
                 red = proof.ci_verify(repo, base, head, require_tools=["tsc"])
             self.assertEqual(red["status"], "fail")
@@ -150,12 +151,12 @@ class CiVerifySnapshotAndPolicyTests(unittest.TestCase):
             clean_head = _git(repo, "rev-parse", "HEAD")
             _write_files(repo, {"src/a.ts": "export const bad = 'TYPE_ERROR';\n"})  # dirty worktree only
             with patch.object(sqg, "_link_node_modules", return_value=None), patch.object(
-                sqg.shutil, "which", return_value=None,
+                shutil, "which", return_value=None,
             ), patch.object(sqg, "subprocess", SimpleNamespace(run=fake_run)):
                 green = proof.ci_verify(repo, base, clean_head, require_tools=["tsc"])
             self.assertEqual(green["status"], "pass", green["violations"])
 
-    def test_ci_verify_rejects_malformed_policy_json_and_schema(self):
+    def test_ci_verify_rejects_malformed_policy_json_and_schema(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             base = _init_repo(repo, {
@@ -185,7 +186,7 @@ class CiVerifySnapshotAndPolicyTests(unittest.TestCase):
             self.assertIn("toolchain must be a boolean or an object", details)
             self.assertIn("required_tools must be a list", details)
 
-    def test_ci_verify_reports_absent_base_policy_explicitly_and_keeps_defaults(self):
+    def test_ci_verify_reports_absent_base_policy_explicitly_and_keeps_defaults(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             base = _init_repo(repo, {"src/app.py": "VALUE = 1\n"})
@@ -195,7 +196,7 @@ class CiVerifySnapshotAndPolicyTests(unittest.TestCase):
             self.assertEqual(res["policy"], {"present": False, "valid": True})
             self.assertEqual(res["static_quality"]["status"], "PASS")
 
-    def test_ci_verify_applies_committed_comment_noise_and_custom_diff_rules(self):
+    def test_ci_verify_applies_committed_comment_noise_and_custom_diff_rules(self) -> None:
         policy = {
             **POLICY_BASIC,
             "comment_noise": True,
@@ -228,7 +229,7 @@ class CiVerifySnapshotAndPolicyTests(unittest.TestCase):
             self.assertEqual(green["status"], "pass", green["violations"])
 
 
-    def test_revision_snapshot_ignores_checkout_attributes(self):
+    def test_revision_snapshot_ignores_checkout_attributes(self) -> None:
         spec = {
             "schema": "riglock-invariant-v1", "id": "no-ident", "description": "Fixture rule",
             "rule_type": "forbidden_regex", "pattern": r"\$Id\$", "path_globs": ["src/**/*.py"],
@@ -263,7 +264,7 @@ class CiVerifySnapshotAndPolicyTests(unittest.TestCase):
                     self.assertEqual([v["code"] for v in report["violations"]], ["INVARIANT_VIOLATION"])
                     self.assertEqual(proof.ci_verify(repo, base, green)["status"], "pass")
 
-    def test_revision_snapshot_materializes_executables_and_gitlinks(self):
+    def test_revision_snapshot_materializes_executables_and_gitlinks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
             base = _init_repo(repo, {"script": "run\n"})
@@ -279,7 +280,7 @@ class CiVerifySnapshotAndPolicyTests(unittest.TestCase):
             self.assertTrue((snapshot / "submodule").is_dir())
             self.assertEqual(list((snapshot / "submodule").iterdir()), [])
 
-    def test_ci_verify_snapshot_includes_export_ignored_tracked_files(self):
+    def test_ci_verify_snapshot_includes_export_ignored_tracked_files(self) -> None:
         invariant_spec = {
             "schema": "riglock-invariant-v1", "id": "no-print", "description": "Never call print",
             "rule_type": "forbidden_call", "pattern": "print", "path_globs": ["src/**/*.py"],
@@ -329,7 +330,7 @@ class CiVerifySnapshotAndPolicyTests(unittest.TestCase):
 class PreCommitIndexSnapshotTests(unittest.TestCase):
     GOOD_POLICY = json.dumps({"comment_noise": True})
 
-    def test_pre_commit_reads_policy_from_index_not_disk(self):
+    def test_pre_commit_reads_policy_from_index_not_disk(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             _init_repo(repo, {".project/RISK_POLICY.json": self.GOOD_POLICY, "app.py": "VALUE = 1\n"})
@@ -347,7 +348,7 @@ class PreCommitIndexSnapshotTests(unittest.TestCase):
             rc, payload = _pre_commit(repo)
             self.assertEqual(rc, 0, payload)
 
-    def test_pre_commit_reads_comments_from_index_on_existing_and_unborn_branches(self):
+    def test_pre_commit_reads_comments_from_index_on_existing_and_unborn_branches(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             _init_repo(repo, {"app.py": "VALUE = 1\n"})
@@ -383,7 +384,7 @@ class PreCommitIndexSnapshotTests(unittest.TestCase):
             rc, payload = _pre_commit(repo)
             self.assertEqual(rc, 0, payload)
 
-    def test_pre_commit_probes_toolchain_on_staged_snapshot_including_unborn_head(self):
+    def test_pre_commit_probes_toolchain_on_staged_snapshot_including_unborn_head(self) -> None:
         policy = json.dumps({"toolchain": {"typecheck": False, "require_tools": ["tsc"]}})
         files = {
             ".project/RISK_POLICY.json": policy,
@@ -410,7 +411,7 @@ class PreCommitIndexSnapshotTests(unittest.TestCase):
                 _git(repo, "add", "-A")
                 calls: list[tuple[Path, str]] = []
 
-                def fake_run(cmd, cwd=None, **_kwargs):
+                def fake_run(cmd: list[str], cwd: str | None = None, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
                     work = Path(str(cwd))
                     content = ""
                     target = work / "src" / "a.ts"
@@ -423,7 +424,7 @@ class PreCommitIndexSnapshotTests(unittest.TestCase):
                 _write_files(repo, {"src/a.ts": "export const bad = 'TYPE_ERROR';\n"})
                 _git(repo, "add", "src/a.ts")
                 with patch.object(sqg, "_link_node_modules", return_value=None), patch.object(
-                    sqg.shutil, "which", return_value=None,
+                    shutil, "which", return_value=None,
                 ), patch.object(sqg, "subprocess", SimpleNamespace(run=fake_run)):
                     rc, payload = _pre_commit(repo)
                 self.assertEqual(rc, 2)
@@ -437,14 +438,14 @@ class PreCommitIndexSnapshotTests(unittest.TestCase):
                 _git(repo, "add", "src/a.ts")
                 _write_files(repo, {"src/a.ts": "export const bad = 'TYPE_ERROR';\n"})
                 with patch.object(sqg, "_link_node_modules", return_value=None), patch.object(
-                    sqg.shutil, "which", return_value=None,
+                    shutil, "which", return_value=None,
                 ), patch.object(sqg, "subprocess", SimpleNamespace(run=fake_run)):
                     rc, payload = _pre_commit(repo)
                 self.assertEqual(rc, 0, payload)
 
 
 class NodeModulesLinkTests(unittest.TestCase):
-    def test_node_modules_link_lets_snapshot_tool_resolve_dependencies_and_unlinks_safely(self):
+    def test_node_modules_link_lets_snapshot_tool_resolve_dependencies_and_unlinks_safely(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             local_root = Path(tmp) / "repo"
             (local_root / "node_modules" / "fake-pkg").mkdir(parents=True)
@@ -471,12 +472,12 @@ class CargoProbeTests(unittest.TestCase):
         })
         return repo
 
-    def test_cargo_probe_runs_clippy_in_isolated_copy_with_external_target_dir(self):
+    def test_cargo_probe_runs_clippy_in_isolated_copy_with_external_target_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = self._cargo_repo(tmp)
-            observed: list[tuple[list[str], Path, dict, bool]] = []
+            observed: list[tuple[list[str], Path, dict[str, Any], bool]] = []
 
-            def fake_run(cmd, cwd=None, env=None, **_kwargs):
+            def fake_run(cmd: list[str], cwd: str | None = None, env: dict[str, str] | None = None, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
                 work = Path(str(cwd))
                 observed.append((list(cmd), work, dict(env or {}), (work / "Cargo.toml").is_file()))
                 if "--version" in cmd:
@@ -488,7 +489,7 @@ class CargoProbeTests(unittest.TestCase):
                 (target_dir / "probe_artifact").write_text("x", encoding="utf-8")
                 return subprocess.CompletedProcess(cmd, 0, "", "")
 
-            with patch.object(sqg.shutil, "which", side_effect=lambda n: "/fake/cargo" if n == "cargo" else None), \
+            with patch.object(shutil, "which", side_effect=lambda n: "/fake/cargo" if n == "cargo" else None), \
                     patch.object(sqg, "subprocess", SimpleNamespace(run=fake_run)):
                 results = sqg.run_toolchain_probe(repo, has_py=False, run_typecheck=True, required_tools=[])
             self.assertEqual([(r["tool"], r["status"]) for r in results], [("cargo", "PASS")])
@@ -508,18 +509,18 @@ class CargoProbeTests(unittest.TestCase):
             self.assertFalse((repo / "Cargo.lock").exists())
             self.assertFalse((repo / "target").exists())
 
-    def test_cargo_probe_falls_back_to_cargo_check_and_reports_failure(self):
+    def test_cargo_probe_falls_back_to_cargo_check_and_reports_failure(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = self._cargo_repo(tmp)
             seen: list[list[str]] = []
 
-            def fake_run(cmd, cwd=None, env=None, **_kwargs):
+            def fake_run(cmd: list[str], cwd: str | None = None, env: dict[str, str] | None = None, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
                 seen.append(list(cmd))
                 if "--version" in cmd:
                     return subprocess.CompletedProcess(cmd, 101, "", "no such command: clippy")
                 return subprocess.CompletedProcess(cmd, 101, "", "error: offline resolve failed")
 
-            with patch.object(sqg.shutil, "which", side_effect=lambda n: "/fake/cargo" if n == "cargo" else None), \
+            with patch.object(shutil, "which", side_effect=lambda n: "/fake/cargo" if n == "cargo" else None), \
                     patch.object(sqg, "subprocess", SimpleNamespace(run=fake_run)):
                 results = sqg.run_toolchain_probe(repo, has_py=False, run_typecheck=True, required_tools=[])
             self.assertEqual(results[0]["status"], "FAIL")
@@ -527,7 +528,7 @@ class CargoProbeTests(unittest.TestCase):
             self.assertEqual(seen[1][1:], ["check", "--all-targets", "--offline"])
             self.assertEqual(sorted(p.name for p in repo.iterdir()), ["Cargo.toml", "src"])
 
-    def test_cargo_probe_real_clippy_eq_op_fails_and_keeps_worktree_clean(self):
+    def test_cargo_probe_real_clippy_eq_op_fails_and_keeps_worktree_clean(self) -> None:
         cargo = shutil.which("cargo")
         if not cargo:
             return  # optional toolchain absent in this environment
@@ -548,11 +549,11 @@ class CargoProbeTests(unittest.TestCase):
 
 class CommentNoiseSyntaxAwareTests(unittest.TestCase):
     @staticmethod
-    def _check(rel: str, source: str) -> list[dict]:
+    def _check(rel: str, source: str) -> list[dict[str, Any]]:
         added = list(enumerate(source.splitlines(), 1))
         return sqg.detect_comment_noise(rel, added, source=source)
 
-    def test_ts_template_and_block_comments_are_not_flagged(self):
+    def test_ts_template_and_block_comments_are_not_flagged(self) -> None:
         source = (
             "const label = `prefix // CHANGED: template text`;\n"
             "/* // CHANGED: inside a block comment */\n"
@@ -561,13 +562,13 @@ class CommentNoiseSyntaxAwareTests(unittest.TestCase):
         )
         self.assertEqual(self._check("app.ts", source), [])
 
-    def test_narration_after_regex_literal_is_detected(self):
+    def test_narration_after_regex_literal_is_detected(self) -> None:
         source = "const re = /a\\/b/g; // CHANGED: new regex\n"
         hits = self._check("app.ts", source)
         self.assertEqual([h["rule_id"] for h in hits], ["COMMENT_NOISE"])
         self.assertEqual(hits[0]["line"], 1)
 
-    def test_prose_ending_in_semicolons_is_not_dead_code_in_js_rust_and_go(self):
+    def test_prose_ending_in_semicolons_is_not_dead_code_in_js_rust_and_go(self) -> None:
         prose = (
             "// Remember the cache is warm; it avoids refetching;\n"
             "// and keeps the UI fast for every user;\n"
@@ -577,7 +578,7 @@ class CommentNoiseSyntaxAwareTests(unittest.TestCase):
         self.assertEqual(self._check("app.rs", prose), [])
         self.assertEqual(self._check("app.go", prose), [])
 
-    def test_dead_code_beside_prose_and_directive_is_detected(self):
+    def test_dead_code_beside_prose_and_directive_is_detected(self) -> None:
         py_source = (
             "# This explains the retry policy in detail because the proxy is flaky.\n"
             "# total = compute_total()\n"
@@ -601,7 +602,7 @@ class CommentNoiseSyntaxAwareTests(unittest.TestCase):
         self.assertEqual(len(ts_hits), 1)
         self.assertIn("Commented-out dead code block", ts_hits[0]["detail"])
 
-    def test_go_and_rust_are_scanned_through_git_gate_diff(self):
+    def test_go_and_rust_are_scanned_through_git_gate_diff(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             _init_repo(repo, {"app.go": "package main\n\nfunc main() {}\n"})
@@ -624,7 +625,7 @@ class CommentNoiseSyntaxAwareTests(unittest.TestCase):
             self.assertEqual([(v["rule_id"], v["file"], v["line"]) for v in rs_hits],
                              [("COMMENT_NOISE", "lib.rs", 1)])
 
-    def test_python_docstrings_directives_and_strings_still_pass(self):
+    def test_python_docstrings_directives_and_strings_still_pass(self) -> None:
         source = (
             '"""Module docstring.\n'
             "# CHANGED: inside a docstring\n"
@@ -636,7 +637,7 @@ class CommentNoiseSyntaxAwareTests(unittest.TestCase):
         self.assertEqual(self._check("app.py", source), [])
 
 
-    def test_js_private_and_member_keyword_properties_use_division_context(self):
+    def test_js_private_and_member_keyword_properties_use_division_context(self) -> None:
         sources = [
             ("private-field.js", "class C {\n  #return = 9;\n"
                                 "  divide(n) { return this.#return / n // CHANGED: marker\n  }\n}\n", 3),
@@ -648,7 +649,7 @@ class CommentNoiseSyntaxAwareTests(unittest.TestCase):
             hits = self._check(rel, source)
             self.assertEqual([h["line"] for h in hits], [expected_line], f"{rel}: {hits}")
 
-    def test_js_comment_after_regex_control_body_is_detected(self):
+    def test_js_comment_after_regex_control_body_is_detected(self) -> None:
         control = "function f(ok, s) {\n  if (ok) /[//]/.test(s); // CHANGED: marker\n}\n"
         self.assertEqual([h["line"] for h in self._check("regex-control.js", control)], [2])
         no_semi = "function g(cond) {\n  if (cond) /pat/ // CHANGED: marker\n}\n"
@@ -656,7 +657,7 @@ class CommentNoiseSyntaxAwareTests(unittest.TestCase):
         while_body = "while (ready) /x/.test(s); // FIXED: marker\n"
         self.assertEqual([h["line"] for h in self._check("regex-loop.js", while_body)], [1])
 
-    def test_js_comments_inside_template_interpolations_are_detected(self):
+    def test_js_comments_inside_template_interpolations_are_detected(self) -> None:
         line_comment = "const x = `a ${\n  1 // CHANGED: marker\n} b`;\n"
         self.assertEqual([h["line"] for h in self._check("interpolation.js", line_comment)], [2])
         regex_then_comment = "const x = `a ${/\\}/.source} b`;\n// CHANGED: marker\n"
@@ -666,7 +667,7 @@ class CommentNoiseSyntaxAwareTests(unittest.TestCase):
         block_comment = "const z = `a ${ /* CHANGED: block text */ 1 } b`;\n"
         self.assertEqual(self._check("interpolation-block.js", block_comment), [])
 
-    def test_jsx_text_and_expression_comments_in_scanner_and_staged_gate(self):
+    def test_jsx_text_and_expression_comments_in_scanner_and_staged_gate(self) -> None:
         assigned = 'const view = <><div title="// CHANGED: attribute">// CHANGED: displayed text</div></>;\n'
         expression = (
             "const view = <div>{/* CHANGED: expression block */}\n"
@@ -698,7 +699,7 @@ class CommentNoiseSyntaxAwareTests(unittest.TestCase):
                     self.assertEqual(rc, 2)
                     self.assertEqual([v["line"] for v in payload["violations"]], [1, 2, 4])
 
-    def test_js_lexical_cases_blocked_by_staged_gate(self):
+    def test_js_lexical_cases_blocked_by_staged_gate(self) -> None:
         cases = {
             "private-field.js": (
                 "class C {\n  #return = 9;\n  divide(n) { return this.#return / n // CHANGED: marker\n  }\n}\n",
@@ -736,7 +737,7 @@ class CommentNoiseSyntaxAwareTests(unittest.TestCase):
             rc, payload = _pre_commit(repo)
             self.assertEqual(rc, 0, payload)
 
-    def test_dead_code_two_line_blocks_and_prose_or_directive_gaps(self):
+    def test_dead_code_two_line_blocks_and_prose_or_directive_gaps(self) -> None:
         self.assertEqual([h["line"] for h in self._check("two.py", "# load()\n# save()\n")], [1])
         mixed = "# load()\n# TODO: adjust timeout\n# process()\n# save()\n"
         self.assertEqual([h["line"] for h in self._check("mixed.py", mixed)], [1])
@@ -751,7 +752,7 @@ class CommentNoiseSyntaxAwareTests(unittest.TestCase):
 
 
 class PlatformGuardAndLintTests(unittest.TestCase):
-    def test_mypy_is_clean_for_windows_linux_and_darwin(self):
+    def test_mypy_is_clean_for_windows_linux_and_darwin(self) -> None:
         if importlib.util.find_spec("mypy") is None:
             return  # optional type checker absent in this environment
         with tempfile.TemporaryDirectory() as cache:
@@ -762,7 +763,7 @@ class PlatformGuardAndLintTests(unittest.TestCase):
                 )
                 self.assertEqual(proc.returncode, 0, f"mypy --platform {platform_name}:\n{proc.stdout}{proc.stderr}")
 
-    def test_ruff_check_is_clean_when_ruff_is_installed(self):
+    def test_ruff_check_is_clean_when_ruff_is_installed(self) -> None:
         if importlib.util.find_spec("ruff") is None:
             return  # optional linter absent in this environment
         proc = subprocess.run(
@@ -773,7 +774,7 @@ class PlatformGuardAndLintTests(unittest.TestCase):
 
 
 class PromotionValidationAndNodeTests(unittest.TestCase):
-    def test_promote_invalid_regex_returns_structured_error(self):
+    def test_promote_invalid_regex_returns_structured_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             out = promote.promote_failure_pattern(
@@ -783,7 +784,7 @@ class PromotionValidationAndNodeTests(unittest.TestCase):
             self.assertEqual(out["code"], "INVALID_REGEX")
             self.assertFalse((repo / ".riglock" / "invariants" / "bad-regex.json").exists())
 
-    def test_promote_rejects_unbounded_and_non_code_globs(self):
+    def test_promote_rejects_unbounded_and_non_code_globs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             unbounded = promote.promote_failure_pattern(
@@ -804,7 +805,7 @@ class PromotionValidationAndNodeTests(unittest.TestCase):
             self.assertEqual(import_markdown["status"], "fail")
             self.assertEqual(import_markdown["code"], "GLOB_INVALID")
 
-    def test_promote_self_verifies_in_scope_and_out_of_scope_paths(self):
+    def test_promote_self_verifies_in_scope_and_out_of_scope_paths(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             _write_files(repo, {"src/app.py": "VALUE = 1\n"})
@@ -823,7 +824,7 @@ class PromotionValidationAndNodeTests(unittest.TestCase):
             )
             self.assertEqual(docs["status"], "pass", docs)
 
-    def test_node_forwards_promote_help_and_real_promotion(self):
+    def test_node_forwards_promote_help_and_real_promotion(self) -> None:
         node = shutil.which("node")
         if not node:
             return  # optional Node runtime absent in this environment
@@ -850,7 +851,7 @@ class PromotionValidationAndNodeTests(unittest.TestCase):
 
 
 class SkeletonInitCacheTests(unittest.TestCase):
-    def test_skeleton_init_skips_tool_cache_artifacts(self):
+    def test_skeleton_init_skips_tool_cache_artifacts(self) -> None:
         from riglock.tasks import skeleton
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -885,7 +886,7 @@ class SkeletonInitCacheTests(unittest.TestCase):
 
 
 class NpmPackBytecodeTests(unittest.TestCase):
-    def test_npm_pack_excludes_generated_skeleton_pycache(self):
+    def test_npm_pack_excludes_generated_skeleton_pycache(self) -> None:
         npm = shutil.which("npm")
         if not npm:
             return  # optional npm runtime absent in this environment
