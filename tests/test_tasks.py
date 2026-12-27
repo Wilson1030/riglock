@@ -288,7 +288,7 @@ class TaskFlowTests(TaskHarness):
             "while len(list(ready_dir.glob('ready-*'))) < expected and time.time() < deadline:\n"
             "    time.sleep(0.005)\n"
             "try:\n"
-            "    out = TaskManager(repo, pid=os.getppid()).init(task, paths=['src/shared.py'], author_dispatch_id=f'auth-{task}')\n"
+            "    out = TaskManager(repo).init(task, paths=['src/shared.py'], author_dispatch_id=f'auth-{task}')\n"
             "    print(json.dumps({'ok': True, 'task': task, 'lock': out.get('lock') is not None}))\n"
             "except Exception as exc:\n"
             "    print(json.dumps({'ok': False, 'task': task, 'code': getattr(exc, 'code', ''), 'error': str(exc)}))\n"
