@@ -71,10 +71,15 @@ class _Bindings(ast.NodeVisitor):
 
 def bindings(path: str, tree: ast.Module) -> _Bindings:
     result = _Bindings(path)
+    # // CHANGED Function bodies resolve globals after module declarations.
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             result.names[node.name] = result.owner + "." + node.name
-    result.visit(tree)
+        else:
+            result.visit(node)
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            result.visit(node)
     return result
 
 
@@ -129,18 +134,23 @@ def script_edges(repo: Path, owned: set[str]) -> list[dict[str, str]]:
         rel = path.relative_to(repo).as_posix()
         if rel in owned or path.suffix not in {".ts", ".js", ".tsx", ".jsx"}:
             continue
-        for n, line in enumerate(path.read_text(encoding="utf8", errors="replace").splitlines(), 1):
-            source = f"{rel}:{n}"
-            for m in re.finditer(r"""(?:\bfrom\s*|\bimport\s*\(?|\brequire\s*\()\s*(['"])([^'"]+)\1""", line):
-                spec = m[2]
-                base = posixpath.normpath(posixpath.join(posixpath.dirname(rel), spec))
-                stem = base.removesuffix(".js").removesuffix(".jsx")
-                if spec.startswith(".") and any(
-                    p == base or posixpath.splitext(p)[0] in {stem, base + "/index"} for p in owned
-                ):
-                    edges.append(dict(source=source, target=base, granularity="file"))
-                elif not spec.startswith("."):
-                    edges.append(dict(source=source, target="unknown:" + spec, granularity="file"))
-            if re.search(r"""(?:import|require)\s*\(\s*(?![\s'"]|$)|(?:import|require)\s*\(\s*['"][^'"]*['"]\s*[^)\s]""", line):
-                edges.append(dict(source=source, target="unknown:dynamic", granularity="file"))
+        text = path.read_text(encoding="utf8", errors="replace")
+        pattern = r"""(?:\b(?:import|require)\s*\(([^)]*)|\b(?:from|import)\s*(['"])([^'"]+)\2)"""
+        for call in re.finditer(pattern, text):
+            source = f"{rel}:{text.count(chr(10), 0, call.start()) + 1}"
+            spec = call[3]
+            if call[1] is not None:
+                literal = re.fullmatch(r"""(['"])([^'"]+)\1""", call[1].strip())
+                if not literal:
+                    edges.append(dict(source=source, target="unknown:dynamic", granularity="file"))
+                    continue
+                spec = literal[2]
+            base = posixpath.normpath(posixpath.join(posixpath.dirname(rel), spec))
+            stem = base.removesuffix(".js").removesuffix(".jsx")
+            if spec.startswith(".") and any(
+                p == base or posixpath.splitext(p)[0] in {stem, base + "/index"} for p in owned
+            ):
+                edges.append(dict(source=source, target=base, granularity="file"))
+            elif not spec.startswith("."):
+                edges.append(dict(source=source, target="unknown:" + spec, granularity="file"))
     return edges

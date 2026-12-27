@@ -454,32 +454,49 @@ def run_mutation_probe(
             if all_mutants:
                 return _early_report("zero_budget", t0)
             return {**_early_report("no_mutants", t0),
-                    "status": "PASS", "risk_tier": None}
+                    "status": "NO_MUTANTS_IN_DIFF", "risk_tier": None}
         return _measure(ws.resolve(), selected_mutants, formatted_cmd, timeout, env, t0)
 
 
-def _discovered(names: list[str], args: list[str]) -> list[str]:
-    from fnmatch import fnmatchcase
+def _discovered(ws: Path, args: list[str], timeout: int, env: dict[str, str] | None) -> set[str]:
+    """Collect real unittest IDs in the isolated workspace without running test bodies. // CHANGED"""
     start, pattern = ".", "test*.py"
     while args:
         option = args.pop(0)
         if option in ("-v", "--verbose", "-q", "--quiet"):
             continue
         if not args:
-            return []
+            return set()
         if option in ("-s", "--start-directory"):
             start = args.pop(0)
         elif option in ("-p", "--pattern"):
             pattern = args.pop(0)
         else:
-            return []
-    prefix = Path(start).as_posix()
-    selected = []
-    for name in names:
-        module = name.rsplit(".", 2)[0].replace(".", "/") + ".py"
-        if (prefix == "." or module.startswith(prefix + "/")) and fnmatchcase(module.split("/")[-1], pattern):
-            selected.append(name)
-    return selected
+            return set()
+    if not (ws / start).resolve().is_relative_to(ws):
+        return set()
+    script = """
+import json, sys, unittest
+def ids(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            yield from ids(test)
+        else:
+            yield test.id()
+loader = unittest.TestLoader()
+suite = loader.discover(sys.argv[1], pattern=sys.argv[2])
+print(json.dumps([] if loader.errors else list(ids(suite))))
+"""
+    rc, output, expired = _run_cmd([sys.executable, "-B", "-c", script, start, pattern],
+                                   cwd=ws, timeout=timeout, env=env, truncate=False)
+    if expired or rc:
+        return set()
+    try:
+        found = json.loads(output)
+    except ValueError:
+        return set()
+    prefix = (ws / start).resolve().relative_to(ws).parts
+    return {".".join((*prefix, name)) for name in found}
 
 
 def _measure(ws: Path, mutants: list[Mutant], test_cmd: str, timeout: int,
@@ -487,6 +504,8 @@ def _measure(ws: Path, mutants: list[Mutant], test_cmd: str, timeout: int,
     from riglock.harnesses.symbol_graph import test_closure, testmap  # // CHANGED
     graph = testmap(ws)
     commands: dict[tuple[str, int], str] = {}
+    runner, _, options = test_cmd.partition("-m unittest")
+    discovered = _discovered(ws, options.split()[1:], timeout, env) if options.strip().startswith("discover") else None
     for candidate in mutants:
         try:
             _assert_contained_write_target(ws, candidate.file)
@@ -496,9 +515,8 @@ def _measure(ws: Path, mutants: list[Mutant], test_cmd: str, timeout: int,
         if not names or "-m unittest" not in test_cmd or not all(
                 all(part.isidentifier() for part in name.split(".")) for name in names):
             return _early_report("no_selector", t0, file=candidate.file, line=candidate.line)
-        runner, _, options = test_cmd.partition("-m unittest")
-        if options.strip().startswith("discover"):
-            names = _discovered(names, options.split()[1:])
+        if discovered is not None:
+            names = [name for name in names if name in discovered]
         elif options.strip():
             requested = [arg for arg in options.split() if not arg.startswith("-")]
             if requested:
@@ -582,7 +600,7 @@ def main(argv: list[str] | None = None) -> int:
     # Preserve non-ASCII paths in JSON on legacy stdout encodings.
     print(json.dumps(report, indent=2))
     ok = (
-        report["baseline_passed"]
+        (report["baseline_passed"] or report["status"] == "NO_MUTANTS_IN_DIFF")
         and len(report["survivors"]) == 0
         and report.get("timeouts", 0) == 0
         and report.get("inconclusive", 0) == 0

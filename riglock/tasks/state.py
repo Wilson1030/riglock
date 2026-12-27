@@ -1080,7 +1080,7 @@ class TaskManager:
                     violations=({"code": "MUTATION_FAILED", "file": ".", "detail": mutation_reason},),
                     evidence={"status": mutation, "reason": mutation_reason},
                 )
-            st = "skipped" if mutation == "SKIP" else "pass"
+            st = "skipped" if mutation in {"SKIP", "NO_MUTANTS_IN_DIFF"} else "pass"
             return CheckOutcome(id="mutation_probe", status=st, evidence={"status": mutation, "reason": mutation_reason})
 
         # Run core unified checks via UnifiedGateEngine.

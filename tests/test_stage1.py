@@ -77,7 +77,7 @@ class StageOne(unittest.TestCase):
         self.assertEqual(probe(), "PASS")
         self.write("test_lib.py", prefix + "        self.assertTrue(p(1))\n")
         self.assertEqual(probe(), "FAIL")
-        with patch.object(mutation_probe, "_run_cmd", side_effect=[(0, "Ran 1 test", False), (124, "timeout", True)]):
+        with patch.object(mutation_probe, "_run_cmd", side_effect=[(0, '["test_lib.C.test_call"]', False), (0, "Ran 1 test", False), (124, "timeout", True)]):
             self.assertEqual(probe(), "UNMEASURED")
 
     def test_fix_and_draft(self) -> None:
@@ -228,3 +228,87 @@ class StageOne(unittest.TestCase):
     def test_operator_column_in_brief(self) -> None:
         issue = git_gate._mutation_violations({"survivors": [{"column": 12, "line": 2, "file": "lib.py"}]})
         self.assertIn("column 12", issue[0]["reason"])
+
+    def test_mnemonic_fix_is_bound_to_staged_path(self) -> None:
+        (self.repo / "i").mkdir()
+        self.write("i/lib.py", "# CHANGED: untouched\nx=2\n")
+        self.git("add", ".")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+        self.write("lib.py", "# CHANGED: narration\nx=1\n")
+        self.git("add", "lib.py")
+        self.git("config", "diff.mnemonicPrefix", "true")
+        self.assertEqual(self.check("--fix"), 0)
+        self.assertEqual((self.repo / "i/lib.py").read_bytes(), b"# CHANGED: untouched\nx=2\n")
+        self.assertEqual(subprocess.check_output(["git", "diff", "--cached", "--name-only"], cwd=self.repo), b"lib.py\n")
+        self.assertEqual(subprocess.check_output(["git", "show", ":lib.py"], cwd=self.repo), b"\nx=1\n")
+        with self.assertRaises(git_gate.GateError):
+            git_gate._snapshot_blobs(self.repo, ":000000 100644 a b A\0lib.py",
+                                     "--- /dev/null\n+++ b/i/lib.py\n@@ -0,0 +1 @@\n+x=1\n")
+
+    def test_restage_between_diff_and_loader(self) -> None:
+        self.write("lib.py", "x=)\n")
+        self.git("add", "lib.py")
+        original = git_gate.git
+        def interleave(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+            result = original(repo, *args, check=check)
+            if args == tree_index.DIFF_ARGS:
+                self.write("lib.py", "x=1\n")
+                self.git("add", "lib.py")
+            return result
+        with patch.object(git_gate, "git", side_effect=interleave):
+            self.assertEqual(self.check(), 2)
+        self.write("lib.py", "x=)\n")
+        self.git("add", "lib.py")
+        self.assertEqual(self.check(), 2)
+        self.assertEqual(self.check("--fix", "--dry-run"), 2)
+
+    def test_discovery_requires_importable_package(self) -> None:
+        self.write("lib.py", "def f(x): return x > 0\n")
+        (self.repo / "nested").mkdir()
+        header = "import unittest\nfrom lib import f\nclass C(unittest.TestCase):\n    def test_x(self): "
+        self.write("nested/test_two.py", header + "self.assertFalse(f(0))\n")
+        def measure() -> str:
+            self.git("add", ".")
+            report = mutation_probe.run_mutation_probe(self.repo, "{PYTHON} -m unittest discover", files=["lib.py"])
+            if report["status"] == "UNMEASURED":
+                self.assertEqual(report["risk_tier"], "high")
+            return str(report["status"])
+        self.assertEqual(measure(), "UNMEASURED")
+        self.write("test_one.py", header + "self.assertTrue(f(1))\n")
+        self.assertEqual(measure(), "FAIL")
+        self.write("nested/__init__.py", "")
+        self.assertEqual(measure(), "PASS")
+
+    def test_repair_defers_authorization(self) -> None:
+        name = "test_demo.py"
+        self.write(name, "def test_a():\n    assert 1 + 1 == 2\n")
+        self.git("add", name)
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+        self.write(name, "def test_a():\n    pass\n")
+        self.write("lib.py", "# CHANGED: narration\nx=1\n")
+        self.git("add", ".")
+        with patch.dict(os.environ, RIGLOCK_HMAC_KEY_FILE=str(self.repo.parent / "owner.key")):
+            issue_authorization_ticket(self.repo, paths=[name], scope="test_edit")
+            self.assertEqual(self.check("--fix", "--dry-run"), 2)
+            self.assertEqual(self.check("--fix"), 0)
+            self.assertEqual(self.check(), 2)
+        rows = [json.loads(line) for line in (self.root / "events.jsonl").read_bytes().splitlines()]
+        self.assertEqual([(r["passed"], r["override"]) for r in rows],
+                         [(False, True), (False, True), (True, True), (False, False)])
+
+    def test_multiline_and_late_binding(self) -> None:
+        self.write("client.ts", "const m=import(\n './lib.js'\n)\nconst n=import(\n name\n)\n")
+        edges = symbol_graph.script_edges(self.repo, {"lib.ts"})
+        self.assertEqual([(e["source"], e["target"]) for e in edges],
+                         [("client.ts:1", "lib.js"), ("client.ts:4", "unknown:dynamic")])
+        self.write("client.py", "from lib import f\ndef g(): return f(1)\ndef f(x): return x\nprint(g())\n")
+        edges_py = symbol_graph.testmap(self.repo)["client.py"].edges
+        self.assertIn(("client.g", "client.f", 2), edges_py)
+        self.assertNotIn(("client.g", "lib.f", 2), edges_py)
+
+    def test_no_operators_are_not_measured_coverage(self) -> None:
+        self.write("lib.py", "def f(): return 42\n")
+        report = mutation_probe.run_mutation_probe(self.repo, "", files=["lib.py"])
+        self.assertEqual(report["status"], "NO_MUTANTS_IN_DIFF")
+        self.assertFalse(report["baseline_passed"])
+        self.assertEqual(report["kill_rate"], 0)

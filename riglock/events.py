@@ -114,7 +114,7 @@ def record(
             paths = [str(v["file"]) for v in violations if v.get("rule_id", "anti_gaming_assertion_drop") == "anti_gaming_assertion_drop"]
             if passed and len(paths) != len(violations):
                 raise ValueError("authorization cannot override unrelated checks")
-            if not paths or not verify_authorization_ticket(repo, paths, scope="test_edit", consume=not preview)[0]:
+            if not paths or not verify_authorization_ticket(repo, paths, scope="test_edit", consume=passed and not preview)[0]:
                 raise ValueError("invalid override ticket")
         failures = _failures(events, rows, violations)
         event: Row = dict(

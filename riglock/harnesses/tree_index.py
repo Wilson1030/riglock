@@ -14,7 +14,7 @@ from riglock import __version__
 from riglock.events import _check_root
 
 
-DIFF_ARGS = ("diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", "--patch",
+DIFF_ARGS = ("-c", "core.quotePath=false", "diff", "--src-prefix=a/", "--dst-prefix=b/", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", "--patch",
              "--unified=0", "--no-color", "--text", "--no-ext-diff", "--no-textconv")  # // CHANGED
 
 

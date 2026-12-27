@@ -511,7 +511,7 @@ def compile_custom_diff_rules(policy: dict[str, Any]) -> list[tuple[dict[str, An
 
 
 def _strip_diff_path(raw: str, prefix: str) -> str | None:
-    target = raw.rstrip("\r\n")
+    target = raw.rstrip("\t\r\n")
     if target == "/dev/null":
         return None
     if target.startswith('"') and target.endswith('"'):
@@ -2557,7 +2557,7 @@ def cmd_gate(a: argparse.Namespace) -> int:
     sq_status = str(static_quality.get("status", "PASS")).lower()
     sq_cov = "skipped" if sq_status == "skip" else ("pass" if sq_status == "pass" else "fail")
     mut_s = str(mutation_status.get("status", "SKIP")).upper()
-    mut_cov = "skipped" if mut_s == "SKIP" else ("pass" if mut_s in {"PASS", "NO_MUTANTS_IN_DIFF"} else "fail")
+    mut_cov = "skipped" if mut_s in {"SKIP", "NO_MUTANTS_IN_DIFF"} else ("pass" if mut_s == "PASS" else "fail")
 
     receipt_payload = {
         "task": task, "head": fp["head"], "tree_sha": out(worktree, "rev-parse", "HEAD^{tree}"),
@@ -3158,22 +3158,35 @@ def _staged_toolchain_violations(
     ]
 
 
-def _staged_source_loader(repo: Path) -> Callable[[str], str]:
+def _staged_source_loader(repo: Path, blobs: dict[str, str]) -> Callable[[str], str]:
     staged_cache: dict[str, str] = {}
 
     def _staged_loader(rel: str) -> str:
-        norm = normalize_posix_path(rel)
-        if norm in staged_cache:
-            return staged_cache[norm]
-        proc = git(repo, "show", f":{norm}", check=False)
-        if proc.returncode == 0:
-            content = proc.stdout
-        else:
-            disk_path = repo / norm
-            content = disk_path.read_text(encoding="utf-8", errors="replace") if disk_path.is_file() else ""
-        staged_cache[norm] = content
-        return content
+        if rel not in blobs:
+            raise GateError(f"Unknown staged path {rel}", [])
+        if rel not in staged_cache:
+            staged_cache[rel] = git(repo, "cat-file", "blob", blobs[rel]).stdout
+        return staged_cache[rel]
     return _staged_loader
+
+
+def _snapshot_blobs(repo: Path, raw: str, patch: str) -> dict[str, str]:
+    """Bind each patch path to the matching raw Git entry. // CHANGED"""
+    entries = raw.split("\0")
+    blobs: dict[str, str] = {}
+    removed = set()
+    for meta, name in zip(entries[::2], entries[1::2]):
+        fields = meta.split()
+        if len(fields) != 5 or name != normalize_posix_path(name):
+            raise GateError("Invalid staged entry", [])
+        if fields[-1] == "D":
+            removed.add(name)
+        else:
+            blobs[name] = fields[3]
+    for _, new, old, _, _ in iter_unified_diff_lines(repo, diff_text=patch):
+        if (new is None and old not in removed) or (new is not None and (new not in blobs or old not in (None, new))):
+            raise GateError("Patch does not match staged paths", [])
+    return blobs
 
 
 def _staged_syntax_errors(staged_files: list[str], _staged_loader: Callable[[str], str]) -> list[dict[str, Any]]:
@@ -3201,19 +3214,19 @@ def _emit_staged_errors(violations: list[dict[str, Any]], fmt: str) -> int:
     return exit_code_for_status("fail")
 
 
-def _fix_noise(repo: Path, violations: list[dict[str, Any]], preview: bool) -> list[str]:
+def _fix_noise(repo: Path, violations: list[dict[str, Any]], preview: bool, blobs: dict[str, str]) -> list[str]:
     """Only remove complete Python narration lines from fully staged files."""
     changed = []
     for rel in sorted({v["file"] for v in violations if v["rule_id"] == "COMMENT_NOISE"}):
         path = repo / rel
-        if not rel.endswith(".py") or path.is_symlink() or not path.resolve().is_relative_to(repo):
+        if rel not in blobs or not rel.endswith(".py") or path.is_symlink() or not path.resolve().is_relative_to(repo):
             continue
         if not path.is_file() or git(repo, "diff", "--quiet", "--", rel, check=False).returncode:
             continue
         if path.stat().st_nlink != 1:
             continue
         raw = path.read_bytes()
-        if raw.replace(b"\r\n", b"\n") != git(repo, "show", f":{rel}").stdout.encode("utf8"):
+        if raw.replace(b"\r\n", b"\n") != git(repo, "cat-file", "blob", blobs[rel]).stdout.encode("utf8"):
             continue
         lines = raw.splitlines(keepends=True)
         for v in violations:
@@ -3227,6 +3240,8 @@ def _fix_noise(repo: Path, violations: list[dict[str, Any]], preview: bool) -> l
             if raw == updated or ast.dump(ast.parse(raw)) != ast.dump(ast.parse(updated)):
                 continue
         except (SyntaxError, ValueError):
+            continue
+        if git(repo, "rev-parse", "--verify", f":{rel}", check=False).stdout.strip() != blobs[rel]:
             continue
         changed.append(rel)
         if not preview:
@@ -3245,13 +3260,15 @@ def cmd_pre_commit_check(a: argparse.Namespace) -> int:
     if not raw:
         emit("ok", "", "", "pre-commit", "0 staged files", str(repo), fmt=fmt)
         return 0
-    entries = raw.rstrip("\0").split("\0")
-    staged_files = sorted(normalize_posix_path(name) for meta, name in zip(entries[::2], entries[1::2])
-                          if not meta.endswith(" D"))
+    blobs = _snapshot_blobs(repo, raw, cached_diff)
+    staged_files = sorted(blobs)
     policy = {} if hasattr(a, "snapshot") else _staged_policy(repo)
     change = tree_index.fingerprint(repo, raw.encode(), policy)
 
-    _staged_loader = (lambda rel: str(a.source)) if hasattr(a, "snapshot") else _staged_source_loader(repo)
+    if hasattr(a, "snapshot"):
+        _staged_loader = {staged_files[0]: str(a.source)}.__getitem__
+    else:
+        _staged_loader = _staged_source_loader(repo, blobs)
     violations = _staged_syntax_errors(staged_files, _staged_loader)
     added_lines = collect_added_lines(repo, ("--cached",), diff_text=cached_diff)
     authorized: list[dict[str, Any]] = []  # // CHANGED Consume once during signed recording.
@@ -3274,7 +3291,7 @@ def cmd_pre_commit_check(a: argparse.Namespace) -> int:
     ))
     _record_staged(repo, a, snapshot, change, staged_files, policy, violations, _staged_loader, started, authorized)
     if violations and getattr(a, "fix", False) and all(v["rule_id"] == "COMMENT_NOISE" for v in violations):
-        changed = _fix_noise(repo, violations, a.dry_run)
+        changed = _fix_noise(repo, violations, a.dry_run, blobs)
         if changed:
             print(json.dumps({"would_fix" if a.dry_run else "fixed": changed}), file=sys.stderr)
             if not a.dry_run:
