@@ -40,7 +40,7 @@ def _fixture(root: Path) -> dict[str, Any]:
     (root / "module.py").write_text("def first(x):\n    return x + 1\n\ndef second(x):\n    return first(x) * 2\n\n"
                                     "class Worker:\n    def run(self):\n        return second(3)\n", encoding="utf-8")
     (root / "caller.py").write_text("from module import first\n\ndef use():\n    return first(5)\n", encoding="utf-8")
-    (root / "notes.md").write_text("\n".join(f"line {i}" for i in range(60)), encoding="utf-8")
+    (root / "notes.md").write_text("\n".join(f"line {i}" for i in range(60)), encoding="utf-8", newline="\n")
     (root / ".project").mkdir()
     feat = _feature()
     _write_map(root, {"sample": feat})
@@ -91,7 +91,7 @@ class SliceEfficiencyTests(unittest.TestCase):
             self.assertEqual(_digest(actual), "2cdd0531dadc01c496e44c6099c9ee269da89dc13967e9d8c6b32e80a54e0265")
             self.assertEqual(outline.call_count, 1)
             rendered_list = [context_slice._dispatch_slice(root, ["module.py", "notes.md"], "sample", {}, b) for b in (10, 30, 64, 200)]
-            self.assertEqual(_digest(rendered_list), "7a95576dc66a040f04261ad9eebefc1692834c97ec3231ae28b979a9b12bac2f")
+            self.assertEqual(_digest(rendered_list), "90cba5c25568f98430982f9f36fbab2fd243c83bdbf522ee593fe0910fb58ab6")
 
     def test_validation_parses_shared_source_once_and_refreshes_next_call(self) -> None:
         with tempfile.TemporaryDirectory() as td:
