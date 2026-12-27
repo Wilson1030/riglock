@@ -17,3 +17,17 @@ class DepartmentGuardTests(unittest.TestCase):
             (tmp_path / "SOUL.md").write_text("line\n" * 51)
             guard.check_soul_line_budget(tmp_path, findings)
             self.assertTrue(findings.for_check("g"))
+
+    def test_bot_owned_orchestrate_allows_null_catalog_fields(self) -> None:
+        from riglock.solver import TIERS, solve_tiers
+
+        findings = guard.Findings()
+        guard.check_model_tiers(solve_tiers(["openai"], enable_external_research=True)["tiers"], findings)
+        self.assertFalse(findings.for_check("f"))
+
+        bad = solve_tiers(["openai"], enable_external_research=True)["tiers"]
+        bad["TIER_BUILD"] = {**bad["TIER_BUILD"], "model": None}
+        findings = guard.Findings()
+        guard.check_model_tiers(bad, findings)
+        self.assertTrue(findings.for_check("f"))
+        self.assertTrue(all(name in TIERS for name in bad))

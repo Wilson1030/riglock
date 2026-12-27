@@ -4,7 +4,16 @@ from __future__ import annotations
 
 import unittest
 
-from riglock.solver import COST_PROFILES, SLOT_RANK, TIER_SLOT_TABLES, TIERS, solve_tiers
+from riglock.solver import (
+    COST_PROFILES,
+    SLOT_RANK,
+    TIER_ROLES,
+    TIER_SLOT_TABLES,
+    TIERS,
+    bot_owned_orchestrate_entry,
+    is_bot_owned,
+    solve_tiers,
+)
 
 # Weakest -> strongest model order per provider, independent of the solver slot tables.
 MODEL_STRENGTH: dict[str, tuple[str, ...]] = {
@@ -22,8 +31,12 @@ class TestSolver(unittest.TestCase):
         res = solve_tiers([])
         self.assertEqual(res["mode"], "gate-only")
         self.assertEqual(set(res["tiers"].keys()), set(TIERS))
-        for tier in TIERS:
+        for tier in TIERS[1:]:
             self.assertFalse(res["tiers"][tier]["enabled"])
+        # The resident coordinator stays bot-owned even in gate-only mode.
+        self.assertTrue(is_bot_owned(res["tiers"]["TIER_ORCHESTRATE"]))
+        self.assertTrue(res["tiers"]["TIER_ORCHESTRATE"]["enabled"])
+        self.assertNotIn("TIER_ORCHESTRATE", res["pruned_modules"])
         self.assertTrue(res["isolation_contract"]["require_distinct_dispatch_id"])
         self.assertFalse(res["isolation_contract"]["cross_vendor_verification"])
 
@@ -62,7 +75,7 @@ class TestSolver(unittest.TestCase):
         self.assertTrue(balanced["tiers"]["TIER_RESEARCH_EXTERNAL"]["enabled"])
         self.assertEqual(balanced["tiers"]["TIER_RESEARCH_EXTERNAL"]["provider"], "xai")
         self.assertEqual(balanced["tiers"]["TIER_RESEARCH_EXTERNAL"]["model"], "grok-4.7")
-        self.assertEqual(balanced["tiers"]["TIER_ORCHESTRATE"]["model"], "gemini-4-neon")
+        self.assertTrue(is_bot_owned(balanced["tiers"]["TIER_ORCHESTRATE"]))
         self.assertEqual(balanced["tiers"]["TIER_RECON"]["model"], "deepseek/deepseek-flash")
         self.assertTrue(balanced["tiers"]["TIER_BUILD"]["alternatives"])
 
@@ -72,8 +85,19 @@ class TestSolver(unittest.TestCase):
 
     def test_owner_four_provider_stack_matches_proven_defaults(self) -> None:
         tiers = solve_tiers(["openai", "gemini", "deepseek", "xai"], cost_profile="balanced")["tiers"]
-        self.assertEqual(tiers["TIER_ORCHESTRATE"]["model"], "gemini-4-neon")
-        self.assertEqual(tiers["TIER_ORCHESTRATE"]["effort"], "medium")
+        self.assertEqual(
+            tiers["TIER_ORCHESTRATE"],
+            {
+                "source": "bot",
+                "agent": None,
+                "model": None,
+                "effort": None,
+                "provider": None,
+                "role": TIER_ROLES["TIER_ORCHESTRATE"],
+                "enabled": True,
+                "alternatives": [],
+            },
+        )
         self.assertEqual(tiers["TIER_BUILD"]["model"], "gemini-helium")
         self.assertEqual(tiers["TIER_BUILD"]["effort"], "medium")
         self.assertEqual(tiers["TIER_CORE"]["model"], "gemini-helium")
@@ -90,7 +114,7 @@ class TestSolver(unittest.TestCase):
 
     def test_gemini_and_pi_single_vendor_roles(self) -> None:
         gemini = solve_tiers(["antigravity"])["tiers"]
-        self.assertEqual(gemini["TIER_ORCHESTRATE"]["model"], "gemini-4-neon")
+        self.assertTrue(is_bot_owned(gemini["TIER_ORCHESTRATE"]))
         self.assertEqual(gemini["TIER_BUILD"]["model"], "gemini-helium")
         self.assertEqual(gemini["TIER_CORE"]["model"], "gemini-helium")
         self.assertEqual(gemini["TIER_BUILD_LIGHT"]["model"], "gemini-4-flash")
@@ -98,8 +122,7 @@ class TestSolver(unittest.TestCase):
         self.assertEqual(gemini["TIER_AUDIT"]["model"], "gemini-4-neon")
         self.assertEqual(gemini["TIER_BUILD"]["alternatives"], ["gemini-4-neon", "gemini-4-hydrogen", "gemini-4-flash"])
         self.assertEqual(gemini["TIER_CORE"]["alternatives"], ["gemini-4-neon", "gemini-4-hydrogen", "gemini-4-flash"])
-        self.assertEqual(solve_tiers(["gemini"], cost_profile="lean")["tiers"]["TIER_ORCHESTRATE"]["model"],
-                         "gemini-4-flash")
+        self.assertTrue(is_bot_owned(solve_tiers(["gemini"], cost_profile="lean")["tiers"]["TIER_ORCHESTRATE"]))
         self.assertEqual(solve_tiers(["gemini"], cost_profile="lean")["tiers"]["TIER_BUILD"]["model"],
                          "gemini-4-flash")
         full = solve_tiers(["gemini"], cost_profile="full")["tiers"]
@@ -165,6 +188,35 @@ class TestSolver(unittest.TestCase):
         a = solve_tiers(["openai", "anthropic", "deepseek"])
         b = solve_tiers(["deepseek", "openai", "anthropic"])
         self.assertEqual(a["deterministic_hash"], b["deterministic_hash"])
+
+    def test_orchestrate_is_bot_owned_in_every_mode_and_profile(self) -> None:
+        provider_sets: list[list[str]] = [[], ["openai"], ["openai", "anthropic"], ["openai", "anthropic", "gemini"]]
+        for providers in provider_sets:
+            for cost_profile in COST_PROFILES:
+                with self.subTest(providers=providers, cost_profile=cost_profile):
+                    entry = solve_tiers(list(providers), cost_profile=cost_profile)["tiers"]["TIER_ORCHESTRATE"]
+                    self.assertEqual(entry["source"], "bot")
+                    self.assertIsNone(entry["agent"])
+                    self.assertIsNone(entry["model"])
+                    self.assertIsNone(entry["effort"])
+                    self.assertIsNone(entry["provider"])
+                    self.assertTrue(entry["enabled"])
+                    self.assertEqual(entry["role"], TIER_ROLES["TIER_ORCHESTRATE"])
+                    self.assertEqual(entry["alternatives"], [])
+        # Worker tiers keep real catalog models.
+        tiers = solve_tiers(["openai", "anthropic"])["tiers"]
+        for tier in TIERS[1:]:
+            if tier == "TIER_RESEARCH_EXTERNAL":
+                continue
+            self.assertIsInstance(tiers[tier]["model"], str)
+            self.assertIsInstance(tiers[tier]["provider"], str)
+
+    def test_bot_owned_orchestrate_entry_preserves_role(self) -> None:
+        self.assertEqual(bot_owned_orchestrate_entry()["role"], TIER_ROLES["TIER_ORCHESTRATE"])
+        self.assertEqual(bot_owned_orchestrate_entry("Custom role")["role"], "Custom role")
+        self.assertTrue(is_bot_owned(bot_owned_orchestrate_entry()))
+        self.assertFalse(is_bot_owned({"model": "gpt-6.2-sol"}))
+        self.assertFalse(is_bot_owned(None))
 
 
 if __name__ == "__main__":

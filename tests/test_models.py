@@ -16,7 +16,14 @@ from pathlib import Path
 from unittest.mock import patch
 
 from riglock.cli import main
-from riglock.models import _fetch_catalog, _is_public_address, _probe, _resolves_only_to_public, model_identity
+from riglock.models import (
+    _configured_tiers,
+    _fetch_catalog,
+    _is_public_address,
+    _probe,
+    _resolves_only_to_public,
+    model_identity,
+)
 from riglock.solver import solve_tiers
 
 REPO = Path(__file__).resolve().parents[1]
@@ -50,6 +57,17 @@ class TestModels(unittest.TestCase):
         })
         environment.start()
         self.addCleanup(environment.stop)
+
+    def test_configured_tiers_excludes_bot_owned_orchestrate(self) -> None:
+        config = json.loads(self.manifest.read_text(encoding="utf-8"))
+        configured = _configured_tiers(config)
+        names = [tier for tier, *_ in configured]
+        self.assertNotIn("TIER_ORCHESTRATE", names)
+        self.assertIn("TIER_BUILD", names)
+        for _tier, spec, provider, agent in configured:
+            self.assertIsInstance(spec.get("model"), str)
+            self.assertTrue(provider)
+            self.assertTrue(agent)
 
     def command(self, *args: str) -> tuple[int, str, str]:
         with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:

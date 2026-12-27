@@ -21,6 +21,25 @@ PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 HARNESSES_DIR = Path(__file__).resolve().parent / "harnesses"
 
+
+def _normalize_tiers(tiers: Any) -> dict[str, Any]:
+    """Force TIER_ORCHESTRATE to its bot-owned shape, preserving its role.
+
+    Defence in depth: ``solve_tiers`` already emits this shape, but a
+    pre-solved JSON handed to ``riglock apply --solved-json`` (or an old
+    manifest re-rendered through an adapter) must not re-introduce a
+    hardcoded catalog model for the resident coordinator.
+    """
+    from riglock.solver import bot_owned_orchestrate_entry
+
+    if not isinstance(tiers, dict) or "TIER_ORCHESTRATE" not in tiers:
+        return tiers if isinstance(tiers, dict) else {}
+    normalized = dict(tiers)
+    existing = tiers.get("TIER_ORCHESTRATE")
+    role = existing.get("role") if isinstance(existing, dict) and isinstance(existing.get("role"), str) else None
+    normalized["TIER_ORCHESTRATE"] = bot_owned_orchestrate_entry(role)
+    return normalized
+
 HOOK_START = "# >>> RIGLOCK HOOK START >>>"
 HOOK_END = "# <<< RIGLOCK HOOK END <<<"
 HOOK_ORIG_NAME = "pre-commit.riglock.orig"
@@ -123,7 +142,7 @@ def build_template_variables(
         "MANIFEST_FILE": resolved_manifest,
         "SOLVER_MODE": str(solved.get("mode", "gate-only")),
         "COST_PROFILE": str(solved.get("cost_profile", "balanced")),
-        "MODEL_TIERS_JSON": json.dumps(solved.get("tiers", {}), indent=2, ensure_ascii=False),
+        "MODEL_TIERS_JSON": json.dumps(_normalize_tiers(solved.get("tiers", {})), indent=2, ensure_ascii=False),
         "PED_VERSION": PED_VERSION,  #
         "PACKAGE_VERSION": __version__,
     }
@@ -155,7 +174,7 @@ def build_manifest_payload(
         },
         "solver_mode": str(solved.get("mode", "gate-only")),
         "cost_profile": str(solved.get("cost_profile", "balanced")),
-        "model_tiers": solved.get("tiers", {}),
+        "model_tiers": _normalize_tiers(solved.get("tiers", {})),
     }
 
 

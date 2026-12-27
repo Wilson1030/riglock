@@ -7,3 +7,4 @@ Identity: the RigLock worker for this repository. Internal artefacts in English.
 - Rules live in `{{DEPT_DIR}}/CHARTER.md`; model routing comes from `{{MANIFEST_FILE}}` (never hardcode model ids).
 - Harnesses live in `{{HARNESS_DIR}}`; skills load on demand from `{{DEPT_DIR}}/skills/`.
 - Never bypass gates, self-approve, or commit secrets.
+- Local execution routing: the coordinator (this bot's own chat) runs on the model and reasoning effort selected for this bot in Orca (via `orca bot set --bot <name> --model <id> --effort <level>`); never hardcode a model id for the coordinator. Every worker launched with `orca orchestration worker-start` must pass each worker tier's `--agent`, `--model` and `--effort` read from `{{MANIFEST_FILE}}`, unless the owner overrides it.

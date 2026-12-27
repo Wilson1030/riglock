@@ -179,6 +179,8 @@ def _tier_entry(
     cost_profile: str,
     enabled: bool = True,
 ) -> dict[str, Any]:
+    if tier == "TIER_ORCHESTRATE":
+        return bot_owned_orchestrate_entry()
     if not enabled or provider is None:
         return {
             "agent": None,
@@ -202,6 +204,32 @@ def _tier_entry(
     }
 
 
+def bot_owned_orchestrate_entry(role: str | None = None) -> dict[str, Any]:
+    """Return the TIER_ORCHESTRATE entry owned by the resident bot itself.
+
+    The orchestrate tier is the bot (the resident coordinator), so its
+    model/effort are whatever the owner selected for the bot in Orca
+    (``orca bot set --bot <name> --model <id> --effort <level>``), never a
+    provider-catalog model id. ``source: "bot"`` is the machine-checkable
+    sentinel: null agent/model/effort/provider mean "resolve from the bot".
+    """
+    return {
+        "source": "bot",
+        "agent": None,
+        "model": None,
+        "effort": None,
+        "provider": None,
+        "role": role if role is not None else TIER_ROLES["TIER_ORCHESTRATE"],
+        "enabled": True,
+        "alternatives": [],
+    }
+
+
+def is_bot_owned(spec: object) -> bool:
+    """True when a tier spec is bot-owned (``source == "bot"``)."""
+    return isinstance(spec, dict) and spec.get("source") == "bot"
+
+
 def _cost_profile_effect(providers: list[str], cost_profile: str) -> str:
     """Return "none" when the profile leaves every model unchanged from balanced."""
     if cost_profile == "balanced":
@@ -209,7 +237,7 @@ def _cost_profile_effect(providers: list[str], cost_profile: str) -> str:
     changed = any(
         _model(provider, cost_profile, tier) != _model(provider, "balanced", tier)
         for provider in providers
-        for tier in TIERS
+        for tier in TIERS if tier != "TIER_ORCHESTRATE"
     )
     return "applied" if changed else "none"
 
@@ -245,9 +273,10 @@ def solve_tiers(
     count = len(eng_providers)
     if count == 0:
         mode = "gate-only"
-        for tier in TIERS:
+        tiers["TIER_ORCHESTRATE"] = bot_owned_orchestrate_entry()
+        for tier in TIERS[1:]:
             tiers[tier] = _tier_entry(tier, None, cost_profile, enabled=False)
-        pruned_modules = list(TIERS)
+        pruned_modules = list(TIERS[1:])
         tradeoffs.append(
             "Zero LLM providers configured: running in 0-token gate-only mode "
             "(deterministic git_gate, static_quality_gate, and mutation_probe remain active)."
@@ -256,7 +285,8 @@ def solve_tiers(
     elif count == 1:
         mode = "single-vendor"
         p0 = eng_providers[0]
-        for tier in TIERS[:-1]:
+        tiers["TIER_ORCHESTRATE"] = bot_owned_orchestrate_entry()
+        for tier in TIERS[1:-1]:
             tiers[tier] = _tier_entry(tier, p0, cost_profile)
         tradeoffs.append(
             f"Single-vendor mode ({p0}): folds all engineering tiers into strong/fast models from {p0}. "
@@ -271,7 +301,8 @@ def solve_tiers(
         else:
             p_build, p_verify = eng_providers[0], eng_providers[1]
         p_light = "deepseek" if "deepseek" in eng_providers else ("gemini" if "gemini" in eng_providers else p_build)
-        for tier, provider in zip(TIERS[:-1], (p_build, p_light, p_light, p_build, p_build, p_verify, p_verify)):
+        tiers["TIER_ORCHESTRATE"] = bot_owned_orchestrate_entry()
+        for tier, provider in zip(TIERS[1:-1], (p_light, p_light, p_build, p_build, p_verify, p_verify)):
             tiers[tier] = _tier_entry(tier, provider, cost_profile)
         tradeoffs.append(
             f"Dual-vendor mode ({p_build} build / {p_verify} verify): preserves cross-vendor verification "
@@ -280,7 +311,6 @@ def solve_tiers(
         cross_vendor = True
     else:
         mode = "full-heterogeneous"
-        p_orch = "gemini" if "gemini" in eng_providers else eng_providers[0]
         if "gemini" in eng_providers and "openai" in eng_providers:
             p_build = "gemini"
             p_verify = "openai"
@@ -292,10 +322,11 @@ def solve_tiers(
         else:
             remaining = [p for p in eng_providers if p not in (p_build, p_verify)]
             p_light = remaining[0] if remaining else eng_providers[2]
-        for tier, provider in zip(TIERS[:-1], (p_orch, p_light, p_light, p_build, p_build, p_verify, p_verify)):
+        tiers["TIER_ORCHESTRATE"] = bot_owned_orchestrate_entry()
+        for tier, provider in zip(TIERS[1:-1], (p_light, p_light, p_build, p_build, p_verify, p_verify)):
             tiers[tier] = _tier_entry(tier, provider, cost_profile)
         tradeoffs.append(
-            f"Full-heterogeneous mode ({p_orch} orchestrate / {p_build} build / {p_verify} verify / {p_light} light): "
+            f"Full-heterogeneous mode (TIER_ORCHESTRATE bot-owned / {p_build} build / {p_verify} verify / {p_light} light): "
             "maximum vendor diversity and cost/latency specialization."
         )
         cross_vendor = True

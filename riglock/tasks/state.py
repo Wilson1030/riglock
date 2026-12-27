@@ -545,7 +545,10 @@ class TaskManager:
         if isinstance(data.get("providers"), list):
             raw = list(data["providers"])
         elif isinstance(data.get("model_tiers"), dict):
-            raw = [tier.get("provider") for tier in data["model_tiers"].values() if isinstance(tier, dict)]
+            # Bot-owned tiers (TIER_ORCHESTRATE) have provider None by design:
+            # exclude them here so null/"none" is never emitted as a provider.
+            raw = [tier.get("provider") for tier in data["model_tiers"].values()
+                   if isinstance(tier, dict) and tier.get("source") != "bot"]
         seen: set[str] = set()
         out: list[str] = []
         for item in raw:
@@ -558,6 +561,10 @@ class TaskManager:
         return out
 
     def _role_provider(self, providers: list[str], role: str, explicit: str | None = None) -> str:
+        if role == "TIER_ORCHESTRATE":
+            # Bot-owned tier: no catalog provider exists to resolve to, and
+            # routing.resolve() would raise on its null identity fields.
+            return ""
         path = self._manifest_path()
         if path is not None:
             from riglock.routing import resolve
