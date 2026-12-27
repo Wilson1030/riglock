@@ -113,7 +113,7 @@ class StageOne(unittest.TestCase):
             events.record(self.repo, "a", True, 1, [{"file": "test.py"}], override=True)
 
     def test_signed_override_is_single_use(self) -> None:
-        self.git("-c", "user.name=Wilson", "-c", "user.email=gx2934450150@icloud.com",
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                  "commit", "--allow-empty", "-qm", "base")
         with patch.dict(os.environ, RIGLOCK_HMAC_KEY_FILE=str(self.repo.parent / "owner.key")):
             issue_authorization_ticket(self.repo, paths=["test.py"], scope="test_edit")
