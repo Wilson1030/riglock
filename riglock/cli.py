@@ -9,8 +9,9 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
-os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
-sys.dont_write_bytecode = True
+if sys.argv[1:2] != ["check"]:  # // CHANGED Respect interpreter bytecode policy for repeated CLI checks.
+    os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+    sys.dont_write_bytecode = True
 
 from riglock import __version__  # noqa: E402
 
@@ -607,6 +608,33 @@ def _run_task_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def _check_snapshot(args: argparse.Namespace, snapshot: bytes) -> int | None:
+    """Overlap reading one pinned staged blob with loading the live guard. // CHANGED"""
+    import subprocess
+    from riglock.policy.env import scrubbed_env
+
+    entries = snapshot.partition(b"\0\0")[0].split(b"\0")
+    if len(entries) != 2 or not entries[1].endswith(b".py"):
+        return None
+    fields = entries[0].split()
+    if len(fields) != 5 or fields[-1] not in (b"A", b"M"):
+        return None
+    repo = Path(args.repo).resolve()
+    with subprocess.Popen(["git", "cat-file", "blob", fields[3].decode("ascii")],
+                          cwd=repo, env=scrubbed_env(), stdout=subprocess.PIPE) as proc:
+        from riglock.harnesses import git_gate
+        content = proc.communicate()[0]
+        if proc.returncode or (repo / ".project/RISK_POLICY.json").exists():
+            return None
+    args.snapshot = snapshot.decode("utf8", "replace")
+    args.source = content.decode("utf8", "replace").replace("\r\n", "\n")
+    try:
+        return git_gate.cmd_pre_commit_check(args)
+    except git_gate.GateError as exc:
+        print(str(exc), file=sys.stderr)
+        return exc.exit_code
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     from riglock.stdio import configure_utf8_stdio
 
@@ -618,9 +646,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         args = parser.parse_args(tokens[1:])
         args.command = "check"
         if args.spine in ("python", "auto") and not args.fix:
-            from riglock.harnesses.tree_index import reuse
-            if reuse(Path(args.repo).resolve(), args.format):
+            from riglock.harnesses.tree_index import _probe
+            pending: list[bytes] = []
+            if _probe(Path(args.repo).resolve(), args.format, pending):
                 return 0
+            if pending:
+                result = _check_snapshot(args, pending[0])
+                if result is not None:
+                    return result
     else:
         parser = build_parser()
         args = parser.parse_args(argv)
@@ -631,7 +664,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         except (ValueError, OSError, KeyError, TypeError) as exc:
             return _emit_json({"status": "error", "message": str(exc)})
 
-    if args.command not in ("config", "upgrade", "defaults", "apply", "mcp", "solve", "detect"):
+    if args.command not in ("config", "upgrade", "defaults", "apply", "mcp", "solve", "detect", "check"):
         from riglock.lifecycle import maybe_lazy_refresh_repo
         from riglock.updater import maybe_notify_update
 

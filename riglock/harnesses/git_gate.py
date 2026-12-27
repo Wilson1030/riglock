@@ -1112,6 +1112,7 @@ def check_anti_gaming(
     source_loader: Callable[[str], str] | None = None,
     key_file: Path | str | None = None,
     already_consumed_nonces: set[str] | None = None,
+    authorized: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """3-layer anti-gaming guard: runner config bypasses, AST skip detection, signed assertion-drop auth."""
     violations: list[dict[str, Any]] = []
@@ -1200,9 +1201,13 @@ def check_anti_gaming(
             dropping_files,
             scope="test_edit",
             key_file=key_file,
-            consume=True,
+            consume=authorized is None,
             already_consumed_nonces=already_consumed_nonces,
         )
+        if ok and authorized is not None:
+            authorized.extend(make_violation("anti_gaming_assertion_drop", fp, counts[fp]["first_drop_line"],
+                                             "Signed assertion deletion", "Review authorization.")
+                              for fp in dropping_files)
         if not ok:
             for file_path in dropping_files:
                 entry = counts[file_path]
@@ -2245,7 +2250,7 @@ def _mutation_violations(mut_rep: dict[str, Any]) -> list[dict[str, Any]]:
     for surv in mut_rep.get("survivors", []):
         violations.append(make_violation(
             "MUTATION_SURVIVOR", str(surv.get("file", ".")), int(surv.get("line", 0)),
-            f"Mutant survived ({surv.get('original')} -> {surv.get('mutated')}): {surv.get('context', '')}",
+            f"Mutant survived at column {surv.get('column', '?')} ({surv.get('original')} -> {surv.get('mutated')}): {surv.get('context', '')}",
             str(surv.get("fix_hint", "Strengthen tests to kill surviving mutant."))
             + (f" Run: {surv['test_command']}" if surv.get("test_command") else ""),
         ))
@@ -3205,6 +3210,8 @@ def _fix_noise(repo: Path, violations: list[dict[str, Any]], preview: bool) -> l
             continue
         if not path.is_file() or git(repo, "diff", "--quiet", "--", rel, check=False).returncode:
             continue
+        if path.stat().st_nlink != 1:
+            continue
         raw = path.read_bytes()
         if raw.replace(b"\r\n", b"\n") != git(repo, "show", f":{rel}").stdout.encode("utf8"):
             continue
@@ -3233,21 +3240,23 @@ def cmd_pre_commit_check(a: argparse.Namespace) -> int:
     repo = Path(a.repo).resolve()
     fmt = getattr(a, "format", "text")
     started = time.perf_counter()
-    raw = git(repo, "diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z").stdout
+    snapshot = getattr(a, "snapshot", None) or git(repo, *tree_index.DIFF_ARGS).stdout
+    raw, _, cached_diff = snapshot.partition("\0\0")
     if not raw:
         emit("ok", "", "", "pre-commit", "0 staged files", str(repo), fmt=fmt)
         return 0
     entries = raw.rstrip("\0").split("\0")
     staged_files = sorted(normalize_posix_path(name) for meta, name in zip(entries[::2], entries[1::2])
                           if not meta.endswith(" D"))
-    policy = _staged_policy(repo)
+    policy = {} if hasattr(a, "snapshot") else _staged_policy(repo)
     change = tree_index.fingerprint(repo, raw.encode(), policy)
 
-    _staged_loader = _staged_source_loader(repo)
+    _staged_loader = (lambda rel: str(a.source)) if hasattr(a, "snapshot") else _staged_source_loader(repo)
     violations = _staged_syntax_errors(staged_files, _staged_loader)
-    cached_diff = git(repo, "diff", "--unified=0", "--no-color", "--cached").stdout
     added_lines = collect_added_lines(repo, ("--cached",), diff_text=cached_diff)
-    violations.extend(check_anti_gaming(repo, ("--cached",), diff_text=cached_diff, source_loader=_staged_loader))
+    authorized: list[dict[str, Any]] = []  # // CHANGED Consume once during signed recording.
+    violations.extend(check_anti_gaming(repo, ("--cached",), diff_text=cached_diff,
+                                        source_loader=_staged_loader, authorized=authorized))
     violations.extend(check_ast_anti_watering(repo, added_lines, staged_files, source_loader=_staged_loader))
     simp_v, _simp_w, _stats = check_ast_simplicity(
         repo, policy, added_lines, staged_files, source_loader=_staged_loader
@@ -3263,7 +3272,7 @@ def cmd_pre_commit_check(a: argparse.Namespace) -> int:
         typecheck=bool(getattr(a, "typecheck", False)),
         require_tools=list(getattr(a, "require_tool", None) or []),
     ))
-    _record_staged(repo, a, raw, change, staged_files, policy, violations, _staged_loader, started)
+    _record_staged(repo, a, snapshot, change, staged_files, policy, violations, _staged_loader, started, authorized)
     if violations and getattr(a, "fix", False) and all(v["rule_id"] == "COMMENT_NOISE" for v in violations):
         changed = _fix_noise(repo, violations, a.dry_run)
         if changed:
@@ -3279,9 +3288,9 @@ def cmd_pre_commit_check(a: argparse.Namespace) -> int:
 
 def _record_staged(repo: Path, a: argparse.Namespace, raw: str, change: str, staged_files: list[str],
                    policy: dict[str, Any], violations: list[dict[str, Any]], _staged_loader: Callable[[str], str],
-                   started: float) -> None:
+                   started: float, authorized: list[dict[str, Any]]) -> None:
     from riglock.events import record
-    entries = raw.rstrip("\0").split("\0")
+    entries = raw.partition("\0\0")[0].split("\0")
     failures = []
     for v in violations:
         lines = _staged_loader(v["file"]).splitlines() if v["file"] in staged_files else []
@@ -3292,8 +3301,8 @@ def _record_staged(repo: Path, a: argparse.Namespace, raw: str, change: str, sta
                     and not getattr(a, "typecheck", False) and not getattr(a, "require_tool", None)
                     and all(re.fullmatch(r"[\w./-]+\.py", f) and not is_anti_gaming_test_file(f)
                             and not f.endswith("conftest.py") for f in staged_files))
-        record(repo, change, not violations, (time.perf_counter()-started)*1000, failures,
-               receipt=tree_index.receipt(raw.encode()) if reusable else "")
+        record(repo, change, not violations, (time.perf_counter()-started)*1000, failures + authorized,
+               override=bool(authorized), preview=getattr(a, "dry_run", False), receipt=tree_index.receipt(raw.encode()) if reusable else "")
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise GateError(f"Event ledger unavailable: {exc}", []) from exc
 

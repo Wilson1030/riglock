@@ -14,6 +14,10 @@ from riglock import __version__
 from riglock.events import _check_root
 
 
+DIFF_ARGS = ("diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", "--patch",
+             "--unified=0", "--no-color", "--text", "--no-ext-diff", "--no-textconv")  # // CHANGED
+
+
 @functools.lru_cache(maxsize=128)
 def parse(source: str, filename: str) -> ast.Module:
     return ast.parse(source, filename=filename)
@@ -56,6 +60,10 @@ def receipt(raw: bytes) -> str:
 
 
 def reuse(repo: Path, fmt: str) -> bool:
+    return _probe(repo, fmt, [])
+
+
+def _probe(repo: Path, fmt: str, pending: list[bytes]) -> bool:
     """Replay signed pure-Python results only. Policy, tests and tools always run live."""
     from riglock.events import _verified, record
     from riglock.policy.env import scrubbed_env
@@ -71,17 +79,20 @@ def reuse(repo: Path, fmt: str) -> bool:
         env = scrubbed_env()
         with subprocess.Popen(["git", "ls-files", "--", policy], cwd=repo, env=env, stdout=subprocess.PIPE) as proc:
             raw = subprocess.check_output(
-                ["git", "diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z"], cwd=repo, env=env
+                ["git", *DIFF_ARGS], cwd=repo, env=env
             )
             if proc.communicate()[0] or proc.returncode:
                 return False
+        raw = raw.replace(b"\r\n", b"\n")
         token = receipt(raw)
         if token != events[-1]["receipt"]:
+            if raw and not (repo / policy).exists():
+                pending.append(raw)
             return False
         record(repo, events[-1]["change"], True, (time.perf_counter() - start) * 1000, [], receipt=token)
     except (ValueError, KeyError, TypeError, OSError, subprocess.CalledProcessError):
         return False
-    count = raw.count(b"\0") // 2
+    count = len(raw.partition(b"\0\0")[0].split(b"\0")) // 2
     if fmt == "json":
         from riglock.gate.envelope import build_envelope
 

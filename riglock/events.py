@@ -97,6 +97,7 @@ def record(
     *,
     override: bool = False,
     receipt: str = "",
+    preview: bool = False,
 ) -> None:
     root = _check_root(repo)
     root.mkdir(parents=True, exist_ok=True)
@@ -110,8 +111,10 @@ def record(
             receipt = ""
             from riglock.policy.authorization import verify_authorization_ticket
 
-            paths = [str(v["file"]) for v in violations]
-            if not paths or not verify_authorization_ticket(repo, paths, scope="test_edit")[0]:
+            paths = [str(v["file"]) for v in violations if v.get("rule_id", "anti_gaming_assertion_drop") == "anti_gaming_assertion_drop"]
+            if passed and len(paths) != len(violations):
+                raise ValueError("authorization cannot override unrelated checks")
+            if not paths or not verify_authorization_ticket(repo, paths, scope="test_edit", consume=not preview)[0]:
                 raise ValueError("invalid override ticket")
         failures = _failures(events, rows, violations)
         event: Row = dict(
@@ -122,6 +125,8 @@ def record(
             timestamp=time.time(),
             failures=failures,
             override=override,
+            preview=preview,
+            authorized_paths=sorted(paths) if override else [],
             receipt=receipt,
         )
         event["hmac"] = dispatch.record_mac(key, "check-v1", event)
