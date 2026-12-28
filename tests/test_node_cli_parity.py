@@ -6,6 +6,7 @@ import argparse
 import re
 import shutil
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 
@@ -56,6 +57,22 @@ class TestNodeCliParity(unittest.TestCase):
         self.assertEqual(missing, [], f"Python CLI subcommands missing from src/index.ts: {missing}")
         self.assertEqual(stale, [], f"Node CLI forwards unknown Python subcommands: {stale}")
 
+    def test_python_cli_pack_help(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, "-B", "-m", "riglock", "pack", "--help"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"python -m riglock pack --help failed: {proc.stderr}")
+        first_line = proc.stdout.splitlines()[0] if proc.stdout.splitlines() else ""
+        self.assertTrue(
+            first_line.startswith("usage: riglock pack"),
+            f"Unexpected pack --help header: {first_line!r}",
+        )
+
     def test_node_cli_v050_subcommands_execute(self) -> None:
         node_bin = shutil.which("node")
         if not node_bin or not DIST_INDEX_JS.is_file():
@@ -72,7 +89,7 @@ class TestNodeCliParity(unittest.TestCase):
         self.assertEqual(pack_proc.returncode, 0, pack_proc.stderr)
         self.assertTrue(pack_proc.stdout.strip(), "Expected non-empty output from `riglock pack list`")
 
-        for cmd in ("hotspots", "policy", "detect"):
+        for cmd in ("pack", "hotspots", "policy", "detect"):
             proc = subprocess.run(
                 [node_bin, str(BIN_RIGLOCK_JS), cmd, "--help"],
                 cwd=str(REPO_ROOT),
@@ -82,7 +99,11 @@ class TestNodeCliParity(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, f"{cmd} --help failed: {proc.stderr}")
-            self.assertIn(cmd, proc.stdout)
+            first_line = proc.stdout.splitlines()[0] if proc.stdout.splitlines() else ""
+            self.assertTrue(
+                first_line.startswith(f"usage: riglock {cmd}"),
+                f"Unexpected {cmd} --help header: {first_line!r}",
+            )
 
 
 if __name__ == "__main__":
