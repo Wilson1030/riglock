@@ -11,7 +11,7 @@
 [![CI](https://github.com/wilson1030/riglock/actions/workflows/ci.yml/badge.svg?style=flat-square)](https://github.com/wilson1030/riglock/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/wilson1030/riglock?style=flat-square)](https://github.com/wilson1030/riglock/releases/latest)
 [![npm](https://img.shields.io/npm/v/@wilson1030/riglock?style=flat-square)](https://www.npmjs.com/package/@wilson1030/riglock)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue?style=flat-square)](LICENSE)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/trust-flow-dark.svg">
@@ -350,4 +350,6 @@ RigLock 的 Git Hook 默认以 `--spine auto` 运行，由内置的零依赖 Pyt
 
 ## 许可证
 
-[MIT](LICENSE)。
+采用 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE) 双重许可（`MIT OR Apache-2.0`），可任选其一使用。
+
+除非另有明确声明，任何有意提交以纳入 RigLock 的贡献均默认按 `MIT OR Apache-2.0` 双重许可提交，不附加额外条款。

@@ -21,6 +21,8 @@ from riglock.tasks.skeleton import SKELETON_FILES, SKELETON_ID  # noqa: E402
 ARCHIVE_STEM = f"riglock-v{__version__}"
 ALLOWED_ROOT_FILES: tuple[str, ...] = (
     "LICENSE",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
     "README.md",
     "README.zh-CN.md",
     "init.py",
@@ -138,6 +140,8 @@ def verify_release(artifacts: dict[str, Path]) -> None:
         "/install.ps1",
         "/riglock/__init__.py",
         "/LICENSE",
+        "/LICENSE-MIT",
+        "/LICENSE-APACHE",
         "/bin/riglock.js",
         *("/" + path for path in sorted(ALLOWED_EXACT_ASSETS)),
     )

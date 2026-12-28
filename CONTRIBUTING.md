@@ -58,3 +58,7 @@ npm run typecheck
 ## Reporting Bugs & Suggesting Hosts
 
 Use the issue templates under `.github/ISSUE_TEMPLATE/` for bug reports, feature requests, and new host adapter proposals. For security vulnerabilities, see [SECURITY.md](SECURITY.md) instead of opening a public issue.
+
+## License
+
+RigLock is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE). Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in RigLock shall be dual licensed as `MIT OR Apache-2.0`, without any additional terms or conditions.

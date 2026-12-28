@@ -19,7 +19,7 @@
     "multi-agent",
     "ai-safety"
   ],
-  "license": "MIT",
+  "license": "MIT OR Apache-2.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Wilson1030/RigLock.git"
@@ -51,6 +51,8 @@
     "riglock/templates/riglock-ci-verify.yml",
     "riglock/assets/riglock-icon.png",
     "LICENSE",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
     "README.md"
   ],
   "dependencies": {

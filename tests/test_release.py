@@ -68,34 +68,43 @@ class TestReleaseBuilder(unittest.TestCase):
                     ci = "riglock/templates/riglock-ci-verify.yml"
                     self.assertEqual((root / ci).read_bytes(), (REPO_ROOT / ci).read_bytes())
 
+    @staticmethod
+    def _seed_allowlist_fixture(copy_root: Path) -> None:
+        copy_root.mkdir()
+        for item in ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "README.md", "init.py", "install.sh", "install.ps1", "package.json", "tsconfig.json"):
+            shutil.copy2(REPO_ROOT / item, copy_root / item)
+        shutil.copytree(REPO_ROOT / "riglock", copy_root / "riglock", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        shutil.copytree(REPO_ROOT / "bin", copy_root / "bin")
+        shutil.copytree(REPO_ROOT / "src", copy_root / "src")
+        subprocess.run(["git", "init"], cwd=copy_root, capture_output=True, check=True)
+        subprocess.run(["git", "add", "."], cwd=copy_root, capture_output=True, check=True)
+
+        (copy_root / ".env").write_text("SECRET=should_not_ship\n", encoding="utf-8")
+        (copy_root / ".env.local").write_text("SECRET2=nope\n", encoding="utf-8")
+        (copy_root / "scratch_notes.txt").write_text("local scratch\n", encoding="utf-8")
+        (copy_root / "riglock" / "local_probe.py").write_text("probe = True\n", encoding="utf-8")
+        (copy_root / "dist").mkdir()
+        for name in ("index.js", "local_probe.js"):
+            (copy_root / "dist" / name).touch()
+        pycache = copy_root / "riglock" / "__pycache__"
+        pycache.mkdir(parents=True, exist_ok=True)
+        (pycache / "dummy.cpython-312.pyc").write_bytes(b"\x00\x01\x02")
+        (copy_root / "riglock" / ".env").write_text("HIDDEN=nope\n", encoding="utf-8")
+
+    def _assert_clean_archive_names(self, names: list[str]) -> None:
+        self.assertFalse(any(".env" in n for n in names), f"Unexpected .env in {names}")
+        self.assertFalse(any("scratch_notes" in n for n in names))
+        self.assertFalse(any("local_probe" in n for n in names))
+        self.assertTrue(any(n.endswith("/dist/index.js") for n in names))
+        self.assertFalse(any(".pyc" in n or "__pycache__" in n for n in names))
+
     def test_allowlist_excludes_untracked_env_and_bytecode(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             copy_root = base / "repo_copy"
-            copy_root.mkdir()
-            for item in ("LICENSE", "README.md", "init.py", "install.sh", "install.ps1", "package.json", "tsconfig.json"):
-                shutil.copy2(REPO_ROOT / item, copy_root / item)
-            shutil.copytree(REPO_ROOT / "riglock", copy_root / "riglock", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-            shutil.copytree(REPO_ROOT / "bin", copy_root / "bin")
-            shutil.copytree(REPO_ROOT / "src", copy_root / "src")
-            subprocess.run(["git", "init"], cwd=copy_root, capture_output=True, check=True)
-            subprocess.run(["git", "add", "."], cwd=copy_root, capture_output=True, check=True)
+            self._seed_allowlist_fixture(copy_root)
 
-            # Inject untracked sensitive / scratch / bytecode files
-            (copy_root / ".env").write_text("SECRET=should_not_ship\n", encoding="utf-8")
-            (copy_root / ".env.local").write_text("SECRET2=nope\n", encoding="utf-8")
-            (copy_root / "scratch_notes.txt").write_text("local scratch\n", encoding="utf-8")
-            (copy_root / "riglock" / "local_probe.py").write_text("probe = True\n", encoding="utf-8")
-            (copy_root / "dist").mkdir()
-            for name in ("index.js", "local_probe.js"):
-                (copy_root / "dist" / name).touch()
-            pycache = copy_root / "riglock" / "__pycache__"
-            pycache.mkdir(parents=True, exist_ok=True)
-            (pycache / "dummy.cpython-312.pyc").write_bytes(b"\x00\x01\x02")
-            (copy_root / "riglock" / ".env").write_text("HIDDEN=nope\n", encoding="utf-8")
-
-            out_dir = base / "out"
-            artifacts = build_release(output_dir=out_dir, repo_root=copy_root)
+            artifacts = build_release(output_dir=base / "out", repo_root=copy_root)
             verify_release(artifacts)
 
             with zipfile.ZipFile(artifacts["zip"], "r") as zf:
@@ -103,12 +112,8 @@ class TestReleaseBuilder(unittest.TestCase):
             with tarfile.open(artifacts["tar_gz"], "r:gz") as tf:
                 tnames = tf.getnames()
 
-            for names in (znames, tnames):
-                self.assertFalse(any(".env" in n for n in names), f"Unexpected .env in {names}")
-                self.assertFalse(any("scratch_notes" in n for n in names))
-                self.assertFalse(any("local_probe" in n for n in names))
-                self.assertTrue(any(n.endswith("/dist/index.js") for n in names))
-                self.assertFalse(any(".pyc" in n or "__pycache__" in n for n in names))
+            self._assert_clean_archive_names(znames)
+            self._assert_clean_archive_names(tnames)
 
     def test_install_ps1_safe_staging_refuses_non_riglock_destination(self) -> None:
         ps_bin = shutil.which("pwsh") or shutil.which("powershell")
