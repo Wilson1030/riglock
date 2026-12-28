@@ -6,8 +6,8 @@ RigLock is a local-first guardrail and orchestration tool. It executes locally u
 
 | Version | Supported |
 | :--- | :--- |
-| `0.3.x` | Yes |
-| `< 0.3.0` | No (upgrade to latest `0.3.x`) |
+| `0.4.x` | Yes |
+| `< 0.4.0` | No (upgrade to latest `0.4.x`) |
 
 ## Security Boundaries
 
