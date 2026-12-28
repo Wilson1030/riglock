@@ -563,6 +563,16 @@ def run_uninstall(
             else:
                 preserved_files.append(str(path))
 
+    # Remove auto-generated Project DNA architecture_boundaries.json if it is ours.
+    dna_boundaries = root / ".riglock" / "architecture_boundaries.json"
+    if dna_boundaries.is_file():
+        try:
+            b_data = json.loads(dna_boundaries.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            b_data = None
+        if isinstance(b_data, dict) and b_data.get("schema") == "riglock-architecture-boundaries-v1":
+            _unlink_owned(dna_boundaries)
+
     return {
         "status": "uninstalled",
         "target_root": str(root),

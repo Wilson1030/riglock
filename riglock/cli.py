@@ -54,7 +54,18 @@ def build_parser() -> argparse.ArgumentParser:
     from riglock.models import add_catalog_arguments
     from riglock.wizard import add_wizard_arguments
 
-    parser = argparse.ArgumentParser(prog="riglock", description="RigLock headless JSON CLI")
+    _CLI_EPILOG = (
+        "3-Layer Progressive CLI:\n"
+        "  Layer 1 (Core):      init, check, stats, mcp, pack, hotspots\n"
+        "  Layer 2 (Workflows): task ...\n"
+        "  Layer 3 (Advanced):  doctor, detect, solve, upgrade, config, ratchet, invariant, ci-verify, queue, ..."
+    )
+    parser = argparse.ArgumentParser(
+        prog="riglock",
+        description="RigLock — deterministic verification and multi-vendor orchestration kernel",
+        epilog=_CLI_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument("--version", "-v", action=_RigLockVersionAction)
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -161,6 +172,32 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_init = sub.add_parser("init", help="Run the 5-step RigLock interactive setup wizard")
     add_wizard_arguments(p_init)
+
+    p_pack = sub.add_parser("pack", help="Manage deterministic Failure Packs and Shadow Gate replay")
+    pack_sub = p_pack.add_subparsers(dest="pack_command", required=True)
+    p_pack_list = pack_sub.add_parser("list", help="List built-in Failure Packs and active mode")
+    p_pack_list.add_argument("--repo", default=".", help="Target git repository root")
+    p_pack_list.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_pack_show = pack_sub.add_parser("show", help="Show rules inside a Failure Pack")
+    p_pack_show.add_argument("pack_id", help="Failure Pack id (e.g. python-pytest, ts-react, rust-cli, windows-git)")
+    p_pack_show.add_argument("--repo", default=".", help="Target git repository root")
+    p_pack_show.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_pack_shadow = pack_sub.add_parser("shadow", help="Replay a Failure Pack read-only over git history")
+    p_pack_shadow.add_argument("pack_id", help="Failure Pack id")
+    p_pack_shadow.add_argument("--repo", default=".", help="Target git repository root")
+    p_pack_shadow.add_argument("--max-commits", type=int, default=20, help="Number of recent commits to replay")
+    p_pack_shadow.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_pack_enable = pack_sub.add_parser("enable", help="Promote a Failure Pack to enforce (requires FP == 0%)")
+    p_pack_enable.add_argument("pack_id", help="Failure Pack id")
+    p_pack_enable.add_argument("--repo", default=".", help="Target git repository root")
+    p_pack_enable.add_argument("--max-commits", type=int, default=20, help="Number of recent commits to replay")
+    p_pack_enable.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_hotspots = sub.add_parser("hotspots", help="Rank churn and failure hotspots from recent git history")
+    p_hotspots.add_argument("--repo", default=".", help="Target git repository root")
+    p_hotspots.add_argument("--limit", type=int, default=15, help="Maximum number of hotspots to return")
+    p_hotspots.add_argument("--max-commits", type=int, default=50, help="Number of recent commits to analyze")
+    p_hotspots.add_argument("--json", action="store_true", help="Emit JSON output")
 
     p_reconf = sub.add_parser("reconfigure", help="Re-run the setup wizard using existing manifest defaults")
     add_wizard_arguments(p_reconf)
@@ -635,6 +672,84 @@ def _check_snapshot(args: argparse.Namespace, snapshot: bytes) -> int | None:
         return exc.exit_code
 
 
+def _handle_pack_command(args: argparse.Namespace) -> int:
+    from riglock.tasks import failure_packs, shadow_gate
+
+    repo_root = Path(args.repo).resolve()
+    if args.pack_command == "list":
+        state = failure_packs.load_pack_state(repo_root)
+        packs = [
+            {**p, "mode": state.get(p["pack_id"], p["default_mode"])}
+            for p in failure_packs.list_packs()
+        ]
+        if args.json:
+            return _emit_json({"status": "pass", "packs": packs})
+        for p in packs:
+            print(f"{p['pack_id']:14s} [{p['mode']:7s}] {p['title']}")
+        return 0
+    try:
+        if args.pack_command == "show":
+            pack = failure_packs.get_pack(args.pack_id)
+            state = failure_packs.load_pack_state(repo_root)
+            pack["mode"] = state.get(pack["pack_id"], pack["default_mode"])
+            if args.json:
+                return _emit_json({"status": "pass", "pack": pack})
+            print(f"{pack['pack_id']} [{pack['mode']}] — {pack['title']}")
+            for r in pack["rules"]:
+                print(f"  - {r['rule_id']}: {r['message']}")
+            return 0
+        if args.pack_command == "shadow":
+            report = shadow_gate.replay_pack(repo_root, args.pack_id, max_commits=args.max_commits)
+            if args.json:
+                return _emit_json({"status": "pass" if report["promotable"] else "fail", "replay": report})
+            print(
+                f"Shadow replay {report['pack_id']}: commits={report['commits_scanned']} "
+                f"fp={report['false_positives']} fp_rate={report['fp_rate']:.2%} promotable={report['promotable']}"
+            )
+            return 0 if report["promotable"] else 1
+        if args.pack_command == "enable":
+            res = shadow_gate.enable_pack(repo_root, args.pack_id, max_commits=args.max_commits)
+            if args.json:
+                return _emit_json({"status": "pass" if res["promoted"] else "fail", **res})
+            print(f"Pack {res['pack_id']}: promoted={res['promoted']} mode={res['mode']} ({res['reason']})")
+            return 0 if res["promoted"] else 1
+    except KeyError as exc:
+        err = {"status": "error", "error": str(exc)}
+        if args.json:
+            return _emit_json(err)
+        print(str(exc), file=sys.stderr)
+        return 1
+    return 2
+
+
+def _handle_hotspots_command(args: argparse.Namespace) -> int:
+    from riglock.tasks.project_dna import compute_hotspots
+
+    report = compute_hotspots(Path(args.repo).resolve(), limit=args.limit, max_commits=args.max_commits)
+    if args.json:
+        return _emit_json({"status": "pass" if "error" not in report else "error", **report})
+    if "error" in report:
+        print(str(report["error"]), file=sys.stderr)
+        return 1
+    for item in report["hotspots"]:
+        print(
+            f"{item['risk_score']:6.2f}  {item['commits']:3d}c  "
+            f"{item['fix_commits']:2d}f  {item['churn_lines']:5d}l  {item['path']}"
+        )
+    return 0
+
+
+def _handle_init_dna(args: argparse.Namespace, out: dict[str, object]) -> None:
+    if args.command == "init" and not args.dry_run and out.get("status") != "fail":
+        try:
+            from riglock.tasks.project_dna import infer_project_dna
+
+            dna_target = Path(args.target_dir).resolve() if args.target_dir else Path.cwd()
+            out["dna"] = infer_project_dna(dna_target, write_boundaries=True, overwrite_boundaries=False)
+        except Exception as exc:
+            out["dna"] = {"status": "error", "error": str(exc)}
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     from riglock.stdio import configure_utf8_stdio
 
@@ -664,7 +779,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         except (ValueError, OSError, KeyError, TypeError) as exc:
             return _emit_json({"status": "error", "message": str(exc)})
 
-    if args.command not in ("config", "upgrade", "defaults", "apply", "mcp", "solve", "detect", "check"):
+    if args.command not in ("config", "upgrade", "defaults", "apply", "mcp", "solve", "detect", "check", "pack", "hotspots"):
         from riglock.lifecycle import maybe_lazy_refresh_repo
         from riglock.updater import maybe_notify_update
 
@@ -990,6 +1105,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             host=args.host, user_language=args.user_language, cost_profile=args.cost_profile,
         ))
 
+    if args.command == "pack":
+        return _handle_pack_command(args)
+
+    if args.command == "hotspots":
+        return _handle_hotspots_command(args)
+
     if args.command in ("init", "reconfigure"):
         from riglock.wizard import run_wizard
 
@@ -999,6 +1120,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             host=args.host, user_language=args.user_language, cost_profile=args.cost_profile,
             force=args.force, install_hook=args.install_hook, json_output=args.json, catalog_options=args,
         )
+        _handle_init_dna(args, out)
         if args.json:
             _emit_json(out)
         return 1 if out.get("status") == "fail" or out.get("doctor", {}).get("status") == "fail" else 0
