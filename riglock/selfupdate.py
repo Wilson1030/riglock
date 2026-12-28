@@ -456,7 +456,7 @@ def _handle_auto_mode(args: argparse.Namespace, home: Path, install_dir: Path, s
     tier = _classify_tier(args.current_version, latest)
     if tier == "none" or _record_pin_check(journal, state_fresh.get("pinned_version"), latest):
         return None
-    if tier == "major" or not bool(state_fresh.get("auto_update", True)):
+    if tier == "major" or not bool(state_fresh.get("auto_update", False)):
         journal["major_offer"] = {"version": latest, "current": args.current_version, "headline": headline, "offered_at": now_ts}
         journal["last_result"] = "offered"
         return {"kind": "major_available", "current_version": args.current_version, "latest_version": latest, "headline": headline} if tier == "major" else None
