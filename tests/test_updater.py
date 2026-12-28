@@ -59,7 +59,7 @@ class TestUpdaterUnit(unittest.TestCase):
             get_config(),
             {
                 "update_check": True,
-                "auto_update": True,
+                "auto_update": False,
                 "update_notify": True,
                 "remind_interval": "24h",
                 "pinned_version": None,
@@ -290,6 +290,9 @@ class TestUpdaterUnit(unittest.TestCase):
         from riglock.updater import is_auto_update_blocked, run_self_upgrade, set_config
 
         with patch.dict(os.environ, {"CI": "", "GITHUB_ACTIONS": "", "PYTEST_CURRENT_TEST": "", "RIGLOCK_NO_AUTO_UPDATE": ""}):
+            # Default is fail-closed (auto_update=False)
+            self.assertTrue(is_auto_update_blocked())
+            set_config("auto_update", True)
             self.assertFalse(is_auto_update_blocked())
             self.assertTrue(is_auto_update_blocked(json_output=True))
             self.assertTrue(is_auto_update_blocked(dry_run=True))
@@ -349,7 +352,7 @@ class TestUpdaterCLI(unittest.TestCase):
         self.assertEqual(p1.returncode, 0, p1.stderr)
         d1 = json.loads(p1.stdout)
         self.assertEqual(d1["update_check"], True)
-        self.assertEqual(d1["auto_update"], True)
+        self.assertEqual(d1["auto_update"], False)
 
         p2 = self._run_cli("config", "set", "auto_update", "false", "--json")
         self.assertEqual(p2.returncode, 0, p2.stderr)

@@ -45,7 +45,7 @@ CONFIG_KEYS: tuple[str, ...] = (
 )
 DEFAULT_CONFIG: dict[str, Any] = {
     "update_check": True,
-    "auto_update": True,
+    "auto_update": False,
     "update_notify": True,
     "remind_interval": "24h",
     "pinned_version": None,
