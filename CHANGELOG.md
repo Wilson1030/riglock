@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.0
+
+- Pre-Write Contract Capsule in `riglock/tasks/contract_capsule.py` for Oracle-Direct proof chains.
+- Shadow Gate historical replay incubator in `riglock/tasks/shadow_gate.py` with four built-in Failure Packs in `riglock/tasks/failure_packs.py`.
+- Zero-token Project DNA cold-start in `riglock/tasks/project_dna.py`, `riglock hotspots`, and a 3-layer progressive CLI layout in `riglock/cli.py`.
+- Orthogonal dispatch policy in `riglock/dispatch_policy.py` with 429 cooldown circuit breaker, KV-cache prefix alignment, and vendor-neutral `handoff_capsule.json` export.
+- Fail-closed `auto_update=False` default in `riglock/selfupdate.py` and `riglock/updater.py`, with Stage 2 coverage in `tests/test_stage2.py`.
+
 ## 0.4.0
 
 - Sub-second incremental checks via `riglock/harnesses/symbol_graph.py` and `riglock/harnesses/tree_index.py`, reusing unchanged check results with an index generation guard and pinned staged paths/blobs.
