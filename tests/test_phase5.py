@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from riglock.harnesses import git_gate
 from riglock.stats import collect_stats, render_terminal
@@ -25,7 +26,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 def _git(cwd: Path, *args: str) -> None:
     proc = subprocess.run(
-        ["git", *args],
+        ["git", "-c", "commit.gpgsign=false", *args],
         cwd=str(cwd),
         capture_output=True,
         text=True,
@@ -58,7 +59,7 @@ def _init_sample_repo(base: Path) -> Path:
         encoding="utf-8",
     )
     _git(repo, "add", ".")
-    _git(repo, "commit", "-m", "chore: initial commit")
+    _git(repo, "commit", "--no-gpg-sign", "-m", "chore: initial commit")
 
     # Add churn + revert commit touching src/core.py
     (repo / "src" / "core.py").write_text(
@@ -66,7 +67,7 @@ def _init_sample_repo(base: Path) -> Path:
         encoding="utf-8",
     )
     _git(repo, "add", "src/core.py")
-    _git(repo, "commit", "-m", "revert: rollback core change")
+    _git(repo, "commit", "--no-gpg-sign", "-m", "revert: rollback core change")
     return repo
 
 
@@ -427,6 +428,49 @@ class TestPhase5MCPServer(unittest.TestCase):
         self.assertEqual(ver_data["proof"]["schema"], "riglock-proof-v1")
         self.assertFalse(ver_data["proof"]["red_to_green"]["verified"])
         self.assertNotIn("proof_error", ver_data)
+
+    def test_verify_change_rejects_malformed_test_cmd(self) -> None:
+        server = RigLockMCPServer(
+            self.repo,
+            state_root=self.state_root,
+            hmac_key_file=self.key_file,
+        )
+        for bad_cmd in (False, 123, "", "   "):
+            ver = server.handle_request({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "verify_change",
+                    "arguments": {"task_id": "mcp-bad-cmd", "test_cmd": bad_cmd},
+                },
+            })
+            assert ver is not None
+            ver_data = json.loads(ver["result"]["content"][0]["text"])
+            self.assertTrue(ver["result"]["isError"], (bad_cmd, ver_data))
+            self.assertEqual(ver_data["status"], "fail")
+            self.assertEqual(ver_data["code"], "INVALID_TEST_CMD")
+            self.assertTrue(ver_data["error"])
+
+    def test_verify_change_populates_proof_error_on_empty_exception(self) -> None:
+        server = self._prepare_mcp_task_with_mul("mcp-empty-exc")
+        with mock.patch("riglock.tasks.mcp_server.proof_mod.prove_task", side_effect=RuntimeError()):
+            ver = server.handle_request({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "verify_change",
+                    "arguments": {"task_id": "mcp-empty-exc", "timeout": 60},
+                },
+            })
+        assert ver is not None
+        ver_data = json.loads(ver["result"]["content"][0]["text"])
+        self.assertTrue(ver["result"]["isError"], ver_data)
+        self.assertEqual(ver_data["status"], "fail")
+        self.assertEqual(ver_data["gate"]["status"], "ok")
+        self.assertIsNone(ver_data["proof"])
+        self.assertEqual(ver_data["proof_error"], "RuntimeError")
 
     def test_python_cli_mcp_handles_non_ascii_utf8_stdin(self) -> None:
         goal_text = "中文目标：添加辅助函数 🚀"

@@ -157,6 +157,16 @@ def _parse_timeout(args: dict[str, Any]) -> float:
     return 120.0
 
 
+def _parse_test_cmd(args: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Validate optional test_cmd; return (cmd, error_message)."""
+    if "test_cmd" not in args or args["test_cmd"] is None:
+        return None, None
+    raw = args["test_cmd"]
+    if not isinstance(raw, str) or not raw.strip():
+        return None, "test_cmd must be a non-empty string when provided."
+    return raw.strip(), None
+
+
 def _requested_proof_failure(test_cmd: Any, proof_out: dict[str, Any] | None) -> str | None:
     """Return a failure reason when a requested regression proof did not verify."""
     if not test_cmd:
@@ -173,20 +183,20 @@ def _requested_proof_failure(test_cmd: Any, proof_out: dict[str, Any] | None) ->
 def _run_verify_proof(
     manager: TaskManager,
     task_id: str,
-    args: dict[str, Any],
+    test_cmd: str | None,
+    proof_out_path: str | None,
     timeout: float,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    test_cmd = _opt_str(args, "test_cmd")
     try:
         proof_out = proof_mod.prove_task(
             manager,
             task_id,
             test_cmd=test_cmd,
-            out_path=_opt_str(args, "proof_out"),
+            out_path=proof_out_path,
             timeout=timeout,
         )
     except Exception as exc:
-        return None, str(exc)
+        return None, str(exc).strip() or type(exc).__name__
     return proof_out, _requested_proof_failure(test_cmd, proof_out)
 
 
@@ -261,6 +271,9 @@ class RigLockMCPServer:
         task_id = _str_arg(args, "task_id").strip()
         if not task_id:
             return _tool_result({"status": "fail", "code": "MISSING_TASK_ID", "error": "task_id is required."}, is_error=True)
+        test_cmd, test_cmd_err = _parse_test_cmd(args)
+        if test_cmd_err is not None:
+            return _tool_result({"status": "fail", "code": "INVALID_TEST_CMD", "error": test_cmd_err}, is_error=True)
         timeout = _parse_timeout(args)
         manager = self._manager()
         gate_out = manager.gate(
@@ -274,7 +287,7 @@ class RigLockMCPServer:
             verifier_worktree=_str_arg(args, "verifier_worktree"),
             verdict=_str_arg(args, "verdict", "PASS"),
         )
-        proof_out, proof_error = _run_verify_proof(manager, task_id, args, timeout)
+        proof_out, proof_error = _run_verify_proof(manager, task_id, test_cmd, _opt_str(args, "proof_out"), timeout)
         is_err = (gate_out.get("status") == "fail") or (proof_error is not None)
         combined: dict[str, Any] = {
             "status": "fail" if is_err else gate_out.get("status", "ok"),
