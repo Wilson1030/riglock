@@ -385,6 +385,20 @@ def _run_test_cmd(cwd: Path, test_cmd: str | Sequence[str], *, timeout: float, a
         return 127, f"command execution failed: {exc}"
 
 
+_INFRA_FAILURE_EXIT_CODES: frozenset[int] = frozenset({124, 127})
+
+
+def _classify_red_to_green_result(base_rc: int, head_rc: int) -> tuple[bool, str]:
+    """Classify Red->Green exit codes, rejecting base-side harness infra failures."""
+    if base_rc in _INFRA_FAILURE_EXIT_CODES:
+        return False, f"Test command hit infrastructure failure on base_sha (exit_code={base_rc})."
+    if base_rc == 0:
+        return False, "Test command already passed on base_sha (no red failure reproduced)."
+    if head_rc != 0:
+        return False, f"Test command failed on head_sha (exit_code={head_rc})."
+    return True, "Red->Green differential proof verified."
+
+
 def run_red_to_green_proof(
     repo: str | Path,
     base_sha: str,
@@ -418,13 +432,7 @@ def run_red_to_green_proof(
             _run_git(root, "worktree", "remove", "--force", str(base_wt), check=False)
             _run_git(root, "worktree", "remove", "--force", str(head_wt), check=False)
 
-    verified = (base_rc != 0) and (head_rc == 0)
-    if base_rc == 0:
-        reason = "Test command already passed on base_sha (no red failure reproduced)."
-    elif head_rc != 0:
-        reason = f"Test command failed on head_sha (exit_code={head_rc})."
-    else:
-        reason = "Red->Green differential proof verified."
+    verified, reason = _classify_red_to_green_result(base_rc, head_rc)
     return {
         "verified": verified,
         "base_exit_code": base_rc,

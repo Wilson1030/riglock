@@ -20,6 +20,7 @@ from riglock.tasks.bootstrap import bootstrap_repo
 from riglock.tasks.calibrate import calibrate_from_ledger
 from riglock.tasks.demo import run_offline_demo
 from riglock.tasks.mcp_server import RigLockMCPServer, serve_stdio
+from riglock.tasks.proof import run_red_to_green_proof
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -471,6 +472,47 @@ class TestPhase5MCPServer(unittest.TestCase):
         self.assertEqual(ver_data["gate"]["status"], "ok")
         self.assertIsNone(ver_data["proof"])
         self.assertEqual(ver_data["proof_error"], "RuntimeError")
+
+    def test_red_to_green_rejects_base_infra_exit_codes(self) -> None:
+        for infra_rc in (124, 127):
+            with mock.patch(
+                "riglock.tasks.proof._run_test_cmd",
+                side_effect=[(infra_rc, "infra error"), (0, "ok")],
+            ):
+                r2g = run_red_to_green_proof(self.repo, "HEAD~1", "HEAD", "pytest")
+            self.assertFalse(r2g["verified"], (infra_rc, r2g))
+            self.assertEqual(r2g["base_exit_code"], infra_rc)
+            self.assertEqual(r2g["head_exit_code"], 0)
+            self.assertIn("infrastructure failure", r2g["reason"])
+
+    def test_verify_change_fails_closed_on_base_infra_exit_codes(self) -> None:
+        server = self._prepare_mcp_task_with_mul("mcp-infra-proof")
+        test_cmd = f'"{sys.executable}" -B -c "pass"'
+        for infra_rc in (124, 127):
+            with mock.patch(
+                "riglock.tasks.proof._run_test_cmd",
+                side_effect=[(infra_rc, "infra error"), (0, "ok")],
+            ):
+                ver = server.handle_request({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "verify_change",
+                        "arguments": {"task_id": "mcp-infra-proof", "test_cmd": test_cmd, "timeout": 60},
+                    },
+                })
+            assert ver is not None
+            ver_data = json.loads(ver["result"]["content"][0]["text"])
+            self.assertTrue(ver["result"]["isError"], (infra_rc, ver_data))
+            self.assertEqual(ver_data["status"], "fail", (infra_rc, ver_data))
+            self.assertIn("gate", ver_data, (infra_rc, ver_data))
+            self.assertEqual(ver_data["gate"]["status"], "ok")
+            r2g = ver_data["proof"]["red_to_green"]
+            self.assertFalse(r2g["verified"])
+            self.assertEqual(r2g["base_exit_code"], infra_rc)
+            self.assertEqual(r2g["head_exit_code"], 0)
+            self.assertEqual(ver_data["proof_error"], r2g["reason"])
 
     def test_python_cli_mcp_handles_non_ascii_utf8_stdin(self) -> None:
         goal_text = "中文目标：添加辅助函数 🚀"
