@@ -14,6 +14,7 @@ import re
 import subprocess
 import tempfile
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -386,91 +387,187 @@ def _run_test_cmd(cwd: Path, test_cmd: str | Sequence[str], *, timeout: float, a
 
 
 _INFRA_FAILURE_EXIT_CODES: frozenset[int] = frozenset({124, 127})
-_PYTEST_NON_TEST_EXIT_CODES: frozenset[int] = frozenset({4, 5})
 _PYTHON_VALUE_FLAGS: frozenset[str] = frozenset({"-W", "-X", "--check-hash-based-pycs"})
-_RUNNER_VALUE_FLAGS: frozenset[str] = frozenset({"-k", "-m", "-o", "-c", "-p", "-s", "-t", "--rootdir"})
+_PYTEST_VALUE_FLAGS: frozenset[str] = frozenset({
+    "-k", "-m", "-c", "-o", "-p", "-W", "-n",
+    "--maxfail", "--rootdir", "--confcutdir", "--basetemp", "--junitxml", "--junit-prefix",
+    "--log-level", "--log-format", "--log-date-format", "--log-cli-level", "--log-file",
+    "--ignore", "--ignore-glob", "--deselect", "--override-ini", "--tb", "--show-capture",
+    "--color", "--durations", "--durations-min", "--dist", "--tx",
+    "--cov", "--cov-report", "--cov-config", "--html", "--timeout",
+})
+_UNITTEST_VALUE_FLAGS: frozenset[str] = frozenset({
+    "-k", "-s", "--start-directory", "-t", "--top-level-directory", "-p", "--pattern",
+})
+_NODE_VALUE_FLAGS: frozenset[str] = frozenset({
+    "-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions",
+    "--env-file", "--test-name-pattern", "--test-reporter", "--test-reporter-destination",
+    "--redirect-warnings", "--title", "--max-old-space-size",
+})
+_NODE_EVAL_FLAGS: frozenset[str] = frozenset({"-e", "--eval", "-p", "--print"})
 _SHELL_NAMES: frozenset[str] = frozenset({"cmd", "sh", "bash", "zsh", "dash", "pwsh", "powershell"})
 _SHELL_CMD_FLAGS: frozenset[str] = frozenset({"/c", "/k", "-c", "-f", "-file"})
-_NON_TEST_BASE_OUTPUT_MARKERS: tuple[str, ...] = (
-    "can't open file",
-    "is not recognized as an internal or external command",
-    "command not found",
-    "the system cannot find the file specified",
-    "the system cannot find the path specified",
-    "error: file or directory not found:",
-    "invalid command syntax:",
-    "empty test command",
-    "ran 0 tests",
-    "collected 0 items",
-    "no tests ran",
-    "no tests were collected",
+_UNITTEST_RAN_RE = re.compile(r"(?m)^Ran\s+(\d+)\s+tests?\s+in\b")
+_UNITTEST_FAILED_TEST_RE = re.compile(r"unittest\.loader\._FailedTest")
+_PYTEST_EMPTY_RE = re.compile(r"(?im)^(?:=+\s*(?:no tests ran|.*collected 0 items)|collected 0 items\b)")
+_PYTHON_CANNOT_OPEN_RE = re.compile(r"(?im)^[^\n]*:\s*can't open file\s+'")
+_PYTHON_NO_MODULE_RE = re.compile(r"(?im)^[^\n]*:\s*No module named\s+")
+_NODE_CANNOT_FIND_RE = re.compile(r"(?m)^Error:\s+Cannot find module\s+'")
+_SHELL_NOT_FOUND_RE = re.compile(
+    r"(?im)(?:is not recognized as an internal or external command"
+    r"|the system cannot find the (?:file|path) specified"
+    r"|^[^\n]*:\s*(?:line\s+\d+:\s*)?command not found\b"
+    r"|^(?:sh|bash|zsh|dash|cmd(?:\.exe)?|pwsh|powershell)[^\n]*:\s*[^\n]*(?:not found|no such file or directory))"
 )
 
 
-def _runner_target_paths(tokens: Sequence[str]) -> list[str]:
-    """Extract positional test path targets for pytest/unittest invocations."""
-    targets: list[str] = []
-    skip_next = False
-    for tok in tokens:
-        if skip_next:
-            skip_next = False
-            continue
-        if tok in _RUNNER_VALUE_FLAGS:
-            skip_next = True
-            continue
-        if not tok.startswith("-"):
-            targets.append(tok.split("::", 1)[0])
-    return targets
+@dataclass(frozen=True)
+class _RunnerContract:
+    kind: str
+    path_targets: tuple[str, ...] = ()
+    module_targets: tuple[str, ...] = ()
+    unittest_selectors: tuple[str, ...] = ()
 
 
-def _python_target_paths(tokens: Sequence[str]) -> list[str]:
-    """Extract only the invoked script or unittest/pytest targets for a Python command."""
+def _positional_tokens(
+    tokens: Sequence[str],
+    value_flags: frozenset[str],
+    *,
+    skip_words: frozenset[str] = frozenset(),
+) -> list[str]:
+    """Extract positional arguments while consuming known option-value pairs."""
+    out: list[str] = []
+    idx = 0
+    end_of_opts = False
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if end_of_opts:
+            out.append(tok)
+            idx += 1
+            continue
+        if tok == "--":
+            end_of_opts = True
+            idx += 1
+            continue
+        if tok in value_flags:
+            idx += 2
+            continue
+        if tok.startswith("-") or tok in skip_words:
+            idx += 1
+            continue
+        out.append(tok)
+        idx += 1
+    return out
+
+
+def _parse_pytest_contract(tokens: Sequence[str]) -> _RunnerContract:
+    pos = _positional_tokens(tokens, _PYTEST_VALUE_FLAGS)
+    paths = tuple(tok.split("::", 1)[0] for tok in pos if tok)
+    return _RunnerContract(kind="pytest", path_targets=paths)
+
+
+def _parse_unittest_contract(tokens: Sequence[str]) -> _RunnerContract:
+    pos = _positional_tokens(tokens, _UNITTEST_VALUE_FLAGS, skip_words=frozenset({"discover"}))
+    paths: list[str] = []
+    modules: list[str] = []
+    selectors: list[str] = []
+    for tok in pos:
+        if tok.endswith(".py") or "/" in tok or "\\" in tok:
+            paths.append(tok)
+        else:
+            modules.append(tok)
+            selectors.append(tok)
+    return _RunnerContract(
+        kind="unittest",
+        path_targets=tuple(paths),
+        module_targets=tuple(modules),
+        unittest_selectors=tuple(selectors),
+    )
+
+
+def _parse_python_module_contract(mod: str, rest: Sequence[str]) -> _RunnerContract:
+    if mod == "pytest":
+        return _parse_pytest_contract(rest)
+    if mod == "unittest":
+        return _parse_unittest_contract(rest)
+    return _RunnerContract(kind="python-module", module_targets=(mod,) if mod else ())
+
+
+def _parse_python_contract(tokens: Sequence[str]) -> _RunnerContract:
     idx = 0
     while idx < len(tokens):
         tok = tokens[idx]
         if tok == "-c":
-            return []
+            return _RunnerContract(kind="python-inline")
         if tok == "-m":
             mod = tokens[idx + 1] if idx + 1 < len(tokens) else ""
-            return _runner_target_paths(tokens[idx + 2:]) if mod in {"pytest", "unittest"} else []
+            return _parse_python_module_contract(mod, tokens[idx + 2:])
         if tok in _PYTHON_VALUE_FLAGS:
             idx += 2
             continue
         if tok.startswith("-"):
             idx += 1
             continue
-        return [tok.split("::", 1)[0]]
-    return []
+        return _RunnerContract(kind="python-script", path_targets=(tok,))
+    return _RunnerContract(kind="python-script")
 
 
-def _shell_target_paths(tokens: Sequence[str]) -> list[str]:
-    """Extract only the invoked script/command target for a shell wrapper."""
+def _parse_node_contract(tokens: Sequence[str]) -> _RunnerContract:
+    is_test_mode = "--test" in tokens
+    pos: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok in _NODE_EVAL_FLAGS:
+            return _RunnerContract(kind="node")
+        if tok in _NODE_VALUE_FLAGS:
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        pos.append(tok)
+        if not is_test_mode:
+            break
+        idx += 1
+    return _RunnerContract(kind="node", path_targets=tuple(pos))
+
+
+def _parse_shell_contract(tokens: Sequence[str]) -> _RunnerContract:
     idx = 0
     while idx < len(tokens):
         tok = tokens[idx]
         if tok.lower() in _SHELL_CMD_FLAGS:
             nxt = tokens[idx + 1] if idx + 1 < len(tokens) else ""
             first = nxt.strip().split()[0] if nxt.strip() else ""
-            return [first] if first else []
+            return _RunnerContract(kind="shell", path_targets=(first,) if first else ())
         if tok.startswith(("-", "/")):
             idx += 1
             continue
-        return [tok]
-    return []
+        return _RunnerContract(kind="shell", path_targets=(tok,))
+    return _RunnerContract(kind="shell")
 
 
-def _iter_path_candidates(argv: Sequence[str]) -> list[str]:
-    """Extract only the invoked script/test targets from parsed test_cmd argv."""
+def _parse_runner_contract(test_cmd: str) -> _RunnerContract:
+    """Classify test_cmd into an explicit runner contract."""
+    from riglock.tasks.state import parse_command_argv
+
+    try:
+        argv = parse_command_argv(test_cmd)
+    except ValueError:
+        return _RunnerContract(kind="generic")
     if not argv:
-        return []
+        return _RunnerContract(kind="generic")
     stem = Path(argv[0]).stem.lower()
     if stem.startswith("python") or stem in {"py", "pypy", "pypy3"}:
-        return _python_target_paths(argv[1:])
+        return _parse_python_contract(argv[1:])
     if stem in {"pytest", "py.test"}:
-        return _runner_target_paths(argv[1:])
+        return _parse_pytest_contract(argv[1:])
+    if stem in {"node", "nodejs"}:
+        return _parse_node_contract(argv[1:])
     if stem in _SHELL_NAMES:
-        return _shell_target_paths(argv[1:])
-    return [argv[0]]
+        return _parse_shell_contract(argv[1:])
+    return _RunnerContract(kind="generic", path_targets=(argv[0],))
 
 
 def _is_head_only_path(base_wt: Path, head_wt: Path, cand: str) -> bool:
@@ -479,38 +576,138 @@ def _is_head_only_path(base_wt: Path, head_wt: Path, cand: str) -> bool:
     return (head_wt / cand).exists() and not (base_wt / cand).exists()
 
 
-def _find_missing_base_target(base_wt: Path, head_wt: Path, test_cmd: str) -> str | None:
-    """Return a repo-relative script/test path present in head_wt but missing in base_wt."""
-    from riglock.tasks.state import parse_command_argv
-
-    try:
-        argv = parse_command_argv(test_cmd)
-    except ValueError:
-        return None
-    for cand in _iter_path_candidates(argv):
-        if _is_head_only_path(base_wt, head_wt, cand):
-            return cand
+def _resolve_module_file(wt: Path, dotted: str) -> tuple[Path, tuple[str, ...]] | None:
+    """Resolve longest dotted prefix of a module/selector to a .py file inside wt."""
+    parts = [p for p in dotted.split(".") if p]
+    for end in range(len(parts), 0, -1):
+        rel = Path(*parts[:end])
+        py_file = wt / f"{rel}.py"
+        if py_file.is_file():
+            return py_file, tuple(parts[end:])
+        init_file = wt / rel / "__init__.py"
+        if init_file.is_file():
+            return init_file, tuple(parts[end:])
     return None
 
 
-def _non_test_base_reason(
+def _find_ast_member(body: Sequence[ast.stmt], name: str) -> ast.stmt | None:
+    for node in body:
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
+            return node
+    return None
+
+
+def _ast_has_attr_chain(file_path: Path, chain: Sequence[str]) -> bool | None:
+    """Return True if nested class/function chain exists, False if missing, None on SyntaxError."""
+    try:
+        tree = ast.parse(file_path.read_text(encoding="utf-8", errors="replace"), filename=str(file_path))
+    except (OSError, SyntaxError):
+        return None
+    body: Sequence[ast.stmt] = tree.body
+    for name in chain:
+        member = _find_ast_member(body, name)
+        if member is None:
+            return False
+        body = getattr(member, "body", ())
+    return True
+
+
+def _check_unittest_selector_on_base(base_wt: Path, head_wt: Path, selector: str) -> str | None:
+    """Verify a dotted unittest selector resolves to an existing class/method on base_wt."""
+    head_res = _resolve_module_file(head_wt, selector)
+    if head_res is None:
+        return None
+    head_file, head_chain = head_res
+    base_res = _resolve_module_file(base_wt, selector)
+    if base_res is None:
+        return f"Unittest target '{selector}' does not exist on base_sha (no test executed)."
+    base_file, _base_chain = base_res
+    if not head_chain:
+        return None
+    if _ast_has_attr_chain(head_file, head_chain) is not True:
+        return None
+    base_has = _ast_has_attr_chain(base_file, head_chain)
+    if base_has is None:
+        return f"Unittest target module '{selector}' failed to parse on base_sha."
+    if not base_has:
+        return f"Unittest selector '{selector}' does not exist on base_sha (no test executed)."
+    return None
+
+
+def _find_missing_base_reason(base_wt: Path, head_wt: Path, contract: _RunnerContract) -> str | None:
+    """Check whether any target declared by the runner contract is HEAD-only."""
+    for cand in contract.path_targets:
+        if _is_head_only_path(base_wt, head_wt, cand):
+            return f"Test target '{cand}' does not exist on base_sha (no test executed)."
+    for mod in contract.module_targets:
+        if _resolve_module_file(head_wt, mod) is not None and _resolve_module_file(base_wt, mod) is None:
+            return f"Python module '{mod}' does not exist on base_sha (no test executed)."
+    for sel in contract.unittest_selectors:
+        err = _check_unittest_selector_on_base(base_wt, head_wt, sel)
+        if err is not None:
+            return err
+    return None
+
+
+def _pytest_base_error(base_rc: int, base_out: str) -> str | None:
+    if base_rc != 1:
+        return f"pytest requires exit_code=1 for a reproduced test failure on base_sha (got exit_code={base_rc})."
+    if _PYTEST_EMPTY_RE.search(base_out):
+        return "pytest collected 0 tests on base_sha (no test executed)."
+    return None
+
+
+def _unittest_base_error(base_out: str) -> str | None:
+    ran_matches = _UNITTEST_RAN_RE.findall(base_out)
+    ran_count = sum(int(m) for m in ran_matches)
+    loader_failures = len(_UNITTEST_FAILED_TEST_RE.findall(base_out))
+    if ran_count == 0:
+        return "unittest ran 0 tests on base_sha (loader/import/syntax failure before test execution)."
+    if ran_count <= loader_failures:
+        return "unittest failed during test loading on base_sha (unittest.loader._FailedTest)."
+    return None
+
+
+def _has_python_traceback(output: str) -> bool:
+    return "Traceback (most recent call last):" in output
+
+
+def _startup_base_error(kind: str, base_out: str) -> str | None:
+    """Match runner-specific startup errors without scanning assertion bodies."""
+    if base_out.startswith(("invalid command syntax:", "empty test command")):
+        return f"Test command failed before execution on base_sha ({base_out.splitlines()[0]})."
+    if kind == "node" and _NODE_CANNOT_FIND_RE.search(base_out):
+        return "Node could not find the target module on base_sha (no test executed)."
+    if _has_python_traceback(base_out):
+        return None
+    checks: dict[str, tuple[re.Pattern[str], str]] = {
+        "python-script": (_PYTHON_CANNOT_OPEN_RE, "Python could not open the target script on base_sha (no test executed)."),
+        "python-module": (_PYTHON_NO_MODULE_RE, "Python could not find the target module on base_sha (no test executed)."),
+        "shell": (_SHELL_NOT_FOUND_RE, "Shell could not execute the target command on base_sha (no test executed)."),
+        "generic": (_SHELL_NOT_FOUND_RE, "Shell could not execute the target command on base_sha (no test executed)."),
+    }
+    entry = checks.get(kind)
+    if entry is not None and entry[0].search(base_out):
+        return entry[1]
+    return None
+
+
+def _contract_base_error(
+    contract: _RunnerContract,
     base_rc: int,
     base_out: str,
-    test_cmd: str,
-    missing_target: str | None,
+    missing_reason: str | None,
 ) -> str | None:
-    """Return a rejection reason if base_sha did not execute an actual failing test."""
+    """Validate base_sha execution against the explicit runner contract."""
     if base_rc in _INFRA_FAILURE_EXIT_CODES:
         return f"Test command hit infrastructure failure on base_sha (exit_code={base_rc})."
-    if missing_target is not None:
-        return f"Test target '{missing_target}' does not exist on base_sha (no test executed)."
-    lower_out = base_out.lower()
-    if base_rc in _PYTEST_NON_TEST_EXIT_CODES and "pytest" in f"{test_cmd} {base_out}".lower():
-        return f"Test runner collected no tests or failed usage on base_sha (exit_code={base_rc})."
-    for marker in _NON_TEST_BASE_OUTPUT_MARKERS:
-        if marker in lower_out:
-            return f"Test command did not execute a test on base_sha ({marker})."
-    return None
+    if missing_reason is not None:
+        return missing_reason
+    if contract.kind == "pytest":
+        return _pytest_base_error(base_rc, base_out)
+    if contract.kind == "unittest":
+        return _unittest_base_error(base_out)
+    return _startup_base_error(contract.kind, base_out)
 
 
 def _classify_red_to_green_result(
@@ -518,15 +715,16 @@ def _classify_red_to_green_result(
     head_rc: int,
     *,
     base_out: str = "",
-    test_cmd: str = "",
-    missing_target: str | None = None,
+    contract: _RunnerContract | None = None,
+    missing_reason: str | None = None,
 ) -> tuple[bool, str]:
-    """Classify Red->Green exit codes, rejecting infra/missing-script/uncollected base runs."""
+    """Classify Red->Green exit codes using the explicit runner contract."""
     if base_rc == 0:
         return False, "Test command already passed on base_sha (no red failure reproduced)."
-    non_test_reason = _non_test_base_reason(base_rc, base_out, test_cmd, missing_target)
-    if non_test_reason is not None:
-        return False, non_test_reason
+    active_contract = contract or _RunnerContract(kind="generic")
+    base_err = _contract_base_error(active_contract, base_rc, base_out, missing_reason)
+    if base_err is not None:
+        return False, base_err
     if head_rc != 0:
         return False, f"Test command failed on head_sha (exit_code={head_rc})."
     return True, "Red->Green differential proof verified."
@@ -545,11 +743,12 @@ def run_red_to_green_proof(
     from riglock.tasks.state import compute_failure_fingerprint
 
     root = Path(repo).expanduser().resolve()
+    contract = _parse_runner_contract(test_cmd)
     base_rc = 0
     base_out = ""
     head_rc = 1
     fingerprint = ""
-    missing_target: str | None = None
+    missing_reason: str | None = None
     with tempfile.TemporaryDirectory(prefix="riglock_r2g_") as tmp_dir:
         base_wt = Path(tmp_dir) / "base"
         head_wt = Path(tmp_dir) / "head"
@@ -562,7 +761,7 @@ def run_red_to_green_proof(
                     [{"name": "red_to_green", "exit_code": base_rc, "tail": tail}]
                 )
             _run_git(root, "worktree", "add", "--detach", str(head_wt), head_sha)
-            missing_target = _find_missing_base_target(base_wt, head_wt, test_cmd)
+            missing_reason = _find_missing_base_reason(base_wt, head_wt, contract)
             head_rc, _head_out = _run_test_cmd(head_wt, test_cmd, timeout=timeout, allow_env=allow_env)
         finally:
             _run_git(root, "worktree", "remove", "--force", str(base_wt), check=False)
@@ -572,8 +771,8 @@ def run_red_to_green_proof(
         base_rc,
         head_rc,
         base_out=base_out,
-        test_cmd=test_cmd,
-        missing_target=missing_target,
+        contract=contract,
+        missing_reason=missing_reason,
     )
     return {
         "verified": verified,
