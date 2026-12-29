@@ -475,6 +475,7 @@ def resolve_wizard_defaults(
         "cost_profile": selected_cost_profile,
         "providers": selected_providers,
         "reconfigure": reconfigure,
+        "auto_update": _auto_update_enabled(),
     }
 
 
@@ -625,6 +626,42 @@ def apply_configuration(
         "hook": hook_res,
         "exclude": exclude_res,
     }
+
+
+def _auto_update_enabled() -> bool:
+    from riglock.updater import get_config
+
+    try:
+        return bool(get_config()["auto_update"])
+    except (OSError, ValueError, UnicodeDecodeError):
+        return False
+
+
+def _auto_update_status_line() -> str:
+    if _auto_update_enabled():
+        return "Auto-update is ON (minor/patch only). Disable: riglock config set auto_update false"
+    return "Auto-update is OFF by default (enable with: riglock config set auto_update true)"
+
+
+def _prompt_auto_update_preference(ui: WizardUI) -> None:
+    from riglock.updater import set_config
+
+    auto_upd_choice, went_back = ui.select_one(
+        "Automatic updates for future CLI runs:",
+        [
+            ("on", "Enable auto-update (minor/patch only; opt out anytime via 'riglock config set auto_update false')"),
+            ("off", "Disable auto-update (keep update reminders only)"),
+        ],
+        0 if _auto_update_enabled() else 1,
+    )
+    if went_back:
+        return
+    enabled = auto_upd_choice == "on"
+    value = "true" if enabled else "false"
+    try:
+        set_config("auto_update", enabled)
+    except OSError as exc:
+        ui.warn(f"Could not save auto_update={value}: {exc} (run 'riglock config set auto_update {value}' manually).")
 
 
 def run_wizard(
@@ -848,17 +885,7 @@ def run_wizard(
                 manifest_path=manifest_arg,
             )
             if interactive and not reconfigure and not dry_run and not os.environ.get("CI"):
-                from riglock.updater import get_config, set_config
-
-                auto_upd_choice, _ = ui.select_one(
-                    "Automatic updates for future CLI runs:",
-                    [
-                        ("on", "Enable auto-update (recommended; opt out anytime via 'riglock config set auto_update false')"),
-                        ("off", "Disable auto-update (keep update reminders only)"),
-                    ],
-                    0 if get_config()["auto_update"] else 1,
-                )
-                set_config("auto_update", auto_upd_choice == "on")
+                _prompt_auto_update_preference(ui)
 
             if not json_output:
                 glyphs = {"ok": ("✓", ui.p.green), "warn": ("●", ui.p.yellow)}
@@ -876,7 +903,7 @@ def run_wizard(
                     ("riglock reconfigure", "Re-run this wizard to update providers or host"),
                 ])
             if not json_output and not interactive and not dry_run:
-                ui.info("Auto-update is ON (minor/patch only). Disable: riglock config set auto_update false")
+                ui.info(_auto_update_status_line())
             step = 6
 
     return {
