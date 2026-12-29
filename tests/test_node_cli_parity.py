@@ -3,19 +3,26 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
+from riglock import dispatch
 from riglock.cli import build_parser
+from riglock.detect import API_KEY_ENV_VARS, DETECTED_API_KEYS_ENV
+from riglock.policy.authorization import verify_authorization_ticket
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 NODE_INDEX_TS = REPO_ROOT / "src" / "index.ts"
 BIN_RIGLOCK_JS = REPO_ROOT / "bin" / "riglock.js"
 DIST_INDEX_JS = REPO_ROOT / "dist" / "index.js"
+DIST_PYTHON_JS = REPO_ROOT / "dist" / "python.js"
 
 # Internal Python-only subcommands invoked programmatically by src/wizard.ts.
 INTENTIONAL_NODE_EXCLUSIONS = frozenset({"defaults", "apply"})
@@ -43,7 +50,55 @@ def _extract_ts_set(source: str, const_name: str) -> set[str]:
     return set(re.findall(r'"([a-z0-9-]+)"', match.group(1)))
 
 
+def _init_temp_git_repo(repo: Path) -> None:
+    def _git(*args: str) -> None:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(repo),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise AssertionError(f"git {' '.join(args)} failed: {proc.stderr}")
+
+    _git("init")
+    _git("config", "user.email", "riglock-test@example.com")
+    _git("config", "user.name", "RigLock Test")
+    (repo / "src").mkdir(parents=True, exist_ok=True)
+    (repo / "src" / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _git("add", "src/app.py")
+    _git("commit", "-m", "initial")
+
+
+def _clean_detect_env() -> dict[str, str]:
+    strip = {name.upper() for name in (*API_KEY_ENV_VARS, DETECTED_API_KEYS_ENV)}
+    return {k: v for k, v in os.environ.items() if k.upper() not in strip}
+
+
+def _run_detect_json(cmd: list[str], env: dict[str, str]) -> tuple[subprocess.CompletedProcess[str], dict[str, object]]:
+    proc = subprocess.run(
+        cmd,
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise AssertionError(f"{cmd} failed ({proc.returncode}): {proc.stderr}")
+    return proc, json.loads(proc.stdout)
+
+
 class TestNodeCliParity(unittest.TestCase):
+    def _require_node_dist(self) -> str:
+        node_bin = shutil.which("node")
+        if not node_bin or not DIST_INDEX_JS.is_file():
+            self.skipTest("Node or dist/index.js not built")
+        return node_bin
+
     def test_node_cli_covers_all_python_subcommands(self) -> None:
         source = NODE_INDEX_TS.read_text(encoding="utf-8")
         terminal = _extract_ts_set(source, "TERMINAL_COMMANDS")
@@ -74,9 +129,7 @@ class TestNodeCliParity(unittest.TestCase):
         )
 
     def test_node_cli_v050_subcommands_execute(self) -> None:
-        node_bin = shutil.which("node")
-        if not node_bin or not DIST_INDEX_JS.is_file():
-            return
+        node_bin = self._require_node_dist()
 
         pack_proc = subprocess.run(
             [node_bin, str(BIN_RIGLOCK_JS), "pack", "list"],
@@ -104,6 +157,101 @@ class TestNodeCliParity(unittest.TestCase):
                 first_line.startswith(f"usage: riglock {cmd}"),
                 f"Unexpected {cmd} --help header: {first_line!r}",
             )
+
+    def test_node_cli_policy_authorize_preserves_hmac_key_file(self) -> None:
+        node_bin = self._require_node_dist()
+        with tempfile.TemporaryDirectory() as repo_tmp, tempfile.TemporaryDirectory() as key_tmp:
+            repo = Path(repo_tmp)
+            _init_temp_git_repo(repo)
+            custom_key = Path(key_tmp) / "custom_hmac.key"
+            other_key = Path(key_tmp) / "other_hmac.key"
+            dispatch.ensure_hmac_key(custom_key)
+            dispatch.ensure_hmac_key(other_key)
+
+            env = dict(os.environ)
+            env["RIGLOCK_HMAC_KEY_FILE"] = str(custom_key)
+            proc = subprocess.run(
+                [
+                    node_bin,
+                    str(BIN_RIGLOCK_JS),
+                    "policy",
+                    "authorize",
+                    "--edit",
+                    "--paths",
+                    "src/app.py",
+                    "--repo",
+                    str(repo),
+                    "--json",
+                ],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"policy authorize failed: {proc.stderr}\n{proc.stdout}")
+
+            ok, reason = verify_authorization_ticket(
+                repo, ["src/app.py"], scope="policy_edit", key_file=custom_key, consume=False
+            )
+            self.assertTrue(ok, f"Ticket failed verification against RIGLOCK_HMAC_KEY_FILE: {reason}")
+            wrong_ok, _ = verify_authorization_ticket(
+                repo, ["src/app.py"], scope="policy_edit", key_file=other_key, consume=False
+            )
+            self.assertFalse(wrong_ok, "Ticket should not verify against an unrelated HMAC key")
+
+    def test_node_cli_detect_api_key_presence_without_secret_leak(self) -> None:
+        node_bin = self._require_node_dist()
+        node_cmd = [node_bin, str(BIN_RIGLOCK_JS), "detect", "--json"]
+        py_cmd = [sys.executable, "-B", "-m", "riglock", "detect", "--json"]
+        base_env = _clean_detect_env()
+
+        _, unset_node_data = _run_detect_json(node_cmd, base_env)
+        _, unset_py_data = _run_detect_json(py_cmd, base_env)
+        self.assertEqual(unset_node_data["api_keys"], unset_py_data["api_keys"])
+        self.assertEqual(unset_node_data["inferred_providers"], unset_py_data["inferred_providers"])
+        unset_keys = unset_node_data["api_keys"]
+        assert isinstance(unset_keys, dict)
+        self.assertFalse(unset_keys["OPENAI_API_KEY"])
+
+        secret_value = "sk-riglock-test-secret-do-not-leak-98765"
+        set_env = {**base_env, "OPENAI_API_KEY": secret_value}
+        set_node_proc, set_node_data = _run_detect_json(node_cmd, set_env)
+        _, set_py_data = _run_detect_json(py_cmd, set_env)
+        self.assertNotIn(secret_value, set_node_proc.stdout)
+        self.assertNotIn(secret_value, set_node_proc.stderr)
+        self.assertEqual(set_node_data["api_keys"], set_py_data["api_keys"])
+        self.assertEqual(set_node_data["inferred_providers"], set_py_data["inferred_providers"])
+        set_keys = set_node_data["api_keys"]
+        set_providers = set_node_data["inferred_providers"]
+        assert isinstance(set_keys, dict) and isinstance(set_providers, list)
+        self.assertTrue(set_keys["OPENAI_API_KEY"])
+        self.assertIn("openai", set_providers)
+
+        env_probe = subprocess.run(
+            [
+                node_bin,
+                "--input-type=module",
+                "-e",
+                (
+                    f"import {{ buildPythonEnv }} from {json.dumps(DIST_PYTHON_JS.as_uri())};"
+                    "const out = buildPythonEnv(process.env, { includeDetectApiKeys: true });"
+                    "console.log(JSON.stringify(out));"
+                ),
+            ],
+            cwd=str(REPO_ROOT),
+            env=set_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(env_probe.returncode, 0, env_probe.stderr)
+        self.assertNotIn(secret_value, env_probe.stdout)
+        probed_env = json.loads(env_probe.stdout)
+        self.assertNotIn("OPENAI_API_KEY", probed_env)
+        self.assertEqual(probed_env.get(DETECTED_API_KEYS_ENV), "OPENAI_API_KEY")
 
 
 if __name__ == "__main__":

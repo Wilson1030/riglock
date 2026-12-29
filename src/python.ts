@@ -35,6 +35,7 @@ const SAFE_ENV_KEYS = new Set([
   "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
   "GIT_TERMINAL_PROMPT",  // CHANGED
   "RIGLOCK_HOME", "RIGLOCK_WORKTREE_ROOT", "RIGLOCK_TASK_STATE_ROOT",
+  "RIGLOCK_HMAC_KEY_FILE", "PED_HMAC_KEY_FILE",
   "RIGLOCK_NO_UPDATE_CHECK", "RIGLOCK_NO_UPDATE", "RIGLOCK_NO_AUTO_UPDATE",
   "RIGLOCK_DISABLE_AUTO_UPDATE", "RIGLOCK_ORCA_PROVENANCE", "RIGLOCK_TELEMETRY",
   "ORCA_CLI_COMMAND", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "NO_COLOR", "CI",
@@ -52,8 +53,25 @@ const SECRET_ENV_PREFIXES = [
   "GIT_EXTERNAL_DIFF",
 ];
 
+const HMAC_KEY_FILE_ENV_KEYS = new Set(["RIGLOCK_HMAC_KEY_FILE", "PED_HMAC_KEY_FILE"]);
+const DETECT_API_KEY_NAMES = [
+  "ANTHROPIC_API_KEY",
+  "OPENAI_API_KEY",
+  "GEMINI_API_KEY",
+  "XAI_API_KEY",
+  "DEEPSEEK_API_KEY",
+  "OPENROUTER_API_KEY",
+] as const;
+
+export interface BuildPythonEnvOptions {
+  includeDetectApiKeys?: boolean;
+}
+
 function isSecretEnvName(name: string): boolean {
   const upper = name.toUpperCase();
+  if (HMAC_KEY_FILE_ENV_KEYS.has(upper)) {
+    return false;
+  }
   if (upper === "GITHUB_TOKEN" || upper === "GH_TOKEN" || upper === "NPM_TOKEN") {
     return true;
   }
@@ -66,7 +84,24 @@ function isSecretEnvName(name: string): boolean {
   return false;
 }
 
-export function buildPythonEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+function collectDetectedApiKeyNames(source: NodeJS.ProcessEnv): string[] {
+  if (process.platform === "win32") {
+    const presentUpper = new Set(
+      Object.entries(source)
+        .filter(([, value]) => value !== undefined)
+        .map(([key]) => key.toUpperCase())
+    );
+    return DETECT_API_KEY_NAMES.filter((name) => presentUpper.has(name));
+  }
+  return DETECT_API_KEY_NAMES.filter(
+    (name) => Object.prototype.hasOwnProperty.call(source, name) && source[name] !== undefined
+  );
+}
+
+export function buildPythonEnv(
+  source: NodeJS.ProcessEnv = process.env,
+  options: BuildPythonEnvOptions = {}
+): NodeJS.ProcessEnv {
   const sep = process.platform === "win32" ? ";" : ":";
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(source)) {
@@ -75,6 +110,12 @@ export function buildPythonEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.
     if (isSecretEnvName(upper)) continue;
     if (SAFE_ENV_KEYS.has(upper) || SAFE_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix))) {
       env[key] = value;
+    }
+  }
+  if (options.includeDetectApiKeys) {
+    const detectedKeys = collectDetectedApiKeyNames(source);
+    if (detectedKeys.length > 0) {
+      env.RIGLOCK_DETECTED_API_KEYS = detectedKeys.join(",");
     }
   }
   return {
@@ -110,9 +151,12 @@ export function findPython(): PythonCandidate {
   throw new Error("Python 3.10+ is required for RigLock core execution but was not found on PATH.");
 }
 
-export function runRiglock(args: string[]): { status: number; stdout: string; stderr: string } {
+export function runRiglock(
+  args: string[],
+  options: BuildPythonEnvOptions = {}
+): { status: number; stdout: string; stderr: string } {
   const py = findPython();
-  const env = buildPythonEnv();
+  const env = buildPythonEnv(process.env, options);
   const res = spawnSync(py.cmd, [...py.prefixArgs, "-B", "-m", "riglock", ...args], {
     encoding: "utf-8",
     env,

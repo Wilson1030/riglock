@@ -10,7 +10,7 @@ const VALID_PRESETS: readonly PresetName[] = ["auto", "dual", "single", "gate-on
 const VALID_COST_PROFILES: readonly CostProfile[] = ["lean", "balanced", "full"];
 const VALID_HOSTS: readonly HostName[] = ["orca", "claude-code", "codex", "cursor", "grok", "gemini", "deepseek", "generic"];
 
-const TERMINAL_COMMANDS = new Set(["models", "doctor", "mcp"]);
+const TERMINAL_COMMANDS = new Set(["models", "doctor", "mcp", "hotspots"]);
 // Internal Python-only helpers invoked directly by wizard.ts: defaults, apply.
 const PYTHON_FORWARD_COMMANDS = new Set([
   "audit-check",
@@ -22,7 +22,6 @@ const PYTHON_FORWARD_COMMANDS = new Set([
   "confirm",
   "demo",
   "detect",
-  "hotspots",
   "invariant",
   "pack",
   "policy",
@@ -112,7 +111,9 @@ function validateChoice<T extends string>(
 }
 
 function forwardToPython(args: string[]): number {
-  const { status, stdout, stderr } = runRiglock(args);
+  const { status, stdout, stderr } = runRiglock(args, {
+    includeDetectApiKeys: args[0] === "detect",
+  });
   process.stdout.write(stdout);
   process.stderr.write(stderr);
   return status;
