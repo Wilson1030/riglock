@@ -390,11 +390,13 @@ _INFRA_FAILURE_EXIT_CODES: frozenset[int] = frozenset({124, 127})
 _PYTHON_VALUE_FLAGS: frozenset[str] = frozenset({"-W", "-X", "--check-hash-based-pycs"})
 _PYTEST_VALUE_FLAGS: frozenset[str] = frozenset({
     "-k", "-m", "-c", "-o", "-p", "-W", "-n",
+    "--capture", "--import-mode", "--assert", "--pythonwarnings", "--doctest-glob",
     "--maxfail", "--rootdir", "--confcutdir", "--basetemp", "--junitxml", "--junit-prefix",
-    "--log-level", "--log-format", "--log-date-format", "--log-cli-level", "--log-file",
-    "--ignore", "--ignore-glob", "--deselect", "--override-ini", "--tb", "--show-capture",
-    "--color", "--durations", "--durations-min", "--dist", "--tx",
-    "--cov", "--cov-report", "--cov-config", "--html", "--timeout",
+    "--log-level", "--log-format", "--log-date-format", "--log-cli-level", "--log-cli-format",
+    "--log-cli-date-format", "--log-file", "--log-file-level", "--log-file-format",
+    "--log-file-date-format", "--ignore", "--ignore-glob", "--deselect", "--override-ini",
+    "--tb", "--show-capture", "--color", "--durations", "--durations-min", "--dist", "--tx",
+    "--cov", "--cov-report", "--cov-config", "--html", "--timeout", "--verbosity",
 })
 _UNITTEST_VALUE_FLAGS: frozenset[str] = frozenset({
     "-k", "-s", "--start-directory", "-t", "--top-level-directory", "-p", "--pattern",
@@ -409,6 +411,7 @@ _SHELL_NAMES: frozenset[str] = frozenset({"cmd", "sh", "bash", "zsh", "dash", "p
 _SHELL_CMD_FLAGS: frozenset[str] = frozenset({"/c", "/k", "-c", "-f", "-file"})
 _UNITTEST_RAN_RE = re.compile(r"(?m)^Ran\s+(\d+)\s+tests?\s+in\b")
 _UNITTEST_FAILED_TEST_RE = re.compile(r"unittest\.loader\._FailedTest")
+_UNITTEST_SUMMARY_RE = re.compile(r"(?m)^FAILED\s*\(([^)]+)\)")
 _PYTEST_EMPTY_RE = re.compile(r"(?im)^(?:=+\s*(?:no tests ran|.*collected 0 items)|collected 0 items\b)")
 _PYTHON_CANNOT_OPEN_RE = re.compile(r"(?im)^[^\n]*:\s*can't open file\s+'")
 _PYTHON_NO_MODULE_RE = re.compile(r"(?im)^[^\n]*:\s*No module named\s+")
@@ -657,6 +660,20 @@ def _pytest_base_error(base_rc: int, base_out: str) -> str | None:
     return None
 
 
+def _unittest_failed_counts(base_out: str) -> tuple[int, int]:
+    """Return (failures, errors) parsed from unittest FAILED (...) summary lines."""
+    failures = 0
+    errors = 0
+    for body in _UNITTEST_SUMMARY_RE.findall(base_out):
+        f_match = re.search(r"failures=(\d+)", body)
+        e_match = re.search(r"errors=(\d+)", body)
+        if f_match:
+            failures += int(f_match.group(1))
+        if e_match:
+            errors += int(e_match.group(1))
+    return failures, errors
+
+
 def _unittest_base_error(base_out: str) -> str | None:
     ran_matches = _UNITTEST_RAN_RE.findall(base_out)
     ran_count = sum(int(m) for m in ran_matches)
@@ -665,6 +682,10 @@ def _unittest_base_error(base_out: str) -> str | None:
         return "unittest ran 0 tests on base_sha (loader/import/syntax failure before test execution)."
     if ran_count <= loader_failures:
         return "unittest failed during test loading on base_sha (unittest.loader._FailedTest)."
+    if loader_failures > 0:
+        failures, errors = _unittest_failed_counts(base_out)
+        if failures == 0 and errors <= loader_failures:
+            return "unittest only failed during test loading on base_sha (no executed test failed)."
     return None
 
 

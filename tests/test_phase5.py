@@ -993,6 +993,47 @@ class TestPhase5MCPServer(unittest.TestCase):
         self.assertEqual(proof["red_to_green"]["head_exit_code"], 0)
         self.assertNotIn("proof_error", ver_data)
 
+    def test_unittest_rejects_passing_test_plus_loader_failed_test(self) -> None:
+        base_out = (
+            ".E\n"
+            "======================================================================\n"
+            "ERROR: test_broken (unittest.loader._FailedTest.test_broken)\n"
+            "----------------------------------------------------------------------\n"
+            "ImportError: Failed to import test module: test_broken\n"
+            "----------------------------------------------------------------------\n"
+            "Ran 2 tests in 0.001s\n\n"
+            "FAILED (errors=1)\n"
+        )
+        with mock.patch(
+            "riglock.tasks.proof._run_test_cmd",
+            side_effect=[(1, base_out), (0, "Ran 2 tests in 0.001s\n\nOK\n")],
+        ):
+            r2g = run_red_to_green_proof(
+                self.repo, "HEAD~1", "HEAD", f'"{sys.executable}" -B -m unittest discover -s tests'
+            )
+        self.assertFalse(r2g["verified"], r2g)
+        self.assertIn("test loading", r2g["reason"])
+
+    def test_pytest_capture_option_value_not_treated_as_missing_target(self) -> None:
+        server = self._acquire_and_commit(
+            "mcp-pytest-capture",
+            ["sys"],
+            {"sys": "placeholder\n"},
+            "chore: add head-only file named sys",
+        )
+        with mock.patch(
+            "riglock.tasks.proof._run_test_cmd",
+            side_effect=[(1, "1 failed in 0.05s"), (0, "1 passed in 0.05s")],
+        ):
+            result, ver_data = self._call_verify_change(
+                server, "mcp-pytest-capture", "pytest --capture sys tests/test_core.py"
+            )
+        self.assertFalse(result["isError"], ver_data)
+        self.assertEqual(ver_data["status"], "ok")
+        proof = ver_data["proof"]
+        assert isinstance(proof, dict)
+        self.assertTrue(proof["red_to_green"]["verified"])
+
     def test_python_cli_mcp_handles_non_ascii_utf8_stdin(self) -> None:
         goal_text = "中文目标：添加辅助函数 🚀"
         payload = (
