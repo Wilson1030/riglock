@@ -386,14 +386,97 @@ def _run_test_cmd(cwd: Path, test_cmd: str | Sequence[str], *, timeout: float, a
 
 
 _INFRA_FAILURE_EXIT_CODES: frozenset[int] = frozenset({124, 127})
+_PYTEST_NON_TEST_EXIT_CODES: frozenset[int] = frozenset({4, 5})
+_INLINE_CODE_FLAGS: frozenset[str] = frozenset({"-c", "-e", "-m"})
+_NON_TEST_BASE_OUTPUT_MARKERS: tuple[str, ...] = (
+    "can't open file",
+    "no such file or directory",
+    "is not recognized as an internal or external command",
+    "command not found",
+    "cannot find the file",
+    "cannot find the path",
+    "the system cannot find the",
+    "file not found",
+    "file or directory not found",
+    "invalid command syntax:",
+    "empty test command",
+    "ran 0 tests",
+    "collected 0 items",
+    "no tests ran",
+    "no tests were collected",
+)
 
 
-def _classify_red_to_green_result(base_rc: int, head_rc: int) -> tuple[bool, str]:
-    """Classify Red->Green exit codes, rejecting base-side harness infra failures."""
+def _iter_path_candidates(argv: Sequence[str]) -> list[str]:
+    """Extract repo-relative path-like arguments from parsed test_cmd argv."""
+    candidates: list[str] = []
+    skip_next = False
+    for tok in argv[1:]:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in _INLINE_CODE_FLAGS:
+            skip_next = True
+            continue
+        if not tok.startswith(("-", "/")):
+            candidates.append(tok.split("::", 1)[0])
+    return candidates
+
+
+def _is_head_only_path(base_wt: Path, head_wt: Path, cand: str) -> bool:
+    if not cand or Path(cand).is_absolute():
+        return False
+    return (head_wt / cand).exists() and not (base_wt / cand).exists()
+
+
+def _find_missing_base_target(base_wt: Path, head_wt: Path, test_cmd: str) -> str | None:
+    """Return a repo-relative script/test path present in head_wt but missing in base_wt."""
+    from riglock.tasks.state import parse_command_argv
+
+    try:
+        argv = parse_command_argv(test_cmd)
+    except ValueError:
+        return None
+    for cand in _iter_path_candidates(argv):
+        if _is_head_only_path(base_wt, head_wt, cand):
+            return cand
+    return None
+
+
+def _non_test_base_reason(
+    base_rc: int,
+    base_out: str,
+    test_cmd: str,
+    missing_target: str | None,
+) -> str | None:
+    """Return a rejection reason if base_sha did not execute an actual failing test."""
     if base_rc in _INFRA_FAILURE_EXIT_CODES:
-        return False, f"Test command hit infrastructure failure on base_sha (exit_code={base_rc})."
+        return f"Test command hit infrastructure failure on base_sha (exit_code={base_rc})."
+    if missing_target is not None:
+        return f"Test target '{missing_target}' does not exist on base_sha (no test executed)."
+    lower_out = base_out.lower()
+    if base_rc in _PYTEST_NON_TEST_EXIT_CODES and "pytest" in f"{test_cmd} {base_out}".lower():
+        return f"Test runner collected no tests or failed usage on base_sha (exit_code={base_rc})."
+    for marker in _NON_TEST_BASE_OUTPUT_MARKERS:
+        if marker in lower_out:
+            return f"Test command did not execute a test on base_sha ({marker})."
+    return None
+
+
+def _classify_red_to_green_result(
+    base_rc: int,
+    head_rc: int,
+    *,
+    base_out: str = "",
+    test_cmd: str = "",
+    missing_target: str | None = None,
+) -> tuple[bool, str]:
+    """Classify Red->Green exit codes, rejecting infra/missing-script/uncollected base runs."""
     if base_rc == 0:
         return False, "Test command already passed on base_sha (no red failure reproduced)."
+    non_test_reason = _non_test_base_reason(base_rc, base_out, test_cmd, missing_target)
+    if non_test_reason is not None:
+        return False, non_test_reason
     if head_rc != 0:
         return False, f"Test command failed on head_sha (exit_code={head_rc})."
     return True, "Red->Green differential proof verified."
@@ -413,8 +496,10 @@ def run_red_to_green_proof(
 
     root = Path(repo).expanduser().resolve()
     base_rc = 0
+    base_out = ""
     head_rc = 1
     fingerprint = ""
+    missing_target: str | None = None
     with tempfile.TemporaryDirectory(prefix="riglock_r2g_") as tmp_dir:
         base_wt = Path(tmp_dir) / "base"
         head_wt = Path(tmp_dir) / "head"
@@ -427,12 +512,19 @@ def run_red_to_green_proof(
                     [{"name": "red_to_green", "exit_code": base_rc, "tail": tail}]
                 )
             _run_git(root, "worktree", "add", "--detach", str(head_wt), head_sha)
+            missing_target = _find_missing_base_target(base_wt, head_wt, test_cmd)
             head_rc, _head_out = _run_test_cmd(head_wt, test_cmd, timeout=timeout, allow_env=allow_env)
         finally:
             _run_git(root, "worktree", "remove", "--force", str(base_wt), check=False)
             _run_git(root, "worktree", "remove", "--force", str(head_wt), check=False)
 
-    verified, reason = _classify_red_to_green_result(base_rc, head_rc)
+    verified, reason = _classify_red_to_green_result(
+        base_rc,
+        head_rc,
+        base_out=base_out,
+        test_cmd=test_cmd,
+        missing_target=missing_target,
+    )
     return {
         "verified": verified,
         "base_exit_code": base_rc,

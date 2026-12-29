@@ -436,7 +436,7 @@ class TestPhase5MCPServer(unittest.TestCase):
             state_root=self.state_root,
             hmac_key_file=self.key_file,
         )
-        for bad_cmd in (False, 123, "", "   "):
+        for bad_cmd in (None, False, 123, "", "   "):
             ver = server.handle_request({
                 "jsonrpc": "2.0",
                 "id": 2,
@@ -513,6 +513,136 @@ class TestPhase5MCPServer(unittest.TestCase):
             self.assertEqual(r2g["base_exit_code"], infra_rc)
             self.assertEqual(r2g["head_exit_code"], 0)
             self.assertEqual(ver_data["proof_error"], r2g["reason"])
+
+    def test_verify_change_rejects_head_only_runner_script(self) -> None:
+        server = RigLockMCPServer(
+            self.repo,
+            state_root=self.state_root,
+            hmac_key_file=self.key_file,
+        )
+        acq = server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "acquire_scope",
+                "arguments": {
+                    "task_id": "mcp-head-only-runner",
+                    "paths": ["runner.py"],
+                    "risk": "fast",
+                    "provider": "openai",
+                    "author_dispatch_id": "d-author",
+                    "offline": True,
+                },
+            },
+        })
+        assert acq is not None
+        self.assertFalse(acq["result"]["isError"], acq["result"]["content"][0]["text"])
+        worktree = Path(json.loads(acq["result"]["content"][0]["text"])["worktree"])
+        (worktree / "runner.py").write_text("pass\n", encoding="utf-8")
+        _git(worktree, "add", "runner.py")
+        _git(worktree, "commit", "--no-gpg-sign", "-m", "chore: add head-only runner")
+
+        test_cmd = f'"{sys.executable}" -B runner.py'
+        ver = server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "verify_change",
+                "arguments": {"task_id": "mcp-head-only-runner", "test_cmd": test_cmd, "timeout": 60},
+            },
+        })
+        assert ver is not None
+        ver_data = json.loads(ver["result"]["content"][0]["text"])
+        self.assertTrue(ver["result"]["isError"], ver_data)
+        self.assertEqual(ver_data["status"], "fail")
+        self.assertEqual(ver_data["gate"]["status"], "ok")
+        r2g = ver_data["proof"]["red_to_green"]
+        self.assertFalse(r2g["verified"])
+        self.assertEqual(r2g["head_exit_code"], 0)
+        self.assertEqual(ver_data["proof_error"], r2g["reason"])
+
+    def test_verify_change_rejects_windows_missing_command_exit_one(self) -> None:
+        server = self._prepare_mcp_task_with_mul("mcp-win-missing-cmd")
+        with mock.patch(
+            "riglock.tasks.proof._run_test_cmd",
+            side_effect=[(1, "'run_check.cmd' is not recognized as an internal or external command"), (0, "ok")],
+        ):
+            ver = server.handle_request({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "verify_change",
+                    "arguments": {"task_id": "mcp-win-missing-cmd", "test_cmd": "cmd.exe /c run_check.cmd", "timeout": 60},
+                },
+            })
+        assert ver is not None
+        ver_data = json.loads(ver["result"]["content"][0]["text"])
+        self.assertTrue(ver["result"]["isError"], ver_data)
+        self.assertEqual(ver_data["status"], "fail")
+        self.assertEqual(ver_data["gate"]["status"], "ok")
+        r2g = ver_data["proof"]["red_to_green"]
+        self.assertFalse(r2g["verified"])
+        self.assertEqual(r2g["base_exit_code"], 1)
+        self.assertEqual(r2g["head_exit_code"], 0)
+        self.assertEqual(ver_data["proof_error"], r2g["reason"])
+
+    def test_verify_change_genuine_red_to_green_control(self) -> None:
+        (self.repo / "src" / "buggy.py").write_text("def double(x: int) -> int:\n    return x + 1\n", encoding="utf-8")
+        (self.repo / "runner.py").write_text("from src.buggy import double\nassert double(3) == 6\n", encoding="utf-8")
+        _git(self.repo, "add", "src/buggy.py", "runner.py")
+        _git(self.repo, "commit", "--no-gpg-sign", "-m", "chore: add buggy module and runner")
+
+        server = RigLockMCPServer(
+            self.repo,
+            state_root=self.state_root,
+            hmac_key_file=self.key_file,
+        )
+        acq = server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "acquire_scope",
+                "arguments": {
+                    "task_id": "mcp-genuine-r2g",
+                    "paths": ["src/buggy.py"],
+                    "risk": "fast",
+                    "provider": "openai",
+                    "author_dispatch_id": "d-author",
+                    "offline": True,
+                },
+            },
+        })
+        assert acq is not None
+        self.assertFalse(acq["result"]["isError"], acq["result"]["content"][0]["text"])
+        worktree = Path(json.loads(acq["result"]["content"][0]["text"])["worktree"])
+        (worktree / "src" / "buggy.py").write_text("def double(x: int) -> int:\n    return x * 2\n", encoding="utf-8")
+        _git(worktree, "add", "src/buggy.py")
+        _git(worktree, "commit", "--no-gpg-sign", "-m", "fix: double returns x * 2")
+
+        test_cmd = f'"{sys.executable}" -B runner.py'
+        ver = server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "verify_change",
+                "arguments": {"task_id": "mcp-genuine-r2g", "test_cmd": test_cmd, "timeout": 60},
+            },
+        })
+        assert ver is not None
+        ver_data = json.loads(ver["result"]["content"][0]["text"])
+        self.assertFalse(ver["result"]["isError"], ver_data)
+        self.assertEqual(ver_data["status"], "ok")
+        self.assertEqual(ver_data["gate"]["status"], "ok")
+        r2g = ver_data["proof"]["red_to_green"]
+        self.assertTrue(r2g["verified"])
+        self.assertEqual(r2g["base_exit_code"], 1)
+        self.assertEqual(r2g["head_exit_code"], 0)
+        self.assertNotIn("proof_error", ver_data)
 
     def test_python_cli_mcp_handles_non_ascii_utf8_stdin(self) -> None:
         goal_text = "中文目标：添加辅助函数 🚀"

@@ -159,7 +159,7 @@ def _parse_timeout(args: dict[str, Any]) -> float:
 
 def _parse_test_cmd(args: dict[str, Any]) -> tuple[str | None, str | None]:
     """Validate optional test_cmd; return (cmd, error_message)."""
-    if "test_cmd" not in args or args["test_cmd"] is None:
+    if "test_cmd" not in args:
         return None, None
     raw = args["test_cmd"]
     if not isinstance(raw, str) or not raw.strip():
