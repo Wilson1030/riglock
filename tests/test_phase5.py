@@ -644,6 +644,119 @@ class TestPhase5MCPServer(unittest.TestCase):
         self.assertEqual(r2g["head_exit_code"], 0)
         self.assertNotIn("proof_error", ver_data)
 
+    def test_verify_change_allows_assertion_containing_file_not_found(self) -> None:
+        (self.repo / "src" / "cfg.py").write_text("def load_cfg() -> str:\n    return 'missing'\n", encoding="utf-8")
+        (self.repo / "test_cfg_runner.py").write_text(
+            "from src.cfg import load_cfg\nassert load_cfg() == 'ok', 'file not found: config/settings.json'\n",
+            encoding="utf-8",
+        )
+        _git(self.repo, "add", "src/cfg.py", "test_cfg_runner.py")
+        _git(self.repo, "commit", "--no-gpg-sign", "-m", "chore: add cfg and runner")
+
+        server = RigLockMCPServer(
+            self.repo,
+            state_root=self.state_root,
+            hmac_key_file=self.key_file,
+        )
+        acq = server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "acquire_scope",
+                "arguments": {
+                    "task_id": "mcp-assert-fnf",
+                    "paths": ["src/cfg.py"],
+                    "risk": "fast",
+                    "provider": "openai",
+                    "author_dispatch_id": "d-author",
+                    "offline": True,
+                },
+            },
+        })
+        assert acq is not None
+        self.assertFalse(acq["result"]["isError"], acq["result"]["content"][0]["text"])
+        worktree = Path(json.loads(acq["result"]["content"][0]["text"])["worktree"])
+        (worktree / "src" / "cfg.py").write_text("def load_cfg() -> str:\n    return 'ok'\n", encoding="utf-8")
+        _git(worktree, "add", "src/cfg.py")
+        _git(worktree, "commit", "--no-gpg-sign", "-m", "fix: load_cfg returns ok")
+
+        test_cmd = f'"{sys.executable}" -B test_cfg_runner.py'
+        ver = server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "verify_change",
+                "arguments": {"task_id": "mcp-assert-fnf", "test_cmd": test_cmd, "timeout": 60},
+            },
+        })
+        assert ver is not None
+        ver_data = json.loads(ver["result"]["content"][0]["text"])
+        self.assertFalse(ver["result"]["isError"], ver_data)
+        self.assertEqual(ver_data["status"], "ok")
+        r2g = ver_data["proof"]["red_to_green"]
+        self.assertTrue(r2g["verified"])
+        self.assertEqual(r2g["base_exit_code"], 1)
+        self.assertEqual(r2g["head_exit_code"], 0)
+        self.assertNotIn("proof_error", ver_data)
+
+    def test_verify_change_allows_existing_runner_with_head_only_arg(self) -> None:
+        (self.repo / "plain.py").write_text(
+            "import pathlib, sys\nassert pathlib.Path(sys.argv[1]).is_file(), 'expected target module'\n",
+            encoding="utf-8",
+        )
+        _git(self.repo, "add", "plain.py")
+        _git(self.repo, "commit", "--no-gpg-sign", "-m", "chore: add plain runner")
+
+        server = RigLockMCPServer(
+            self.repo,
+            state_root=self.state_root,
+            hmac_key_file=self.key_file,
+        )
+        acq = server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "acquire_scope",
+                "arguments": {
+                    "task_id": "mcp-plain-arg",
+                    "paths": ["src/new_module.py"],
+                    "risk": "fast",
+                    "provider": "openai",
+                    "author_dispatch_id": "d-author",
+                    "offline": True,
+                },
+            },
+        })
+        assert acq is not None
+        self.assertFalse(acq["result"]["isError"], acq["result"]["content"][0]["text"])
+        worktree = Path(json.loads(acq["result"]["content"][0]["text"])["worktree"])
+        (worktree / "src" / "new_module.py").write_text("VALUE = 42\n", encoding="utf-8")
+        _git(worktree, "add", "src/new_module.py")
+        _git(worktree, "commit", "--no-gpg-sign", "-m", "feat: add new_module")
+
+        test_cmd = f'"{sys.executable}" -B plain.py src/new_module.py'
+        ver = server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "verify_change",
+                "arguments": {"task_id": "mcp-plain-arg", "test_cmd": test_cmd, "timeout": 60},
+            },
+        })
+        assert ver is not None
+        ver_data = json.loads(ver["result"]["content"][0]["text"])
+        self.assertFalse(ver["result"]["isError"], ver_data)
+        self.assertEqual(ver_data["status"], "ok")
+        r2g = ver_data["proof"]["red_to_green"]
+        self.assertTrue(r2g["verified"])
+        self.assertEqual(r2g["base_exit_code"], 1)
+        self.assertEqual(r2g["head_exit_code"], 0)
+        self.assertNotIn("proof_error", ver_data)
+
     def test_python_cli_mcp_handles_non_ascii_utf8_stdin(self) -> None:
         goal_text = "中文目标：添加辅助函数 🚀"
         payload = (

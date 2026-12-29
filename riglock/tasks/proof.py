@@ -387,17 +387,17 @@ def _run_test_cmd(cwd: Path, test_cmd: str | Sequence[str], *, timeout: float, a
 
 _INFRA_FAILURE_EXIT_CODES: frozenset[int] = frozenset({124, 127})
 _PYTEST_NON_TEST_EXIT_CODES: frozenset[int] = frozenset({4, 5})
-_INLINE_CODE_FLAGS: frozenset[str] = frozenset({"-c", "-e", "-m"})
+_PYTHON_VALUE_FLAGS: frozenset[str] = frozenset({"-W", "-X", "--check-hash-based-pycs"})
+_RUNNER_VALUE_FLAGS: frozenset[str] = frozenset({"-k", "-m", "-o", "-c", "-p", "-s", "-t", "--rootdir"})
+_SHELL_NAMES: frozenset[str] = frozenset({"cmd", "sh", "bash", "zsh", "dash", "pwsh", "powershell"})
+_SHELL_CMD_FLAGS: frozenset[str] = frozenset({"/c", "/k", "-c", "-f", "-file"})
 _NON_TEST_BASE_OUTPUT_MARKERS: tuple[str, ...] = (
     "can't open file",
-    "no such file or directory",
     "is not recognized as an internal or external command",
     "command not found",
-    "cannot find the file",
-    "cannot find the path",
-    "the system cannot find the",
-    "file not found",
-    "file or directory not found",
+    "the system cannot find the file specified",
+    "the system cannot find the path specified",
+    "error: file or directory not found:",
     "invalid command syntax:",
     "empty test command",
     "ran 0 tests",
@@ -407,20 +407,70 @@ _NON_TEST_BASE_OUTPUT_MARKERS: tuple[str, ...] = (
 )
 
 
-def _iter_path_candidates(argv: Sequence[str]) -> list[str]:
-    """Extract repo-relative path-like arguments from parsed test_cmd argv."""
-    candidates: list[str] = []
+def _runner_target_paths(tokens: Sequence[str]) -> list[str]:
+    """Extract positional test path targets for pytest/unittest invocations."""
+    targets: list[str] = []
     skip_next = False
-    for tok in argv[1:]:
+    for tok in tokens:
         if skip_next:
             skip_next = False
             continue
-        if tok in _INLINE_CODE_FLAGS:
+        if tok in _RUNNER_VALUE_FLAGS:
             skip_next = True
             continue
-        if not tok.startswith(("-", "/")):
-            candidates.append(tok.split("::", 1)[0])
-    return candidates
+        if not tok.startswith("-"):
+            targets.append(tok.split("::", 1)[0])
+    return targets
+
+
+def _python_target_paths(tokens: Sequence[str]) -> list[str]:
+    """Extract only the invoked script or unittest/pytest targets for a Python command."""
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "-c":
+            return []
+        if tok == "-m":
+            mod = tokens[idx + 1] if idx + 1 < len(tokens) else ""
+            return _runner_target_paths(tokens[idx + 2:]) if mod in {"pytest", "unittest"} else []
+        if tok in _PYTHON_VALUE_FLAGS:
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        return [tok.split("::", 1)[0]]
+    return []
+
+
+def _shell_target_paths(tokens: Sequence[str]) -> list[str]:
+    """Extract only the invoked script/command target for a shell wrapper."""
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok.lower() in _SHELL_CMD_FLAGS:
+            nxt = tokens[idx + 1] if idx + 1 < len(tokens) else ""
+            first = nxt.strip().split()[0] if nxt.strip() else ""
+            return [first] if first else []
+        if tok.startswith(("-", "/")):
+            idx += 1
+            continue
+        return [tok]
+    return []
+
+
+def _iter_path_candidates(argv: Sequence[str]) -> list[str]:
+    """Extract only the invoked script/test targets from parsed test_cmd argv."""
+    if not argv:
+        return []
+    stem = Path(argv[0]).stem.lower()
+    if stem.startswith("python") or stem in {"py", "pypy", "pypy3"}:
+        return _python_target_paths(argv[1:])
+    if stem in {"pytest", "py.test"}:
+        return _runner_target_paths(argv[1:])
+    if stem in _SHELL_NAMES:
+        return _shell_target_paths(argv[1:])
+    return [argv[0]]
 
 
 def _is_head_only_path(base_wt: Path, head_wt: Path, cand: str) -> bool:
