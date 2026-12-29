@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.1
+
+- Forward `pack`, `hotspots`, `policy`, and `detect` subcommands in the Node CLI wrapper (`src/index.ts`, `src/python.ts`, PR #33 by `@y0ungsavage`).
+- Stream `pack` and `hotspots` via inherited stdio to avoid `ENOBUFS` on large JSON reports.
+- Preserve `RIGLOCK_HMAC_KEY_FILE` / `PED_HMAC_KEY_FILE` overrides for `policy authorize` and secret-free API-key presence detection for `detect`.
+- Escape `%` in `pack --help` (`FP == 0%%`) so help output renders cleanly (`riglock/cli.py`).
+- Add Node CLI parity tests in `tests/test_node_cli_parity.py`.
+
 ## 0.5.0
 
 - Pre-Write Contract Capsule in `riglock/tasks/contract_capsule.py` for Oracle-Direct proof chains.

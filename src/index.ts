@@ -39,7 +39,7 @@ const PYTHON_FORWARD_COMMANDS = new Set([
 ]);
 
 function printHelp(): void {
-  console.log(`RigLock v0.5.0 — Platform-agnostic multi-model orchestration & 0-token Git guardrails
+  console.log(`RigLock v0.5.1 — Platform-agnostic multi-model orchestration & 0-token Git guardrails
 
 Usage:
   riglock [command] [options]
@@ -207,7 +207,7 @@ export async function main(argv: string[]): Promise<number> {
     return 0;
   }
   if (argv.includes("--version") || argv.includes("-v")) {
-    console.log("riglock 0.5.0");
+    console.log("riglock 0.5.1");
     if (process.stdout.isTTY) {
       try {
         const home = process.env.RIGLOCK_HOME?.trim() || join(homedir(), ".riglock");
