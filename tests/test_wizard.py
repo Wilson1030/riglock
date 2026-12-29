@@ -569,20 +569,21 @@ process.exitCode = await runNodeWizard({targetDir, host: 'generic', preset: 'gat
                     self.assertNotIn(forbidden, buf.getvalue())
                     self.assertIs(get_config()["auto_update"], enabled)
 
-                    if node_bin and dist_entry.is_file():
-                        proc = subprocess.run(
-                            [
-                                node_bin, str(REPO_ROOT / "bin" / "riglock.js"), "init", "--yes",
-                                "--preset", "gate-only", "--host", "generic",
-                                "--target-dir", str(target), "--no-color",
-                            ],
-                            cwd=str(REPO_ROOT), env=env, capture_output=True,
-                            encoding="utf-8", errors="replace", check=False,
-                        )
-                        self.assertEqual(proc.returncode, 0, proc.stderr)
-                        self.assertIn(expected, proc.stdout)
-                        self.assertNotIn(forbidden, proc.stdout)
-                        self.assertIs(get_config()["auto_update"], enabled)
+                    if not node_bin or not dist_entry.is_file():
+                        self.skipTest("Node or compiled CLI is unavailable")
+                    proc = subprocess.run(
+                        [
+                            node_bin, str(REPO_ROOT / "bin" / "riglock.js"), "init", "--yes",
+                            "--preset", "gate-only", "--host", "generic",
+                            "--target-dir", str(target), "--no-color",
+                        ],
+                        cwd=str(REPO_ROOT), env=env, capture_output=True,
+                        encoding="utf-8", errors="replace", check=False,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertIn(expected, proc.stdout)
+                    self.assertNotIn(forbidden, proc.stdout)
+                    self.assertIs(get_config()["auto_update"], enabled)
 
     def test_python_interactive_auto_update_persists_opt_in_and_opt_out(self) -> None:
         from riglock.updater import get_config, set_config
@@ -636,11 +637,11 @@ export function intro() {}
 export function note() {}
 export function outro() {}
 export function cancel() {}
-export const isCancel = () => false;
+export const isCancel = value => value === "__CANCEL__";
 export const text = async options => options.initialValue;
 export const select = async options => options.initialValue ?? options.options[0].value;
 export const multiselect = async options => options.initialValues;
-export const log = { info() {}, warn() {}, success() {} };
+export const log = { info() {}, warn(msg) { console.error("WARN:" + String(msg)); }, success() {} };
 export const spinner = () => ({start() {}, stop() {}});
 export const confirm = async options => {
   if (String(options.message).includes("automatic updates")) {
@@ -648,6 +649,7 @@ export const confirm = async options => {
     if (options.initialValue !== expectedInit) {
       throw Error("Expected auto_update initialValue=" + String(expectedInit) + ", got " + String(options.initialValue));
     }
+    if (process.env.MOCK_AUTO_UPDATE === "cancel") return "__CANCEL__";
     return process.env.MOCK_AUTO_UPDATE === "true";
   }
   return false;
@@ -665,7 +667,7 @@ export function resolve(name, context, next) {
         node = shutil.which("node")
         entry = REPO_ROOT / "dist" / "wizard.js"
         if not node or not entry.is_file():
-            return
+            self.skipTest("Node or compiled wizard is unavailable")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             loader = root / "mock-prompts.mjs"
@@ -763,6 +765,102 @@ process.exitCode = await runNodeWizard({targetDir, host: 'generic', preset: 'gat
                 result = run_wizard(assume_yes=False, dry_run=False, install_hook=False)
                 self.assertEqual(result["status"], "ok")
                 self.assertIs(get_config()["auto_update"], True)
+
+    def test_python_save_failure_warns_and_config_set_exits_one(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "workspace"
+            target.mkdir()
+            env = {"RIGLOCK_HOME": str(root / "riglock_home"), "RIGLOCK_HMAC_KEY_FILE": str(root / "key"), "CI": ""}
+            defaults = resolve_wizard_defaults(target_dir=str(target), host="generic", preset="gate-only")
+            defaults["env"]["tools"]["bitelock"]["available"] = True
+
+            def fake_select(prompt: str, options: list[tuple[str, str]], index: int) -> tuple[str, bool]:
+                return ("on", False) if "Automatic updates" in prompt else (options[index][0], False)
+
+            with (
+                contextlib.redirect_stdout(io.StringIO()) as out,
+                patch.dict(os.environ, env),
+                patch.object(sys.stdin, "isatty", return_value=True),
+                patch.object(out, "isatty", return_value=True),
+                patch("riglock.wizard.resolve_wizard_defaults", return_value=defaults),
+                patch("riglock.wizard.WizardUI.prompt_text", return_value=str(target)),
+                patch("riglock.wizard.WizardUI.select_one", side_effect=fake_select),
+                patch("riglock.wizard.WizardUI.select_multi", return_value=([], False)),
+                patch("riglock.wizard._confirm_optional", return_value=False),
+                patch("riglock.updater.set_config", side_effect=OSError("read-only")),
+            ):
+                result = run_wizard(assume_yes=False, dry_run=False, install_hook=False)
+            self.assertEqual(result["status"], "ok")
+            self.assertIn("Could not save auto_update=true", out.getvalue())
+            self.assertIn("riglock config set auto_update true", out.getvalue())
+
+            cli_out, cli_err = io.StringIO(), io.StringIO()
+            with (
+                patch.dict(os.environ, env),
+                patch("riglock.updater.set_config", side_effect=OSError("disk full")),
+                contextlib.redirect_stdout(cli_out),
+                contextlib.redirect_stderr(cli_err),
+            ):
+                rc = cli_main(["config", "set", "auto_update", "true"])
+            self.assertEqual(rc, 1)
+            self.assertEqual(cli_out.getvalue(), "")
+            self.assertIn("Failed to save config 'auto_update'", cli_err.getvalue())
+
+    def test_node_interactive_auto_update_cancel_and_save_failure(self) -> None:
+        from riglock.updater import get_config, set_config
+
+        node = shutil.which("node")
+        entry = REPO_ROOT / "dist" / "wizard.js"
+        if not node or not entry.is_file():
+            self.skipTest("Node or compiled wizard is unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            loader = root / "mock-prompts.mjs"
+            self._write_node_auto_update_loader(loader)
+            script = (
+                "const [entry, targetDir] = process.argv.slice(1);"
+                "process.stdin.isTTY = process.stdout.isTTY = true;"
+                "const {runNodeWizard} = await import(entry);"
+                "process.exitCode = await runNodeWizard({targetDir, host: 'generic', preset: 'gate-only',"
+                " installHook: false, noColor: true, yes: false, dryRun: false});"
+            )
+            # 1. Cancel leaves pre-seeded auto_update=True untouched.
+            cancel_home = root / "home_cancel"
+            with patch.dict(os.environ, {"RIGLOCK_HOME": str(cancel_home)}):
+                set_config("auto_update", True)
+            cancel_target = root / "ws_cancel"
+            cancel_target.mkdir()
+            env_cancel = {
+                **os.environ, "RIGLOCK_HOME": str(cancel_home), "RIGLOCK_HMAC_KEY_FILE": str(root / "key"),
+                "CI": "", "MOCK_AUTO_UPDATE": "cancel", "EXPECTED_AUTO_UPDATE_INITIAL": "true",
+            }
+            res_cancel = subprocess.run(
+                [node, "--experimental-loader", loader.as_uri(), "--input-type=module", "-e", script,
+                 entry.as_uri(), str(cancel_target)],
+                env=env_cancel, cwd=REPO_ROOT, capture_output=True, timeout=30, encoding="utf-8",
+            )
+            self.assertEqual(res_cancel.returncode, 0, res_cancel.stderr)
+            with patch.dict(os.environ, {"RIGLOCK_HOME": str(cancel_home)}):
+                self.assertIs(get_config()["auto_update"], True)
+
+            # 2. Unwritable RIGLOCK_HOME (regular file) warns cleanly instead of crashing.
+            blocked_home = root / "blocked_home_file"
+            blocked_home.write_text("not a dir", encoding="utf-8")
+            fail_target = root / "ws_fail"
+            fail_target.mkdir()
+            env_fail = {
+                **os.environ, "RIGLOCK_HOME": str(blocked_home), "RIGLOCK_HMAC_KEY_FILE": str(root / "key"),
+                "CI": "", "MOCK_AUTO_UPDATE": "true", "EXPECTED_AUTO_UPDATE_INITIAL": "false",
+            }
+            res_fail = subprocess.run(
+                [node, "--experimental-loader", loader.as_uri(), "--input-type=module", "-e", script,
+                 entry.as_uri(), str(fail_target)],
+                env=env_fail, cwd=REPO_ROOT, capture_output=True, timeout=30, encoding="utf-8",
+            )
+            self.assertEqual(res_fail.returncode, 0, res_fail.stderr)
+            self.assertIn("WARN:Could not save auto_update=true", res_fail.stderr)
+            self.assertIn("riglock config set auto_update true", res_fail.stderr)
 
 
 if __name__ == "__main__":

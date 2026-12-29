@@ -654,8 +654,14 @@ def _prompt_auto_update_preference(ui: WizardUI) -> None:
         ],
         0 if _auto_update_enabled() else 1,
     )
-    if not went_back:
-        set_config("auto_update", auto_upd_choice == "on")
+    if went_back:
+        return
+    enabled = auto_upd_choice == "on"
+    value = "true" if enabled else "false"
+    try:
+        set_config("auto_update", enabled)
+    except OSError as exc:
+        ui.warn(f"Could not save auto_update={value}: {exc} (run 'riglock config set auto_update {value}' manually).")
 
 
 def run_wizard(

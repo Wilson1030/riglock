@@ -433,6 +433,14 @@ def _emit_json(payload: object) -> int:
     return 0
 
 
+def _emit_config_error(msg: str, *, json_output: bool, exit_code: int) -> int:
+    if json_output:
+        _emit_json({"status": "fail", "error": msg})
+    else:
+        print(msg, file=sys.stderr)
+    return exit_code
+
+
 def _run_config_command(args: argparse.Namespace) -> int:
     from riglock.updater import CONFIG_KEYS, format_config_value, get_config, set_config
 
@@ -446,11 +454,7 @@ def _run_config_command(args: argparse.Namespace) -> int:
     if args.config_command == "get":
         if args.key not in CONFIG_KEYS:
             msg = f"Unknown config key '{args.key}' (expected one of: {', '.join(CONFIG_KEYS)})"
-            if args.json:
-                _emit_json({"status": "fail", "error": msg})
-            else:
-                print(msg, file=sys.stderr)
-            return 2
+            return _emit_config_error(msg, json_output=args.json, exit_code=2)
         val = get_config()[args.key]
         if args.json:
             return _emit_json({"key": args.key, "value": val})
@@ -459,11 +463,9 @@ def _run_config_command(args: argparse.Namespace) -> int:
     try:
         cfg = set_config(args.key, args.value)
     except ValueError as exc:
-        if args.json:
-            _emit_json({"status": "fail", "error": str(exc)})
-        else:
-            print(str(exc), file=sys.stderr)
-        return 2
+        return _emit_config_error(str(exc), json_output=args.json, exit_code=2)
+    except OSError as exc:
+        return _emit_config_error(f"Failed to save config '{args.key}': {exc}", json_output=args.json, exit_code=1)
     if args.json:
         return _emit_json(cfg)
     print(f"{args.key} = {format_config_value(cfg[args.key])}")
