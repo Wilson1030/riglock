@@ -585,10 +585,13 @@ process.exitCode = await runNodeWizard({targetDir, host: 'generic', preset: 'gat
                         self.assertIs(get_config()["auto_update"], enabled)
 
     def test_python_interactive_auto_update_persists_opt_in_and_opt_out(self) -> None:
-        from riglock.updater import get_config
+        from riglock.updater import get_config, set_config
 
-        for choice, expected in (("on", True), ("off", False)):
-            with self.subTest(choice=choice), tempfile.TemporaryDirectory() as tmp:
+        for seed, choice, expected, expected_idx in (
+            (False, "on", True, 1),
+            (True, "off", False, 0),
+        ):
+            with self.subTest(seed=seed, choice=choice), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 target = root / "workspace"
                 target.mkdir()
@@ -618,9 +621,11 @@ process.exitCode = await runNodeWizard({targetDir, host: 'generic', preset: 'gat
                     patch("riglock.wizard.WizardUI.select_multi", return_value=([], False)),
                     patch("riglock.wizard._confirm_optional", return_value=False),
                 ):
+                    if seed:
+                        set_config("auto_update", True)
                     result = run_wizard(assume_yes=False, dry_run=False, install_hook=False)
                     self.assertEqual(result["status"], "ok")
-                    self.assertEqual(seen_default_idx, [1])
+                    self.assertEqual(seen_default_idx, [expected_idx])
                     self.assertIs(get_config()["auto_update"], expected)
 
     @staticmethod
@@ -639,8 +644,9 @@ export const log = { info() {}, warn() {}, success() {} };
 export const spinner = () => ({start() {}, stop() {}});
 export const confirm = async options => {
   if (String(options.message).includes("automatic updates")) {
-    if (options.initialValue !== false) {
-      throw Error("Expected default auto_update initialValue to be false, got " + String(options.initialValue));
+    const expectedInit = process.env.EXPECTED_AUTO_UPDATE_INITIAL === "true";
+    if (options.initialValue !== expectedInit) {
+      throw Error("Expected auto_update initialValue=" + String(expectedInit) + ", got " + String(options.initialValue));
     }
     return process.env.MOCK_AUTO_UPDATE === "true";
   }
@@ -654,7 +660,7 @@ export function resolve(name, context, next) {
 """, encoding="utf-8")
 
     def test_node_interactive_auto_update_persists_opt_in_and_opt_out(self) -> None:
-        from riglock.updater import get_config
+        from riglock.updater import get_config, set_config
 
         node = shutil.which("node")
         entry = REPO_ROOT / "dist" / "wizard.js"
@@ -671,17 +677,21 @@ const {runNodeWizard} = await import(entry);
 process.exitCode = await runNodeWizard({targetDir, host: 'generic', preset: 'gate-only',
   installHook: false, noColor: true, yes: false, dryRun: false});
 """
-            for choice, expected in (("true", True), ("false", False)):
-                with self.subTest(choice=choice):
+            for seed, choice, expected in ((False, "true", True), (True, "false", False)):
+                with self.subTest(seed=seed, choice=choice):
                     target = root / f"ws_{choice}"
                     target.mkdir()
                     riglock_home = root / f"home_{choice}"
+                    if seed:
+                        with patch.dict(os.environ, {"RIGLOCK_HOME": str(riglock_home)}):
+                            set_config("auto_update", True)
                     env = {
                         **os.environ,
                         "RIGLOCK_HOME": str(riglock_home),
                         "RIGLOCK_HMAC_KEY_FILE": str(root / "key"),
                         "CI": "",
                         "MOCK_AUTO_UPDATE": choice,
+                        "EXPECTED_AUTO_UPDATE_INITIAL": "true" if seed else "false",
                     }
                     run = subprocess.run(
                         [node, "--experimental-loader", loader.as_uri(), "--input-type=module", "-e", script,
@@ -691,6 +701,32 @@ process.exitCode = await runNodeWizard({targetDir, host: 'generic', preset: 'gat
                     self.assertEqual(run.returncode, 0, run.stderr)
                     with patch.dict(os.environ, {"RIGLOCK_HOME": str(riglock_home)}):
                         self.assertIs(get_config()["auto_update"], expected)
+
+    def test_corrupted_update_state_falls_back_to_auto_update_off(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "workspace"
+            target.mkdir()
+            riglock_home = root / "riglock_home"
+            riglock_home.mkdir()
+            (riglock_home / "update_state.json").write_bytes(b"\xff\xfe\x00not-utf8")
+            env = {
+                **os.environ,
+                "RIGLOCK_HOME": str(riglock_home),
+                "RIGLOCK_HMAC_KEY_FILE": str(root / "key"),
+            }
+            with patch.dict(os.environ, env):
+                defaults = resolve_wizard_defaults(target_dir=str(target), host="generic", preset="gate-only")
+                self.assertIs(defaults["auto_update"], False)
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = cli_main([
+                        "init", "--yes", "--preset", "gate-only", "--host", "generic",
+                        "--target-dir", str(target), "--no-color",
+                    ])
+                self.assertEqual(rc, 0)
+                self.assertIn("Auto-update is OFF by default", buf.getvalue())
+                self.assertNotIn("Auto-update is ON", buf.getvalue())
 
 
 if __name__ == "__main__":

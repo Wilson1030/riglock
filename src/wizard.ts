@@ -180,6 +180,23 @@ function formatAutoUpdateStatus(enabled: boolean): string {
     : "Auto-update is OFF by default (enable with: riglock config set auto_update true)";
 }
 
+async function promptAutoUpdatePreference(autoUpdateEnabled: boolean): Promise<void> {
+  const autoUpd = await p.confirm({
+    message: "Enable automatic updates for future CLI runs? (opt out anytime via 'riglock config set auto_update false')",
+    initialValue: autoUpdateEnabled,
+  });
+  if (p.isCancel(autoUpd)) return;
+  const value = autoUpd ? "true" : "false";
+  try {
+    const res = runRiglockInTerminal(["config", "set", "auto_update", value]);
+    if (res !== 0) {
+      p.log.warn(`Could not save auto_update=${value} (run 'riglock config set auto_update ${value}' manually).`);
+    }
+  } catch {
+    p.log.warn(`Could not save auto_update=${value} (run 'riglock config set auto_update ${value}' manually).`);
+  }
+}
+
 function runDoctorChecks(applied: ApplyOutput, targetDir: string, dryRun: boolean, pal: Palette): { status: string; lines: string[] } {
   const docArgs = ["doctor", "--skip-model-check"];
   if (applied.is_git_repo) docArgs.push("--repo", targetDir);
@@ -461,13 +478,7 @@ export async function runNodeWizard(options: WizardOptions): Promise<number> {
   }
 
   if (offerExtras) {
-    const autoUpd = await p.confirm({
-      message: "Enable automatic updates for future CLI runs? (opt out anytime via 'riglock config set auto_update false')",
-      initialValue: autoUpdateEnabled,
-    });
-    if (!p.isCancel(autoUpd)) {
-      runRiglockInTerminal(["config", "set", "auto_update", autoUpd ? "true" : "false"]);
-    }
+    await promptAutoUpdatePreference(autoUpdateEnabled);
   }
 
   const doc = runDoctorChecks(applied, targetDir, Boolean(options.dryRun), pal);

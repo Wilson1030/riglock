@@ -631,7 +631,10 @@ def apply_configuration(
 def _auto_update_enabled() -> bool:
     from riglock.updater import get_config
 
-    return bool(get_config()["auto_update"])
+    try:
+        return bool(get_config()["auto_update"])
+    except (OSError, ValueError, UnicodeDecodeError):
+        return False
 
 
 def _auto_update_status_line() -> str:
@@ -861,7 +864,7 @@ def run_wizard(
                 manifest_path=manifest_arg,
             )
             if interactive and not reconfigure and not dry_run and not os.environ.get("CI"):
-                from riglock.updater import get_config, set_config
+                from riglock.updater import set_config
 
                 auto_upd_choice, _ = ui.select_one(
                     "Automatic updates for future CLI runs:",
@@ -869,7 +872,7 @@ def run_wizard(
                         ("on", "Enable auto-update (minor/patch only; opt out anytime via 'riglock config set auto_update false')"),
                         ("off", "Disable auto-update (keep update reminders only)"),
                     ],
-                    0 if get_config()["auto_update"] else 1,
+                    0 if _auto_update_enabled() else 1,
                 )
                 set_config("auto_update", auto_upd_choice == "on")
 
