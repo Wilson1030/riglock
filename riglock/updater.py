@@ -241,7 +241,7 @@ def load_update_state() -> dict[str, Any]:
         return state
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         return state
     if not isinstance(raw, dict):
         return state

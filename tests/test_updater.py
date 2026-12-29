@@ -319,6 +319,16 @@ class TestUpdaterUnit(unittest.TestCase):
         self.assertEqual(res["status"], "git_clone")
         self.assertIn("git pull", res["message"])
 
+    def test_load_update_state_handles_invalid_utf8(self) -> None:
+        from riglock.updater import load_update_state, set_config, update_state_path
+
+        path = update_state_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"\xff\xfe\x00invalid-utf8")
+        state = load_update_state()
+        self.assertIs(state["auto_update"], False)
+        self.assertIs(set_config("auto_update", True)["auto_update"], True)
+
 
 class TestUpdaterCLI(unittest.TestCase):
     def setUp(self) -> None:

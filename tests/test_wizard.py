@@ -728,6 +728,42 @@ process.exitCode = await runNodeWizard({targetDir, host: 'generic', preset: 'gat
                 self.assertIn("Auto-update is OFF by default", buf.getvalue())
                 self.assertNotIn("Auto-update is ON", buf.getvalue())
 
+    def test_python_interactive_auto_update_escape_preserves_existing_preference(self) -> None:
+        from riglock.updater import get_config, set_config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "workspace"
+            target.mkdir()
+            env = {
+                "RIGLOCK_HOME": str(root / "riglock_home"),
+                "RIGLOCK_HMAC_KEY_FILE": str(root / "key"),
+                "CI": "",
+            }
+            defaults = resolve_wizard_defaults(target_dir=str(target), host="generic", preset="gate-only")
+            defaults["env"]["tools"]["bitelock"]["available"] = True
+
+            def fake_select(prompt: str, options: list[tuple[str, str]], index: int) -> tuple[str, bool]:
+                if "Automatic updates" in prompt:
+                    return ("off", True)
+                return (options[index][0], False)
+
+            with (
+                contextlib.redirect_stdout(io.StringIO()) as out,
+                patch.dict(os.environ, env),
+                patch.object(sys.stdin, "isatty", return_value=True),
+                patch.object(out, "isatty", return_value=True),
+                patch("riglock.wizard.resolve_wizard_defaults", return_value=defaults),
+                patch("riglock.wizard.WizardUI.prompt_text", return_value=str(target)),
+                patch("riglock.wizard.WizardUI.select_one", side_effect=fake_select),
+                patch("riglock.wizard.WizardUI.select_multi", return_value=([], False)),
+                patch("riglock.wizard._confirm_optional", return_value=False),
+            ):
+                set_config("auto_update", True)
+                result = run_wizard(assume_yes=False, dry_run=False, install_hook=False)
+                self.assertEqual(result["status"], "ok")
+                self.assertIs(get_config()["auto_update"], True)
+
 
 if __name__ == "__main__":
     unittest.main()

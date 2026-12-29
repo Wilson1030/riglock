@@ -643,6 +643,21 @@ def _auto_update_status_line() -> str:
     return "Auto-update is OFF by default (enable with: riglock config set auto_update true)"
 
 
+def _prompt_auto_update_preference(ui: WizardUI) -> None:
+    from riglock.updater import set_config
+
+    auto_upd_choice, went_back = ui.select_one(
+        "Automatic updates for future CLI runs:",
+        [
+            ("on", "Enable auto-update (minor/patch only; opt out anytime via 'riglock config set auto_update false')"),
+            ("off", "Disable auto-update (keep update reminders only)"),
+        ],
+        0 if _auto_update_enabled() else 1,
+    )
+    if not went_back:
+        set_config("auto_update", auto_upd_choice == "on")
+
+
 def run_wizard(
     *,
     reconfigure: bool = False,
@@ -864,17 +879,7 @@ def run_wizard(
                 manifest_path=manifest_arg,
             )
             if interactive and not reconfigure and not dry_run and not os.environ.get("CI"):
-                from riglock.updater import set_config
-
-                auto_upd_choice, _ = ui.select_one(
-                    "Automatic updates for future CLI runs:",
-                    [
-                        ("on", "Enable auto-update (minor/patch only; opt out anytime via 'riglock config set auto_update false')"),
-                        ("off", "Disable auto-update (keep update reminders only)"),
-                    ],
-                    0 if _auto_update_enabled() else 1,
-                )
-                set_config("auto_update", auto_upd_choice == "on")
+                _prompt_auto_update_preference(ui)
 
             if not json_output:
                 glyphs = {"ok": ("✓", ui.p.green), "warn": ("●", ui.p.yellow)}
