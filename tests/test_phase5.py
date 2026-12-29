@@ -1014,6 +1014,31 @@ class TestPhase5MCPServer(unittest.TestCase):
         self.assertFalse(r2g["verified"], r2g)
         self.assertIn("test loading", r2g["reason"])
 
+    def test_unittest_verbose_allows_real_failure_alongside_loader_error(self) -> None:
+        base_out = (
+            "test_add (tests.test_core.T.test_add) ... FAIL\n"
+            "test_broken (unittest.loader._FailedTest.test_broken) ... ERROR\n"
+            "======================================================================\n"
+            "ERROR: test_broken (unittest.loader._FailedTest.test_broken)\n"
+            "----------------------------------------------------------------------\n"
+            "ImportError: Failed to import test module: test_broken\n"
+            "======================================================================\n"
+            "FAIL: test_add (tests.test_core.T.test_add)\n"
+            "----------------------------------------------------------------------\n"
+            "AssertionError: 3 != 4\n"
+            "----------------------------------------------------------------------\n"
+            "Ran 2 tests in 0.001s\n\n"
+            "FAILED (failures=1, errors=1)\n"
+        )
+        with mock.patch(
+            "riglock.tasks.proof._run_test_cmd",
+            side_effect=[(1, base_out), (0, "Ran 2 tests in 0.001s\n\nOK\n")],
+        ):
+            r2g = run_red_to_green_proof(
+                self.repo, "HEAD~1", "HEAD", f'"{sys.executable}" -B -m unittest discover -s tests -v'
+            )
+        self.assertTrue(r2g["verified"], r2g)
+
     def test_pytest_capture_option_value_not_treated_as_missing_target(self) -> None:
         server = self._acquire_and_commit(
             "mcp-pytest-capture",

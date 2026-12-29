@@ -410,7 +410,7 @@ _NODE_EVAL_FLAGS: frozenset[str] = frozenset({"-e", "--eval", "-p", "--print"})
 _SHELL_NAMES: frozenset[str] = frozenset({"cmd", "sh", "bash", "zsh", "dash", "pwsh", "powershell"})
 _SHELL_CMD_FLAGS: frozenset[str] = frozenset({"/c", "/k", "-c", "-f", "-file"})
 _UNITTEST_RAN_RE = re.compile(r"(?m)^Ran\s+(\d+)\s+tests?\s+in\b")
-_UNITTEST_FAILED_TEST_RE = re.compile(r"unittest\.loader\._FailedTest")
+_UNITTEST_FAILED_TEST_RE = re.compile(r"(?m)^ERROR:\s+.*\(unittest\.loader\._FailedTest(?:\.[^)]+)?\)")
 _UNITTEST_SUMMARY_RE = re.compile(r"(?m)^FAILED\s*\(([^)]+)\)")
 _PYTEST_EMPTY_RE = re.compile(r"(?im)^(?:=+\s*(?:no tests ran|.*collected 0 items)|collected 0 items\b)")
 _PYTHON_CANNOT_OPEN_RE = re.compile(r"(?im)^[^\n]*:\s*can't open file\s+'")
@@ -677,11 +677,9 @@ def _unittest_failed_counts(base_out: str) -> tuple[int, int]:
 def _unittest_base_error(base_out: str) -> str | None:
     ran_matches = _UNITTEST_RAN_RE.findall(base_out)
     ran_count = sum(int(m) for m in ran_matches)
-    loader_failures = len(_UNITTEST_FAILED_TEST_RE.findall(base_out))
     if ran_count == 0:
         return "unittest ran 0 tests on base_sha (loader/import/syntax failure before test execution)."
-    if ran_count <= loader_failures:
-        return "unittest failed during test loading on base_sha (unittest.loader._FailedTest)."
+    loader_failures = len(_UNITTEST_FAILED_TEST_RE.findall(base_out))
     if loader_failures > 0:
         failures, errors = _unittest_failed_counts(base_out)
         if failures == 0 and errors <= loader_failures:
