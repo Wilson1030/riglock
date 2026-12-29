@@ -63,10 +63,6 @@ const DETECT_API_KEY_NAMES = [
   "OPENROUTER_API_KEY",
 ] as const;
 
-export interface BuildPythonEnvOptions {
-  includeDetectApiKeys?: boolean;
-}
-
 function isSecretEnvName(name: string): boolean {
   const upper = name.toUpperCase();
   if (HMAC_KEY_FILE_ENV_KEYS.has(upper)) {
@@ -98,10 +94,7 @@ function collectDetectedApiKeyNames(source: NodeJS.ProcessEnv): string[] {
   );
 }
 
-export function buildPythonEnv(
-  source: NodeJS.ProcessEnv = process.env,
-  options: BuildPythonEnvOptions = {}
-): NodeJS.ProcessEnv {
+export function buildPythonEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const sep = process.platform === "win32" ? ";" : ":";
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(source)) {
@@ -112,12 +105,8 @@ export function buildPythonEnv(
       env[key] = value;
     }
   }
-  if (options.includeDetectApiKeys) {
-    const detectedKeys = collectDetectedApiKeyNames(source);
-    if (detectedKeys.length > 0) {
-      env.RIGLOCK_DETECTED_API_KEYS = detectedKeys.join(",");
-    }
-  }
+  delete env.RIGLOCK_DETECTED_API_KEYS;
+  delete env.RIGLOCK_NODE_HANDOFF;
   return {
     ...env,
     PYTHONUTF8: "1",
@@ -127,6 +116,16 @@ export function buildPythonEnv(
       ? `${PACKAGE_ROOT}${sep}${source.PYTHONPATH}`
       : PACKAGE_ROOT,
   };
+}
+
+function buildDetectPythonEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env = buildPythonEnv(source);
+  env.RIGLOCK_NODE_HANDOFF = "1";
+  const detectedKeys = collectDetectedApiKeyNames(source);
+  if (detectedKeys.length > 0) {
+    env.RIGLOCK_DETECTED_API_KEYS = detectedKeys.join(",");
+  }
+  return env;
 }
 
 export function findPython(): PythonCandidate {
@@ -151,12 +150,9 @@ export function findPython(): PythonCandidate {
   throw new Error("Python 3.10+ is required for RigLock core execution but was not found on PATH.");
 }
 
-export function runRiglock(
-  args: string[],
-  options: BuildPythonEnvOptions = {}
-): { status: number; stdout: string; stderr: string } {
+export function runRiglock(args: string[]): { status: number; stdout: string; stderr: string } {
   const py = findPython();
-  const env = buildPythonEnv(process.env, options);
+  const env = args[0] === "detect" ? buildDetectPythonEnv() : buildPythonEnv();
   const res = spawnSync(py.cmd, [...py.prefixArgs, "-B", "-m", "riglock", ...args], {
     encoding: "utf-8",
     env,

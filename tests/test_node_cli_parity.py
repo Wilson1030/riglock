@@ -15,7 +15,7 @@ from pathlib import Path
 
 from riglock import dispatch
 from riglock.cli import build_parser
-from riglock.detect import API_KEY_ENV_VARS, DETECTED_API_KEYS_ENV
+from riglock.detect import API_KEY_ENV_VARS, DETECTED_API_KEYS_ENV, NODE_HANDOFF_ENV
 from riglock.policy.authorization import verify_authorization_ticket
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -69,11 +69,11 @@ def _init_temp_git_repo(repo: Path) -> None:
     (repo / "src").mkdir(parents=True, exist_ok=True)
     (repo / "src" / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
     _git("add", "src/app.py")
-    _git("commit", "-m", "initial")
+    _git("commit", "--no-gpg-sign", "-m", "initial")
 
 
 def _clean_detect_env() -> dict[str, str]:
-    strip = {name.upper() for name in (*API_KEY_ENV_VARS, DETECTED_API_KEYS_ENV)}
+    strip = {name.upper() for name in (*API_KEY_ENV_VARS, DETECTED_API_KEYS_ENV, NODE_HANDOFF_ENV)}
     return {k: v for k, v in os.environ.items() if k.upper() not in strip}
 
 
@@ -236,12 +236,12 @@ class TestNodeCliParity(unittest.TestCase):
                 "-e",
                 (
                     f"import {{ buildPythonEnv }} from {json.dumps(DIST_PYTHON_JS.as_uri())};"
-                    "const out = buildPythonEnv(process.env, { includeDetectApiKeys: true });"
+                    "const out = buildPythonEnv(process.env);"
                     "console.log(JSON.stringify(out));"
                 ),
             ],
             cwd=str(REPO_ROOT),
-            env=set_env,
+            env={**set_env, DETECTED_API_KEYS_ENV: "OPENAI_API_KEY", NODE_HANDOFF_ENV: "1"},
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -251,7 +251,43 @@ class TestNodeCliParity(unittest.TestCase):
         self.assertNotIn(secret_value, env_probe.stdout)
         probed_env = json.loads(env_probe.stdout)
         self.assertNotIn("OPENAI_API_KEY", probed_env)
-        self.assertEqual(probed_env.get(DETECTED_API_KEYS_ENV), "OPENAI_API_KEY")
+        self.assertNotIn(DETECTED_API_KEYS_ENV, probed_env)
+        self.assertNotIn(NODE_HANDOFF_ENV, probed_env)
+
+    def test_python_detect_ignores_detected_keys_without_node_handoff(self) -> None:
+        env = {**_clean_detect_env(), DETECTED_API_KEYS_ENV: "OPENAI_API_KEY"}
+        _, data = _run_detect_json([sys.executable, "-B", "-m", "riglock", "detect", "--json"], env)
+        api_keys = data["api_keys"]
+        providers = data["inferred_providers"]
+        assert isinstance(api_keys, dict) and isinstance(providers, list)
+        self.assertFalse(api_keys["OPENAI_API_KEY"])
+        self.assertNotIn("openai", providers)
+
+    def test_node_cli_streams_pack_and_preserves_exit_code(self) -> None:
+        source = NODE_INDEX_TS.read_text(encoding="utf-8")
+        terminal = _extract_ts_set(source, "TERMINAL_COMMANDS")
+        self.assertIn("pack", terminal)
+        self.assertIn("hotspots", terminal)
+
+        node_bin = self._require_node_dist()
+        node_proc = subprocess.run(
+            [node_bin, str(BIN_RIGLOCK_JS), "pack", "show", "nonexistent-pack", "--json"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        py_proc = subprocess.run(
+            [sys.executable, "-B", "-m", "riglock", "pack", "show", "nonexistent-pack", "--json"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertNotEqual(py_proc.returncode, 0)
+        self.assertEqual(node_proc.returncode, py_proc.returncode, node_proc.stderr)
 
 
 if __name__ == "__main__":
