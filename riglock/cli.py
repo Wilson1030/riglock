@@ -187,7 +187,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pack_shadow.add_argument("--repo", default=".", help="Target git repository root")
     p_pack_shadow.add_argument("--max-commits", type=int, default=20, help="Number of recent commits to replay")
     p_pack_shadow.add_argument("--json", action="store_true", help="Emit JSON output")
-    p_pack_enable = pack_sub.add_parser("enable", help="Promote a Failure Pack to enforce (requires FP == 0%)")
+    p_pack_enable = pack_sub.add_parser("enable", help="Record a Failure Pack as enforced in config (requires FP == 0%%)")
     p_pack_enable.add_argument("pack_id", help="Failure Pack id")
     p_pack_enable.add_argument("--repo", default=".", help="Target git repository root")
     p_pack_enable.add_argument("--max-commits", type=int, default=20, help="Number of recent commits to replay")

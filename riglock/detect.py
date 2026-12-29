@@ -28,6 +28,9 @@ API_KEY_ENV_VARS: tuple[str, ...] = (
     "OPENROUTER_API_KEY",
 )
 
+DETECTED_API_KEYS_ENV = "RIGLOCK_DETECTED_API_KEYS"
+NODE_HANDOFF_ENV = "RIGLOCK_NODE_HANDOFF"
+
 AGENT_CLIS: tuple[str, ...] = (
     "orca",
     "claude",
@@ -189,6 +192,17 @@ def detect_api_keys(env: Mapping[str, str] | None = None) -> dict[str, bool]:
     """
     source = os.environ if env is None else env
     present_names = set(iter(source))
+    if (
+        NODE_HANDOFF_ENV in present_names
+        and DETECTED_API_KEYS_ENV in present_names
+        and source.get(NODE_HANDOFF_ENV) == "1"
+    ):
+        forwarded = {
+            name.strip()
+            for name in str(source.get(DETECTED_API_KEYS_ENV, "")).split(",")
+            if name.strip()
+        }
+        present_names |= forwarded & set(API_KEY_ENV_VARS)
     return {key: key in present_names for key in API_KEY_ENV_VARS}
 
 

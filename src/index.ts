@@ -10,6 +10,34 @@ const VALID_PRESETS: readonly PresetName[] = ["auto", "dual", "single", "gate-on
 const VALID_COST_PROFILES: readonly CostProfile[] = ["lean", "balanced", "full"];
 const VALID_HOSTS: readonly HostName[] = ["orca", "claude-code", "codex", "cursor", "grok", "gemini", "deepseek", "generic"];
 
+const TERMINAL_COMMANDS = new Set(["models", "doctor", "mcp", "hotspots", "pack"]);
+// Internal Python-only helpers invoked directly by wizard.ts: defaults, apply.
+const PYTHON_FORWARD_COMMANDS = new Set([
+  "audit-check",
+  "benchmark",
+  "bootstrap",
+  "check",
+  "ci-verify",
+  "config",
+  "confirm",
+  "demo",
+  "detect",
+  "invariant",
+  "policy",
+  "pre-commit",
+  "promote",
+  "queue",
+  "ratchet",
+  "render",
+  "skeleton",
+  "solve",
+  "stats",
+  "task",
+  "uninstall",
+  "upgrade",
+  "verify-batch",
+]);
+
 function printHelp(): void {
   console.log(`RigLock v0.5.0 — Platform-agnostic multi-model orchestration & 0-token Git guardrails
 
@@ -20,6 +48,7 @@ Commands:
   init            Run the 5-step setup wizard (default)
   reconfigure     Re-run the wizard using existing manifest defaults
   doctor          Verify Python, Git, hooks, manifest, HMAC key, and spine
+  detect          Detect local environment, CLIs, and API key presence
   models check    Check for same-family tier model updates
   models update   Approve and apply selected tier model updates
   upgrade         Upgrade RigLock package or templates while preserving manifest.json
@@ -30,6 +59,9 @@ Commands:
   demo            Run zero-key offline end-to-end governance demo
   bootstrap       Initialize ratchet baseline and starter .project/FEATURE_MAP.json
   mcp             Run zero-dependency 4-tool stdio JSON-RPC 2.0 MCP server
+  pack            Manage deterministic Failure Packs and Shadow Gate replay
+  hotspots        Rank churn and failure hotspots from recent git history
+  policy          Manage signed policy/test edit authorization tickets
   task            Task state machine (init, status, doctor, list, approve, gate, verify, merge, abort, prompt, prove)
   render          Render the 6 derived contract docs (deterministic single source, --check for byte drift)
   confirm         Validate closure and write the immutable riglock-snapshot-v1 confirmation snapshot
@@ -163,11 +195,10 @@ export async function main(argv: string[]): Promise<number> {
   const first = argv[0];
   const command = first && !first.startsWith("-") ? first : "init";
   const rest = first && !first.startsWith("-") ? argv.slice(1) : argv;
-  if (command === "models" || command === "doctor" || command === "mcp") {
+  if (TERMINAL_COMMANDS.has(command)) {
     return runRiglockInTerminal([command, ...rest]);
   }
-  if (["audit-check", "demo", "bootstrap", "stats", "upgrade", "config", "uninstall", "pre-commit", "check", "task",
-       "render", "confirm", "ci-verify", "verify-batch", "solve", "ratchet", "invariant", "promote", "queue", "skeleton", "benchmark"].includes(command)) {
+  if (PYTHON_FORWARD_COMMANDS.has(command)) {
     return forwardToPython([command, ...rest]);
   }
 
