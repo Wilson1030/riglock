@@ -330,6 +330,104 @@ class TestPhase5MCPServer(unittest.TestCase):
         self.assertEqual(second["error"]["code"], -32700)
         self.assertIn("parse error", err_buf.getvalue().lower())
 
+    def _prepare_mcp_task_with_mul(self, task_id: str) -> RigLockMCPServer:
+        server = RigLockMCPServer(
+            self.repo,
+            state_root=self.state_root,
+            hmac_key_file=self.key_file,
+        )
+        acq = server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "acquire_scope",
+                "arguments": {
+                    "task_id": task_id,
+                    "paths": ["src/core.py"],
+                    "risk": "fast",
+                    "provider": "openai",
+                    "author_dispatch_id": "d-author",
+                    "offline": True,
+                },
+            },
+        })
+        assert acq is not None
+        self.assertFalse(acq["result"]["isError"], acq["result"]["content"][0]["text"])
+        worktree = Path(json.loads(acq["result"]["content"][0]["text"])["worktree"])
+        (worktree / "src" / "core.py").write_text(
+            "def add(a: int, b: int) -> int:\n    return a + b\n\ndef mul(a: int, b: int) -> int:\n    return a * b\n",
+            encoding="utf-8",
+        )
+        _git(worktree, "add", "src/core.py")
+        _git(worktree, "commit", "--no-gpg-sign", "-m", "feat: add mul")
+        return server
+
+    def test_verify_change_fails_closed_when_regression_proof_fails_on_head(self) -> None:
+        server = self._prepare_mcp_task_with_mul("mcp-proof-fail")
+        test_cmd = f'"{sys.executable}" -B -c "from src.core import mul; assert mul(2, 3) == 999"'
+        ver = server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "verify_change",
+                "arguments": {"task_id": "mcp-proof-fail", "test_cmd": test_cmd, "timeout": 60},
+            },
+        })
+        assert ver is not None
+        ver_data = json.loads(ver["result"]["content"][0]["text"])
+        self.assertTrue(ver["result"]["isError"], ver_data)
+        self.assertEqual(ver_data["status"], "fail")
+        self.assertEqual(ver_data["gate"]["status"], "ok")
+        self.assertEqual(ver_data["proof"]["schema"], "riglock-proof-v1")
+        r2g = ver_data["proof"]["red_to_green"]
+        self.assertFalse(r2g["verified"])
+        self.assertNotEqual(r2g["head_exit_code"], 0)
+        self.assertEqual(ver_data["proof_error"], r2g["reason"])
+
+    def test_verify_change_succeeds_when_regression_proof_passes(self) -> None:
+        server = self._prepare_mcp_task_with_mul("mcp-proof-pass")
+        test_cmd = f'"{sys.executable}" -B -c "from src.core import mul; assert mul(2, 3) == 6"'
+        ver = server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "verify_change",
+                "arguments": {"task_id": "mcp-proof-pass", "test_cmd": test_cmd, "timeout": 60},
+            },
+        })
+        assert ver is not None
+        ver_data = json.loads(ver["result"]["content"][0]["text"])
+        self.assertFalse(ver["result"]["isError"], ver_data)
+        self.assertEqual(ver_data["status"], "ok")
+        self.assertEqual(ver_data["gate"]["status"], "ok")
+        r2g = ver_data["proof"]["red_to_green"]
+        self.assertTrue(r2g["verified"])
+        self.assertEqual(r2g["head_exit_code"], 0)
+        self.assertNotIn("proof_error", ver_data)
+
+    def test_verify_change_succeeds_without_regression_proof(self) -> None:
+        server = self._prepare_mcp_task_with_mul("mcp-no-proof")
+        ver = server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "verify_change",
+                "arguments": {"task_id": "mcp-no-proof", "timeout": 60},
+            },
+        })
+        assert ver is not None
+        ver_data = json.loads(ver["result"]["content"][0]["text"])
+        self.assertFalse(ver["result"]["isError"], ver_data)
+        self.assertEqual(ver_data["status"], "ok")
+        self.assertEqual(ver_data["gate"]["status"], "ok")
+        self.assertEqual(ver_data["proof"]["schema"], "riglock-proof-v1")
+        self.assertFalse(ver_data["proof"]["red_to_green"]["verified"])
+        self.assertNotIn("proof_error", ver_data)
+
     def test_python_cli_mcp_handles_non_ascii_utf8_stdin(self) -> None:
         goal_text = "中文目标：添加辅助函数 🚀"
         payload = (

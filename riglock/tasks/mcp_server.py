@@ -140,6 +140,56 @@ def _tool_result(payload: dict[str, Any], *, is_error: bool = False) -> dict[str
     }
 
 
+def _opt_str(args: dict[str, Any], key: str) -> str | None:
+    val = args.get(key)
+    return str(val) if val else None
+
+
+def _str_arg(args: dict[str, Any], key: str, default: str = "") -> str:
+    val = args.get(key)
+    return str(val) if val else default
+
+
+def _parse_timeout(args: dict[str, Any]) -> float:
+    raw = args.get("timeout", 120.0)
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return float(raw)
+    return 120.0
+
+
+def _requested_proof_failure(test_cmd: Any, proof_out: dict[str, Any] | None) -> str | None:
+    """Return a failure reason when a requested regression proof did not verify."""
+    if not test_cmd:
+        return None
+    if not isinstance(proof_out, dict):
+        return "Requested regression proof did not return a valid proof envelope."
+    r2g = proof_out.get("red_to_green")
+    if isinstance(r2g, dict) and r2g.get("verified") is True:
+        return None
+    reason = str(r2g.get("reason") or "").strip() if isinstance(r2g, dict) else ""
+    return reason or "Requested regression proof failed verification."
+
+
+def _run_verify_proof(
+    manager: TaskManager,
+    task_id: str,
+    args: dict[str, Any],
+    timeout: float,
+) -> tuple[dict[str, Any] | None, str | None]:
+    test_cmd = _opt_str(args, "test_cmd")
+    try:
+        proof_out = proof_mod.prove_task(
+            manager,
+            task_id,
+            test_cmd=test_cmd,
+            out_path=_opt_str(args, "proof_out"),
+            timeout=timeout,
+        )
+    except Exception as exc:
+        return None, str(exc)
+    return proof_out, _requested_proof_failure(test_cmd, proof_out)
+
+
 def _jsonrpc_error(req_id: Any, code: int, message: str, data: Any = None) -> dict[str, Any]:
     err: dict[str, Any] = {"code": code, "message": message}
     if data is not None:
@@ -208,44 +258,31 @@ class RigLockMCPServer:
         return _tool_result(out, is_error=(out.get("status") == "fail"))
 
     def _call_verify_change(self, args: dict[str, Any]) -> dict[str, Any]:
-        task_id = str(args.get("task_id") or "").strip()
+        task_id = _str_arg(args, "task_id").strip()
         if not task_id:
             return _tool_result({"status": "fail", "code": "MISSING_TASK_ID", "error": "task_id is required."}, is_error=True)
-        timeout_raw = args.get("timeout", 120.0)
-        timeout = float(timeout_raw) if isinstance(timeout_raw, (int, float)) and not isinstance(timeout_raw, bool) else 120.0
+        timeout = _parse_timeout(args)
         manager = self._manager()
         gate_out = manager.gate(
             task_id,
-            dispatch_id=args.get("dispatch_id") or None,
-            provider=args.get("provider") or None,
-            risk=args.get("risk") or None,
+            dispatch_id=_opt_str(args, "dispatch_id"),
+            provider=_opt_str(args, "provider"),
+            risk=_opt_str(args, "risk"),
             timeout=timeout,
-            verifier_dispatch_id=str(args.get("verifier_dispatch_id") or ""),
-            verifier_provider=str(args.get("verifier_provider") or ""),
-            verifier_worktree=str(args.get("verifier_worktree") or ""),
-            verdict=str(args.get("verdict") or "PASS"),
+            verifier_dispatch_id=_str_arg(args, "verifier_dispatch_id"),
+            verifier_provider=_str_arg(args, "verifier_provider"),
+            verifier_worktree=_str_arg(args, "verifier_worktree"),
+            verdict=_str_arg(args, "verdict", "PASS"),
         )
-        proof_out: dict[str, Any] | None = None
-        proof_error: str | None = None
-        try:
-            proof_out = proof_mod.prove_task(
-                manager,
-                task_id,
-                test_cmd=args.get("test_cmd") or None,
-                out_path=args.get("proof_out") or None,
-                timeout=timeout,
-            )
-        except Exception as exc:
-            proof_error = str(exc)
-
+        proof_out, proof_error = _run_verify_proof(manager, task_id, args, timeout)
+        is_err = (gate_out.get("status") == "fail") or (proof_error is not None)
         combined: dict[str, Any] = {
-            "status": gate_out.get("status", "ok"),
+            "status": "fail" if is_err else gate_out.get("status", "ok"),
             "gate": gate_out,
             "proof": proof_out,
         }
         if proof_error:
             combined["proof_error"] = proof_error
-        is_err = (gate_out.get("status") == "fail") or (proof_error is not None)
         return _tool_result(combined, is_error=is_err)
 
     def _call_record_invariant(self, args: dict[str, Any]) -> dict[str, Any]:
