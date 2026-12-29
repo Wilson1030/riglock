@@ -46,6 +46,7 @@ interface DefaultsOutput {
   cost_profile: CostProfile;
   providers: string[];
   reconfigure: boolean;
+  auto_update?: boolean;
 }
 
 interface TierSpec {
@@ -173,6 +174,12 @@ function buildApplyArgs(
   return args;
 }
 
+function formatAutoUpdateStatus(enabled: boolean): string {
+  return enabled
+    ? "Auto-update is ON (minor/patch only). Disable: riglock config set auto_update false"
+    : "Auto-update is OFF by default (enable with: riglock config set auto_update true)";
+}
+
 function runDoctorChecks(applied: ApplyOutput, targetDir: string, dryRun: boolean, pal: Palette): { status: string; lines: string[] } {
   const docArgs = ["doctor", "--skip-model-check"];
   if (applied.is_git_repo) docArgs.push("--repo", targetDir);
@@ -205,6 +212,7 @@ export async function runNodeWizard(options: WizardOptions): Promise<number> {
   let userLanguage = defaults.user_language;
   let providers = defaults.providers;
   let costProfile: CostProfile = defaults.cost_profile;
+  const autoUpdateEnabled = Boolean(defaults.auto_update);
   let preserveManifest = (options.preset ?? "auto") === "auto" && !options.costProfile;
   const checkModels = () => runRiglockInTerminal([
     "models", "check", "--startup", "--target-dir", targetDir, "--host", host,
@@ -280,7 +288,7 @@ export async function runNodeWizard(options: WizardOptions): Promise<number> {
     }
     console.log(`  ${pal.green("✓")}  Doctor status: ${doc.status}`);
     if (!options.dryRun) {
-      console.log(`  ${pal.gray("ℹ")}  Auto-update is ON (minor/patch only). Disable: riglock config set auto_update false`);
+      console.log(`  ${pal.gray("ℹ")}  ${formatAutoUpdateStatus(autoUpdateEnabled)}`);
     }
     console.log(`  ${pal.green("└")}  ${pal.green(options.dryRun ? "RigLock dry-run finished." : "RigLock is ready.")}`);
     console.log();
@@ -454,11 +462,11 @@ export async function runNodeWizard(options: WizardOptions): Promise<number> {
 
   if (offerExtras) {
     const autoUpd = await p.confirm({
-      message: "Keep automatic updates enabled? (opt out anytime via 'riglock config set auto_update false')",
-      initialValue: true,
+      message: "Enable automatic updates for future CLI runs? (opt out anytime via 'riglock config set auto_update false')",
+      initialValue: autoUpdateEnabled,
     });
-    if (!p.isCancel(autoUpd) && autoUpd === false) {
-      runRiglockInTerminal(["config", "set", "auto_update", "false"]);
+    if (!p.isCancel(autoUpd)) {
+      runRiglockInTerminal(["config", "set", "auto_update", autoUpd ? "true" : "false"]);
     }
   }
 

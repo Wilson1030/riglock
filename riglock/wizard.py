@@ -475,6 +475,7 @@ def resolve_wizard_defaults(
         "cost_profile": selected_cost_profile,
         "providers": selected_providers,
         "reconfigure": reconfigure,
+        "auto_update": _auto_update_enabled(),
     }
 
 
@@ -625,6 +626,18 @@ def apply_configuration(
         "hook": hook_res,
         "exclude": exclude_res,
     }
+
+
+def _auto_update_enabled() -> bool:
+    from riglock.updater import get_config
+
+    return bool(get_config()["auto_update"])
+
+
+def _auto_update_status_line() -> str:
+    if _auto_update_enabled():
+        return "Auto-update is ON (minor/patch only). Disable: riglock config set auto_update false"
+    return "Auto-update is OFF by default (enable with: riglock config set auto_update true)"
 
 
 def run_wizard(
@@ -853,7 +866,7 @@ def run_wizard(
                 auto_upd_choice, _ = ui.select_one(
                     "Automatic updates for future CLI runs:",
                     [
-                        ("on", "Enable auto-update (recommended; opt out anytime via 'riglock config set auto_update false')"),
+                        ("on", "Enable auto-update (minor/patch only; opt out anytime via 'riglock config set auto_update false')"),
                         ("off", "Disable auto-update (keep update reminders only)"),
                     ],
                     0 if get_config()["auto_update"] else 1,
@@ -876,7 +889,7 @@ def run_wizard(
                     ("riglock reconfigure", "Re-run this wizard to update providers or host"),
                 ])
             if not json_output and not interactive and not dry_run:
-                ui.info("Auto-update is ON (minor/patch only). Disable: riglock config set auto_update false")
+                ui.info(_auto_update_status_line())
             step = 6
 
     return {
