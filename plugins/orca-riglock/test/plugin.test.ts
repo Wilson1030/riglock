@@ -1,5 +1,6 @@
 import startWorker, { deactivate as stopWorker, type WorkerViewPayload } from "../src/worker.js";
 import assert from "node:assert/strict";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, toNamespacedPath } from "node:path";
@@ -634,25 +635,59 @@ describe("silent lifecycle hook and plugin activation", () => {
   });
 
   it("terminates descendant holding stdio open and settles within bounded cleanup", async () => {
-    const parentScript = [
-      "const { spawn } = require('node:child_process');",
-      "const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 2500)'], { stdio: 'inherit' });",
-      "process.stdout.write(String(child.pid) + '\\n');",
-      "setTimeout(() => {}, 2500);",
-    ].join(" ");
-    const started = Date.now();
-    const client = new RigLockCliClient({
-      cliCommand: process.execPath,
-      cliPrefixArgs: ["-e", parentScript],
-      timeoutMs: 120,
-    });
-    const res = await client.check(tmpdir());
-    const elapsedMs = Date.now() - started;
-    assert.equal(res.ok, false);
-    assert.equal(res.displayStatus, "UNMEASURED");
-    assert.equal(res.failClosed, true);
-    assert.match(res.error ?? "", /timed out/);
-    assert.ok(elapsedMs < 1500, `expected bounded timeout cleanup, got ${elapsedMs}ms`);
+    const tempDir = await mkdtemp(join(tmpdir(), "orca-riglock-desc-"));
+    const pidFile = join(tempDir, "child.pid");
+    let childPid: number | null = null;
+    try {
+      const parentScript = [
+        "const { spawn } = require('node:child_process');",
+        "const fs = require('node:fs');",
+        "const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 5000)'], { stdio: 'inherit' });",
+        `fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid), 'utf8');`,
+        "setTimeout(() => {}, 5000);",
+      ].join(" ");
+      const started = Date.now();
+      const client = new RigLockCliClient({
+        cliCommand: process.execPath,
+        cliPrefixArgs: ["-e", parentScript],
+        timeoutMs: 250,
+      });
+      const res = await client.check(tmpdir());
+      const elapsedMs = Date.now() - started;
+      assert.equal(res.ok, false);
+      assert.equal(res.displayStatus, "UNMEASURED");
+      assert.equal(res.failClosed, true);
+      assert.match(res.error ?? "", /timed out/);
+      assert.ok(elapsedMs < 1500, `expected bounded timeout cleanup, got ${elapsedMs}ms`);
+
+      assert.ok(existsSync(pidFile), "expected descendant PID file to be written before timeout");
+      childPid = Number(readFileSync(pidFile, "utf8").trim());
+      assert.ok(Number.isInteger(childPid) && childPid > 0, `invalid descendant PID: ${childPid}`);
+
+      const isAlive = (pid: number): boolean => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch (err) {
+          return (err as NodeJS.ErrnoException).code === "EPERM";
+        }
+      };
+
+      const deadline = Date.now() + 1000;
+      while (isAlive(childPid) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.equal(isAlive(childPid), false, `descendant PID ${childPid} was still alive after timeout`);
+    } finally {
+      if (childPid !== null && childPid > 0) {
+        try {
+          process.kill(childPid, "SIGKILL");
+        } catch {
+          // Descendant already terminated.
+        }
+      }
+      await rm(tempDir, { recursive: true, force: true });
+    }
   });
 
   it("coalesces overlapping refreshes and wires activate/deactivate commands", async () => {
@@ -824,7 +859,7 @@ it("keeps panel and command neutral before focus and after a null focus event", 
 
 if (process.platform === "win32") {
   it("matches Windows named-home expansion and rejects ambiguous sibling profiles", () => {
-    const repo = tmpdir();
+    const repo = realpathSync(tmpdir());
     const profile = join(repo, "FixtureUser");
     const env = { USERNAME: "FixtureUser", USERPROFILE: profile };
     const root = (value: string, home = profile) => dirname(dirname(resolveChecksDir(repo, {
@@ -838,7 +873,7 @@ if (process.platform === "win32") {
 
   // CHANGED Exercise plain scrubbed objects, where Windows key lookup is not automatic.
   it("resolves profile variables and drive-qualified fallback like ntpath", () => {
-    const repo = tmpdir();
+    const repo = realpathSync(tmpdir());
     const home = join(repo, "FixtureUser");
     const custom = join(repo, "CustomProfile");
     const current = "~FixtureUser/state";

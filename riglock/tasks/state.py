@@ -320,16 +320,17 @@ def _canonical_path(raw: str) -> str:
     return path.casefold() if os.name == "nt" else path
 
 
-def _restore_incomplete_merge(repo: Path, main: str, head: str) -> None:
-    # // CHANGED Restore only staged task deltas whose index content matches the gated head.
+def _restore_incomplete_merge(repo: Path, main: str, head: str) -> list[str]:
+    # // CHANGED Use conservative index-only recovery so concurrent editor saves are never overwritten.
     if _out(repo, "rev-parse", "HEAD") != main or _git(repo, "merge-base", "--is-ancestor", main, head, check=False).returncode:
-        return
+        return []
     # // CHANGED Never disturb a different merge, including a multi-head merge.
     marker = Path(_out(repo, "rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD"))
     expected = [_out(repo, "rev-parse", "--verify", head).encode()]
     merging = marker.exists()
     if merging and marker.read_bytes().splitlines() != expected:
-        return
+        return []
+    remaining: list[str] = []
     changes = _git(repo, "diff", "--no-renames", "--name-only", "-z", main, head, "--").stdout
     for name in changes.split("\0"):
         if not name or "\ufffd" in name:
@@ -337,16 +338,13 @@ def _restore_incomplete_merge(repo: Path, main: str, head: str) -> None:
         path = f":(literal){name}"
         if _git(repo, "diff", "--cached", "--quiet", head, "--", path, check=False).returncode:
             continue
-        flags = ["--staged"]
-        # // CHANGED Include ignored files under directories replacing tracked files.
-        recreated = (repo / name).exists() and not _git(repo, "ls-files", "-z", "--", path).stdout
-        untracked = _git(repo, "ls-files", "--others", "-z", "--", path).stdout
-        if (not recreated and not untracked
-                and _git(repo, "diff", "--quiet", "--", path, check=False).returncode == 0):
-            flags.append("--worktree")
-        _git(repo, "restore", "--source", main, *flags, "--", path)
+        _git(repo, "restore", "--source", main, "--staged", "--", path)
+        if (_git(repo, "diff", "--quiet", main, "--", path, check=False).returncode
+                or _git(repo, "ls-files", "--others", "-z", "--", path).stdout):
+            remaining.append(name)
     if merging and marker.exists() and marker.read_bytes().splitlines() == expected:
         _git(repo, "merge", "--quit")  # // CHANGED Leave unrelated edits intact.
+    return remaining
 
 
 def _clean(repo: Path) -> bool:
@@ -1636,9 +1634,13 @@ class TaskManager:
         except subprocess.TimeoutExpired as exc:
             merged_sha = _main_sha(self.repo)
             if _out(self.repo, "show", "-s", "--format=%P", merged_sha).split() != [main_sha, head]:
+                remaining: list[str] = []
                 if merged_sha == main_sha:
-                    _restore_incomplete_merge(self.repo, main_sha, head)
-                raise TaskError("MERGE_FAILED", "Timed out without a confirmed merge on main.") from exc
+                    remaining = _restore_incomplete_merge(self.repo, main_sha, head)
+                detail = "Timed out without a confirmed merge on main."
+                if remaining:
+                    detail += f" Remaining worktree changes require manual review before retrying: {', '.join(remaining[:10])}."
+                raise TaskError("MERGE_FAILED", detail) from exc
         else:
             if merged.returncode != 0:
                 raise TaskError("MERGE_FAILED", f"Local merge failed; main untouched.\n{(merged.stderr or merged.stdout)[-600:]}")

@@ -7,6 +7,7 @@ strictly for JSON-RPC messages; diagnostics go to stderr only.
 from __future__ import annotations
 
 import json
+import sqlite3
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor  # // CHANGED
@@ -528,6 +529,15 @@ class RigLockMCPServer:
         )
         return _tool_result(out, is_error=(out.get("status") != "ready"))
 
+    def _discover_host(self, client_name: str) -> dict[str, Any]:
+        store = self._state_store() if (self.repo / ".riglock").is_dir() else None
+        if store is not None:
+            try:
+                return discover_host_level1(client_name, store=store)
+            except sqlite3.OperationalError:
+                pass
+        return discover_host_level1(client_name, store=None)
+
     def _resolve_tool_handler(self, name: Any) -> Callable[[dict[str, Any]], dict[str, Any]] | None:
         handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
             "acquire_scope": self._call_acquire_scope,
@@ -577,10 +587,7 @@ class RigLockMCPServer:
             client_info = params.get("clientInfo")
             self.client_info = dict(client_info) if isinstance(client_info, dict) else {}
             client_name = str(self.client_info.get("name") or "")
-            discovery = discover_host_level1(
-                client_name,
-                store=self._state_store() if (self.repo / ".riglock").is_dir() else None,
-            )
+            discovery = self._discover_host(client_name)
             result = {
                 "protocolVersion": proto,
                 "capabilities": {

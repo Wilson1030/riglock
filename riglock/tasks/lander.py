@@ -178,6 +178,9 @@ def default_tree_gate(repo: Path, candidate_sha: str, tree_sha: str, changed_pat
             compile(_bytes(repo, "cat-file", "blob", f"{tree_sha}:{rel}"), rel, "exec", dont_inherit=True)
         except SyntaxError as exc:
             violations.append({"code": "SYNTAX_ERROR", "file": rel, "line": exc.lineno or 0, "message": exc.msg})
+        except RecursionError:
+            violations.append({"code": "SYNTAX_ERROR", "file": rel, "line": 0,
+                               "message": "Compiler recursion limit exceeded while parsing file."})
         except subprocess.CalledProcessError:
             violations.append({"code": "UNREADABLE_BLOB", "file": rel})
     return {"status": "fail" if violations else "pass", "evaluated": True, "gate_name": "default_tree_gate",

@@ -290,8 +290,11 @@ class ReviewTests(unittest.TestCase):
             with self.assertRaises(state.TaskError) as caught:
                 self.manager.merge("example")
             self.assertEqual(caught.exception.code, "MERGE_FAILED")
+            self.assertIn("notes.md", str(caught.exception))
             self.assertIsNotNone(self.manager.load("example")["lock"])
-            self.assertEqual(_git(self.repo, "status", "--porcelain"), "")
+            self.assertEqual(_git(self.repo, "diff", "--cached", "--name-only"), "")
+            self.assertEqual(_git(self.repo, "status", "--porcelain"), "?? notes.md")
+            (self.repo / "notes.md").unlink()
             complete = True
             result = self.manager.merge("example")
         self.assertEqual(result["merged_sha"], _git(self.repo, "rev-parse", "main"))
@@ -397,10 +400,11 @@ class ReviewTests(unittest.TestCase):
         (repo / "src/core.py").write_bytes(b"user edit\n")
         (repo / "extra.txt").write_bytes(b"unrelated\n")
         _git(repo, "add", "extra.txt")
-        state._restore_incomplete_merge(repo, before, "feature")
+        remaining = state._restore_incomplete_merge(repo, before, "feature")
         self.assertEqual(_git(repo, "diff", "--cached", "--name-only"), "extra.txt")
         self.assertEqual((repo / "src/core.py").read_bytes(), b"user edit\n")
-        self.assertFalse((repo / "notes.md").exists())
+        self.assertTrue((repo / "notes.md").exists())
+        self.assertEqual(sorted(remaining), ["notes.md", "src/core.py"])
 
     # // CHANGED Reproduce timeout recovery with real Git metadata and worktrees.
     def test_commit_msg_timeout_quits_only_matching_merge(self) -> None:
@@ -447,11 +451,54 @@ class ReviewTests(unittest.TestCase):
         with patch.object(state, "_git", timeout), self.assertRaises(state.TaskError) as caught:
             self.manager.merge("example")
         self.assertEqual(caught.exception.code, "MERGE_FAILED")
+        self.assertIn("notes.md", str(caught.exception))
         self.assertFalse(marker.exists())
-        self.assertFalse((repo / "notes.md").exists())
+        self.assertEqual(_git(repo, "diff", "--cached", "--name-only"), "")
+        self.assertTrue((repo / "notes.md").exists())
+        (repo / "notes.md").unlink()
         hook.unlink()
         self.commit("later.txt", "ordinary")
         self.assertEqual(_git(repo, "show", "-s", "--format=%P"), main)
+
+    def test_lander_bounces_recursion_error_and_continues_fifo(self) -> None:
+        _git(self.repo, "switch", "-c", "deep", "main")
+        self.commit("deep.py", "x = " + " + ".join(["1"] * 4000) + "\n")
+        _git(self.repo, "switch", "-c", "good", "main")
+        self.commit("good.py", "VALUE = 1\n")
+        _git(self.repo, "switch", "--detach", "main")
+        lander.enqueue_candidate(self.repo, "deep", owner="a", issue_or_pr="#1")
+        lander.enqueue_candidate(self.repo, "good", owner="b", issue_or_pr="#2")
+        first = lander.process_next(self.repo)
+        self.assertEqual(first["status"], "bounced")
+        self.assertEqual(first["gate"]["violations"][0]["code"], "SYNTAX_ERROR")
+        second = lander.process_next(self.repo)
+        self.assertEqual(second["status"], "landed", second)
+
+    def test_mcp_initialize_survives_busy_state_db(self) -> None:
+        import sqlite3
+
+        db = self.repo / ".riglock" / "state.db"
+        db.parent.mkdir(parents=True, exist_ok=True)
+        lock = sqlite3.connect(db)
+        lock.execute("CREATE TABLE other (id INTEGER PRIMARY KEY)")
+        lock.commit()
+        lock.execute("BEGIN IMMEDIATE")
+        try:
+            server = mcp_server.RigLockMCPServer(self.repo)
+            with patch.object(server, "_state_store") as mock_store:
+                mock_store.return_value._connect.side_effect = sqlite3.OperationalError("database is locked")
+                resp = server.handle_request({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2024-11-05", "clientInfo": {"name": "orca"}},
+                })
+            assert resp is not None
+            self.assertIn("result", resp)
+            self.assertEqual(resp["result"]["riglockDiscovery"]["level"], 1)
+        finally:
+            lock.rollback()
+            lock.close()
 
     def test_restore_preserves_untracked_descendants(self) -> None:
         repo = self.repo
