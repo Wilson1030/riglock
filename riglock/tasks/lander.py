@@ -329,6 +329,46 @@ def enqueue_candidate(
     }
 
 
+def _rows_to_queue(rows: list[Any]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        try:
+            res = json.loads(str(row["result_json"]))
+        except json.JSONDecodeError:
+            res = {}
+        out.append(
+            {
+                "seq": int(row["seq"]),
+                "entry_id": str(row["entry_id"]),
+                "candidate_ref": str(row["candidate_ref"]),
+                "target_branch": str(row["target_branch"]),
+                "owner": str(row["owner"]),
+                "issue_or_pr": str(row["issue_or_pr"]),
+                "status": str(row["status"]),
+                "result": res if isinstance(res, dict) else {},
+                "enqueued_at": float(row["enqueued_at"]),
+                "updated_at": float(row["updated_at"]),
+            }
+        )
+    return out
+
+
+def _list_queue_from_store(store: StateStore, *, status_filter: str | None = None) -> list[dict[str, Any]]:
+    with closing(store._connect()) as conn:
+        if status_filter:
+            rows = conn.execute(
+                f"SELECT seq, entry_id, candidate_ref, target_branch, owner, issue_or_pr, status, result_json, enqueued_at, updated_at "
+                f"FROM {LAND_QUEUE_TABLE} WHERE status = ? ORDER BY seq ASC",
+                (status_filter,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                f"SELECT seq, entry_id, candidate_ref, target_branch, owner, issue_or_pr, status, result_json, enqueued_at, updated_at "
+                f"FROM {LAND_QUEUE_TABLE} ORDER BY seq ASC"
+            ).fetchall()
+    return _rows_to_queue(rows)
+
+
 def list_queue(
     repo: str | Path,
     *,
@@ -357,27 +397,7 @@ def list_queue(
         if "no such table" in str(exc):
             return []
         raise
-    out: list[dict[str, Any]] = []
-    for row in rows:
-        try:
-            res = json.loads(str(row["result_json"]))
-        except json.JSONDecodeError:
-            res = {}
-        out.append(
-            {
-                "seq": int(row["seq"]),
-                "entry_id": str(row["entry_id"]),
-                "candidate_ref": str(row["candidate_ref"]),
-                "target_branch": str(row["target_branch"]),
-                "owner": str(row["owner"]),
-                "issue_or_pr": str(row["issue_or_pr"]),
-                "status": str(row["status"]),
-                "result": res if isinstance(res, dict) else {},
-                "enqueued_at": float(row["enqueued_at"]),
-                "updated_at": float(row["updated_at"]),
-            }
-        )
-    return out
+    return _rows_to_queue(rows)
 
 
 def _claim_next_entry(store: StateStore, *, ts: float) -> dict[str, Any] | None:
@@ -464,7 +484,7 @@ def _writer(db: Path) -> Iterator[bool]:
 
 def _recover(repo: Path, store: StateStore, ts: float) -> dict[str, dict[str, Any]]:
     confirmed: dict[str, dict[str, Any]] = {}  # // CHANGED
-    for row in list_queue(repo, status_filter="in_progress", db_path=store.db_path):
+    for row in _list_queue_from_store(store, status_filter="in_progress"):
         intent = row["result"]
         commit = intent.get("merge_commit")
         ref = "refs/heads/" + row["target_branch"].removeprefix("refs/heads/")
@@ -540,7 +560,7 @@ def process_next(
         if not acquired:
             return {"schema": LAND_SCHEMA, "status": "busy", "code": "LAND_BUSY"}
         if dry_run:
-            queue = list_queue(path, status_filter="queued", db_path=store.db_path)
+            queue = _list_queue_from_store(store, status_filter="queued")
             item = queue[0] if queue else None
         else:
             _recover(path, store, ts)

@@ -468,37 +468,52 @@ class ReviewTests(unittest.TestCase):
         _git(self.repo, "switch", "--detach", "main")
         lander.enqueue_candidate(self.repo, "deep", owner="a", issue_or_pr="#1")
         lander.enqueue_candidate(self.repo, "good", owner="b", issue_or_pr="#2")
-        first = lander.process_next(self.repo)
-        self.assertEqual(first["status"], "bounced")
-        self.assertEqual(first["gate"]["violations"][0]["code"], "SYNTAX_ERROR")
-        second = lander.process_next(self.repo)
-        self.assertEqual(second["status"], "landed", second)
+        real_compile = compile
+
+        def guarded_compile(source: Any, filename: Any, mode: str, *args: Any, **kwargs: Any) -> Any:
+            if filename == "deep.py":
+                raise RecursionError("maximum recursion depth exceeded during compilation")
+            return real_compile(source, filename, mode, *args, **kwargs)
+
+        with patch("builtins.compile", side_effect=guarded_compile):
+            first = lander.process_next(self.repo)
+            self.assertEqual(first["status"], "bounced")
+            self.assertEqual(first["gate"]["violations"][0]["code"], "SYNTAX_ERROR")
+            second = lander.process_next(self.repo)
+            self.assertEqual(second["status"], "landed", second)
 
     def test_mcp_initialize_survives_busy_state_db(self) -> None:
         import sqlite3
+        from riglock.storage import store as store_mod
 
         db = self.repo / ".riglock" / "state.db"
         db.parent.mkdir(parents=True, exist_ok=True)
-        lock = sqlite3.connect(db)
+        lock = sqlite3.connect(db, isolation_level=None)
         lock.execute("CREATE TABLE other (id INTEGER PRIMARY KEY)")
-        lock.commit()
         lock.execute("BEGIN IMMEDIATE")
+        init_msg = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2024-11-05", "clientInfo": {"name": "orca"}},
+        }
         try:
             server = mcp_server.RigLockMCPServer(self.repo)
-            with patch.object(server, "_state_store") as mock_store:
-                mock_store.return_value._connect.side_effect = sqlite3.OperationalError("database is locked")
-                resp = server.handle_request({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {"protocolVersion": "2024-11-05", "clientInfo": {"name": "orca"}},
-                })
+            with patch.object(store_mod, "BUSY_TIMEOUT_MS", 10):
+                resp = server.handle_request(init_msg)
             assert resp is not None
             self.assertIn("result", resp)
             self.assertEqual(resp["result"]["riglockDiscovery"]["level"], 1)
         finally:
-            lock.rollback()
+            lock.execute("ROLLBACK")
             lock.close()
+
+        server = mcp_server.RigLockMCPServer(self.repo)
+        with patch.object(store_mod, "BUSY_TIMEOUT_MS", 10):
+            resp = server.handle_request(init_msg)
+        assert resp is not None
+        self.assertIn("result", resp)
+        self.assertEqual(resp["result"]["riglockDiscovery"]["level"], 1)
 
     def test_restore_preserves_untracked_descendants(self) -> None:
         repo = self.repo

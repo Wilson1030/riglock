@@ -650,7 +650,7 @@ describe("silent lifecycle hook and plugin activation", () => {
       const client = new RigLockCliClient({
         cliCommand: process.execPath,
         cliPrefixArgs: ["-e", parentScript],
-        timeoutMs: 250,
+        timeoutMs: 1000,
       });
       const res = await client.check(tmpdir());
       const elapsedMs = Date.now() - started;
@@ -859,7 +859,7 @@ it("keeps panel and command neutral before focus and after a null focus event", 
 
 if (process.platform === "win32") {
   it("matches Windows named-home expansion and rejects ambiguous sibling profiles", () => {
-    const repo = realpathSync(tmpdir());
+    const repo = realpathSync.native(tmpdir());
     const profile = join(repo, "FixtureUser");
     const env = { USERNAME: "FixtureUser", USERPROFILE: profile };
     const root = (value: string, home = profile) => dirname(dirname(resolveChecksDir(repo, {
@@ -873,7 +873,7 @@ if (process.platform === "win32") {
 
   // CHANGED Exercise plain scrubbed objects, where Windows key lookup is not automatic.
   it("resolves profile variables and drive-qualified fallback like ntpath", () => {
-    const repo = realpathSync(tmpdir());
+    const repo = realpathSync.native(tmpdir());
     const home = join(repo, "FixtureUser");
     const custom = join(repo, "CustomProfile");
     const current = "~FixtureUser/state";

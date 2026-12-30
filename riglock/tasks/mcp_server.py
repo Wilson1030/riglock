@@ -23,7 +23,7 @@ from riglock.bridge import (
     set_host_tier,
 )
 from riglock.dispatch import DispatchError
-from riglock.storage.store import StateStore
+from riglock.storage.store import LeaseContentionError, StateStore
 from riglock.tasks import TaskError, TaskManager
 import riglock.tasks.claims as claims_mod
 import riglock.tasks.invariants as invariants
@@ -530,11 +530,11 @@ class RigLockMCPServer:
         return _tool_result(out, is_error=(out.get("status") != "ready"))
 
     def _discover_host(self, client_name: str) -> dict[str, Any]:
-        store = self._state_store() if (self.repo / ".riglock").is_dir() else None
-        if store is not None:
+        if (self.repo / ".riglock").is_dir():
             try:
+                store = self._state_store()
                 return discover_host_level1(client_name, store=store)
-            except sqlite3.OperationalError:
+            except (sqlite3.OperationalError, LeaseContentionError):
                 pass
         return discover_host_level1(client_name, store=None)
 
