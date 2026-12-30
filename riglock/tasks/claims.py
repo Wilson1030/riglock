@@ -15,7 +15,7 @@ import sqlite3
 import subprocess
 import time
 from collections.abc import Callable, Sequence
-from pathlib import Path
+from pathlib import Path, PureWindowsPath  # // CHANGED
 from typing import Any
 
 from riglock.harnesses.symbol_graph import testmap
@@ -92,7 +92,15 @@ def _ensure_table(store: StateStore) -> None:
 
 
 def _normalize_paths(paths: Sequence[str]) -> list[str]:
-    out = sorted({normalize_posix_path(str(p)) for p in paths if str(p).strip()})
+    cleaned: set[str] = set()  # // CHANGED
+    for raw in paths:
+        if not str(raw).strip():
+            continue
+        path = normalize_posix_path(str(raw))
+        if PureWindowsPath(path).anchor or ".." in path.split("/"):
+            raise ClaimError("INVALID_CLAIM_PATH", f"Expected a repository-relative path: {raw!r}")
+        cleaned.add("/".join(part for part in path.split("/") if part not in ("", ".")) or "**")
+    out = sorted(cleaned)
     if not out:
         raise ClaimError("EMPTY_PATHS", "At least one repository-relative path or glob is required.")
     return out
@@ -228,18 +236,20 @@ def _read_active_rows(conn: sqlite3.Connection, *, ts: float, include_expired: b
 
 
 def _export_claims_json(repo: Path, store: StateStore, *, now: float) -> Path:
-    claims = _list_claims_from_store(store, include_expired=False, now=now)
-    payload = {
-        "schema": CLAIMS_SCHEMA,
-        "claims": claims,
-    }
     dest = _export_path(repo)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(
-        json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-        newline="\n",
-    )
+    temp = dest.with_suffix(f".{secrets.token_hex(8)}.tmp")
+    conn = store._connect()
+    try:  # // CHANGED Serialize snapshot and atomic publication with registry writes.
+        conn.execute("BEGIN IMMEDIATE")
+        payload = {"schema": CLAIMS_SCHEMA, "claims": _read_active_rows(conn, ts=now)}
+        temp.write_text(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+                        encoding="utf-8", newline="\n")
+        temp.replace(dest)
+        conn.execute("COMMIT")
+    finally:
+        conn.close()
+        temp.unlink(missing_ok=True)
     return dest
 
 
@@ -284,7 +294,7 @@ def acquire_claim(
     export: bool = True,
     before_commit: Callable[[], None] | None = None,  # // CHANGED
 ) -> dict[str, Any]:
-    """Atomically acquire a repo/issue-level scope claim inside one BEGIN IMMEDIATE transaction."""
+    """Acquire or extend an owner/issue reservation. Release explicitly to drop paths."""
     repo_path = Path(repo).expanduser().resolve()
     clean_owner = str(owner or "").strip()
     clean_issue = str(issue_or_pr or "").strip()
@@ -294,7 +304,6 @@ def acquire_claim(
         raise ClaimError("INVALID_ISSUE", "issue_or_pr is required.")
     norm_paths = _normalize_paths(paths)
     ttl = max(1.0, float(ttl_sec))
-    ts = time.time() if now is None else float(now)
 
     store = StateStore(db_path if db_path is not None else _db_path(repo_path))
     _ensure_table(store)
@@ -303,13 +312,18 @@ def acquire_claim(
     sym_graph = testmap(repo_path) if (check_semantic and repo_path.is_dir()) else None
 
     claim_id = ""
-    expires_at = ts + ttl
     conflicts: list[dict[str, Any]] = []
 
     conn = store._connect()
     try:
         conn.execute("BEGIN IMMEDIATE")
+        ts = time.time() if now is None else float(now)  # // CHANGED TTL starts under lock.
+        expires_at = ts + ttl
         existing = _read_active_rows(conn, ts=ts, include_expired=False)
+        existing_same = next((c for c in existing if c["owner"] == clean_owner
+                              and c["issue_or_pr"] == clean_issue), None)
+        if existing_same:  # // CHANGED Reacquisition extends the existing reservation.
+            norm_paths = sorted(set(norm_paths).union(existing_same["paths"]))
         conflicts = detect_claim_conflicts(
             repo_path,
             norm_paths,
@@ -323,10 +337,6 @@ def acquire_claim(
         if conflicts:
             conn.execute("ROLLBACK")
         else:
-            existing_same = next(
-                (c for c in existing if c["owner"] == clean_owner and c["issue_or_pr"] == clean_issue),
-                None,
-            )
             claim_id = str(existing_same["claim_id"]) if existing_same else f"claim-{secrets.token_hex(6)}"
             conn.execute(f"DELETE FROM {CLAIMS_TABLE} WHERE expires_at <= ? OR status != 'active'", (ts,))
             conn.execute(

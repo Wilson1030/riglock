@@ -1296,14 +1296,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "hotspots":
         return _handle_hotspots_command(args)
 
-    if args.command == "claim":
-        return _handle_claim_command(args)
+    if args.command in ("claim", "land", "bridge"):  # // CHANGED
+        import sqlite3
+        import subprocess
+        from riglock.bridge import BridgeError
+        from riglock.tasks.claims import ClaimError
+        from riglock.tasks.lander import LandError
+        from riglock.storage.store import LeaseContentionError
 
-    if args.command == "land":
-        return _handle_land_command(args)
-
-    if args.command == "bridge":
-        return _handle_bridge_command(args)
+        try:
+            if args.command == "claim":
+                return _handle_claim_command(args)
+            if args.command == "land":
+                return _handle_land_command(args)
+            return _handle_bridge_command(args)
+        except (ClaimError, LandError, BridgeError) as exc:
+            _emit_json({"status": "fail", "code": exc.code, "error": str(exc), **exc.extra})
+        except (OSError, subprocess.SubprocessError, sqlite3.Error, LeaseContentionError) as exc:
+            _emit_json({"status": "fail", "code": f"{args.command.upper()}_FAILED", "error": str(exc)})
+        return 1
 
     if args.command in ("init", "reconfigure"):
         from riglock.wizard import run_wizard

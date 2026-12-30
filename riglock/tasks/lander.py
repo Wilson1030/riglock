@@ -138,7 +138,7 @@ def _scratch_repo(repo: Path, directory: str) -> Path:
 
 
 def _replay(repo: Path, target: str, candidate: str) -> dict[str, Any]:
-    """Replay each first-parent delta onto the current queue tip without checking out files."""
+    """Replay linear deltas or integrate the resolved tree of a nonlinear candidate."""
     base_result = _git(repo, "merge-base", target, candidate)  # // CHANGED
     if base_result.returncode == 1:
         return {"conflict_files": [], "reason": "Candidate and target have no common ancestor."}
@@ -148,10 +148,13 @@ def _replay(repo: Path, target: str, candidate: str) -> dict[str, Any]:
     if base == target:
         head = candidate
     else:
-        commits = _bytes(repo, "rev-list", "--reverse", "--first-parent", f"{base}..{candidate}")
-        for commit in commits.decode().splitlines():
+        # // CHANGED For nonlinear history let Git compute the net delta including merge resolutions.
+        history = _bytes(repo, "rev-list", "--reverse", "--parents", f"{target}..{candidate}").decode().splitlines()
+        nonlinear = any(len(line.split()) > 2 for line in history)
+        for commit in ([candidate] if nonlinear else [line.split()[0] for line in history]):
+            options = [] if nonlinear else ["--merge-base=" + commit + "^1"]
             proc = _git(repo, "merge-tree", "--write-tree", "--name-only", "-z",
-                        "--merge-base=" + commit + "^1", head, commit)
+                        *options, head, commit)
             fields = proc.stdout.split("\0")
             if proc.returncode:
                 return {"conflict_files": fields[1:fields.index("", 1)] if "" in fields[1:] else [],
@@ -244,17 +247,24 @@ def _check(repo: Path, scratch: Path, candidate_ref: str, target_branch: str, ow
     if not target or not candidate:
         code = "TARGET_REF_NOT_FOUND" if not target else "CANDIDATE_REF_NOT_FOUND"
         return {**_bounce(result, code, "Verify target and candidate refs."), "status": "error"}
-    replay = _replay(scratch, target, candidate)
+    try:  # // CHANGED Reject malformed candidate data before any publication intent.
+        replay = _replay(scratch, target, candidate)
+        if "tree_sha" in replay:
+            changed = _paths(scratch, target, replay["tree_sha"])
+    except UnicodeDecodeError as exc:
+        return _bounce(result, "INVALID_CANDIDATE_ENCODING", str(exc))
     if "reason" in replay:
         return _bounce(result, "MERGE_CONFLICT", replay["reason"], conflict_files=replay["conflict_files"],
                        rebase_required=True, next_action="Resolve conflicts on the candidate and retry.")
     result.update(replay)
     tree = replay["tree_sha"]
-    changed = _paths(scratch, target, tree)
     result["changed_paths"] = changed
     if check_claims and changed:
-        claims = claims_mod.check_claim_conflicts(repo, changed, owner=owner, issue_or_pr=issue,
-                                                 check_semantic=semantic, now=now, db_path=db)
+        try:
+            claims = claims_mod.check_claim_conflicts(repo, changed, owner=owner, issue_or_pr=issue,
+                                                     check_semantic=semantic, now=now, db_path=db)
+        except claims_mod.ClaimError as exc:  # // CHANGED Unsupported Git paths are terminal too.
+            return _bounce(result, exc.code, str(exc))
         if claims["status"] == "conflict":
             return _bounce(result, "SCOPE_CLAIM_CONFLICT", "Active scope overlap.", claim_conflicts=claims["conflicts"])
     if gate is None:
@@ -456,7 +466,8 @@ def _recover(repo: Path, store: StateStore, ts: float) -> None:
             _finalize_entry(store, row["entry_id"], "queued", {"attempt": intent.get("attempt", 0)}, ts=ts)
 
 
-def _publish(repo: Path, scratch: Path, store: StateStore, check: dict[str, Any], ts: float) -> dict[str, Any]:
+def _publish(repo: Path, scratch: Path, store: StateStore, check: dict[str, Any], ts: float,
+             item: dict[str, Any], check_claims: bool, semantic: bool, now: float | None) -> dict[str, Any]:
     ref = "refs/heads/" + check["target_branch"].removeprefix("refs/heads/")
     if check["gate"].get("status") not in ("pass", "ok"):
         return _bounce(check, "GATE_REQUIRED", "Landing requires a verified gate.")
@@ -470,10 +481,22 @@ def _publish(repo: Path, scratch: Path, store: StateStore, check: dict[str, Any]
     landed = {**check, "status": "landed", "code": "LANDED", "merge_commit": commit}
     if not _finalize_entry(store, check["entry_id"], "in_progress", landed, ts=ts):
         raise LandError("QUEUE_CHANGED", "Queue ownership lost before publication.")
-    try:  # // CHANGED Occupancy is checked inside the checkout exclusion window.
-        update = _git(repo, "update-ref", "--no-deref", ref, commit, check["target_sha"])
-    except LandError as exc:
-        return _bounce(check, exc.code, str(exc))
+    # // CHANGED Hold the shared claim writer lock from final validation through ref CAS.
+    with closing(store._connect()) as conn:
+        if check_claims and check["changed_paths"]:
+            conn.execute("BEGIN IMMEDIATE")
+            stamp = time.time() if now is None else now
+            active = claims_mod._read_active_rows(conn, ts=stamp)
+            conflicts = claims_mod.detect_claim_conflicts(
+                repo, check["changed_paths"], active, owner=item["owner"], issue_or_pr=item["issue_or_pr"],
+                now=stamp, check_semantic=semantic,
+            )
+            if conflicts:
+                return _bounce(check, "SCOPE_CLAIM_CONFLICT", "Active scope overlap.", claim_conflicts=conflicts)
+        try:
+            update = _git(repo, "update-ref", "--no-deref", ref, commit, check["target_sha"])
+        except LandError as exc:
+            return _bounce(check, exc.code, str(exc))
     if update.returncode:
         return _bounce(check, "TARGET_MOVED", "Target moved during publication.", rebase_required=True)
     return landed
@@ -508,7 +531,7 @@ def process_next(
                     return {**result, "dry_run": True}
                 result["attempt"] = item["attempt"]
                 if result["status"] == "ready":
-                    result = _publish(path, scratch, store, result, ts)
+                    result = _publish(path, scratch, store, result, ts, item, check_claims, check_semantic, now)
                 if result.get("bounce_packet"):
                     result["bounce_packet"].update(owner=item["owner"], entry_id=item["entry_id"],
                                                    retry_budget=int(bool(item["owner"]) and not item["attempt"]))

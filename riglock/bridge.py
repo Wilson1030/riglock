@@ -14,7 +14,6 @@ from __future__ import annotations
 import http.client  # // CHANGED
 import json
 import os
-import re
 import subprocess
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
@@ -623,7 +622,12 @@ def load_host_profile(store: StateStore, host_name: str) -> dict[str, Any] | Non
 def _reconcile_profile(profile: dict[str, Any]) -> dict[str, Any]:
     # // CHANGED Older rows could contain unsupported overrides for fixed hosts.
     if (profile.get("capabilities") or {}).get("can_select_model") is not True:
-        profile.update(score_models_to_tiers(profile.get("models") or [], can_select_model=False))
+        fixed = score_models_to_tiers(profile.get("models") or [], can_select_model=False)
+        for tier, entry in fixed["tiers"].items():  # // CHANGED Preserve valid fixed-host preferences.
+            old = (profile.get("tiers") or {}).get(tier) or {}
+            if old.get("model") == entry["model"] and old.get("effort") in VALID_EFFORTS:
+                entry["effort"] = old["effort"]
+        profile.update(fixed)
     return profile
 
 
@@ -1007,7 +1011,7 @@ def _resolve_or_create_worktree(
     Rejects reusing the source repository checkout itself.
     """
     repo_resolved = repo.resolve()
-    safe_id = re.sub(r"[^A-Za-z0-9._-]+", "-", str(task_id).strip()).strip("-") or "task"
+    safe_id = task_id  # // CHANGED Already validated, preserve trailing hyphens.
     target = (
         worktree_dir.expanduser().resolve()
         if worktree_dir is not None
@@ -1068,9 +1072,12 @@ def build_dispatch_packet(
     repo_path = Path(repo).expanduser().resolve()
     canonical_tier = normalize_tier(tier)
     short_tier = logical_tier_name(canonical_tier)
-    clean_task_id = str(task_id or "").strip()
-    if not clean_task_id:
-        raise BridgeError("MISSING_TASK_ID", "task_id is required.")
+    from riglock.dispatch import DispatchError, validate_task_id
+
+    try:  # // CHANGED Validate before deriving any paths.
+        clean_task_id = validate_task_id(task_id)
+    except DispatchError as exc:
+        raise BridgeError(exc.code, str(exc)) from exc
 
     norm_paths = sorted(str(p).replace("\\", "/") for p in allowed_paths)
     if check_claims and norm_paths:
@@ -1097,7 +1104,10 @@ def build_dispatch_packet(
         mapped_model = str(entry.get("model") or "default")
         effort = str(entry.get("effort") or TIER_EFFORT[canonical_tier])
         tier_mode = str(profile.get("tier_mode") or "collapsed")
-        audit_orthogonality = str(profile.get("audit_orthogonality") or "same_family")
+        selected = model_family(mapped_model)  # // CHANGED Compare the dispatched tier.
+        auditor = model_family((tiers_map.get("TIER_AUDIT") or {}).get("model", ""))
+        distinct = selected != auditor and "unknown" not in (selected, auditor)
+        audit_orthogonality = "orthogonal" if distinct else "same_family"
     else:
         mapped_model = "default"
         effort = TIER_EFFORT[canonical_tier]
@@ -1153,7 +1163,7 @@ def build_dispatch_packet(
         f"## Verification Commands\n{cmd_lines}\n\n"
         f"## Completion\n"
         f"Execute inside the isolated worktree above, stay strictly inside Locked Scope, "
-        f"and return changes to `riglock gate` for deterministic verification.\n"
+        f"and run `riglock check` for deterministic verification.\n"
     )
     spec_path.write_text(spec_content, encoding="utf-8", newline="\n")
     write_handoff_capsule(capsule_path, capsule)

@@ -392,7 +392,7 @@ def _git_diff_summary(worktree_root: Path, base_sha: str) -> str:
             )
             stat_out = proc2.stdout.strip() if proc2.returncode == 0 else ""
         return stat_out
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):  # // CHANGED
         return ""
 
 
