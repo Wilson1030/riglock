@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor  # // CHANGED
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, TextIO, TypeGuard
@@ -322,6 +323,7 @@ class RigLockMCPServer:
         self.hmac_key_file = hmac_key_file
         self.manifest = manifest
         self._progress_sink = progress_sink
+        self._current = threading.local()  # // CHANGED
         self._in_flight_lock = threading.Lock()
         self._in_flight: dict[str | int, threading.Event] = {}
         self.client_info: dict[str, Any] = {}
@@ -364,6 +366,16 @@ class RigLockMCPServer:
             pid=pid,
         )
 
+    def _begin_write(self) -> None:
+        # // CHANGED Linearize cancellation against the irreversible write.
+        key = getattr(self._current, "key", None)
+        if key is None:
+            return
+        with self._in_flight_lock:
+            event = self._in_flight.pop(key, None)
+            if event is not None and event.is_set():
+                raise InterruptedError("Cancelled before write")
+
     def _call_acquire_scope(self, args: dict[str, Any]) -> dict[str, Any]:
         task_id = str(args.get("task_id") or "").strip()
         if not task_id:
@@ -373,6 +385,7 @@ class RigLockMCPServer:
         pid_raw = args.get("pid")
         pid = int(pid_raw) if isinstance(pid_raw, int) and not isinstance(pid_raw, bool) else None
         manager = self._manager(pid=pid)
+        self._begin_write()  # // CHANGED
         out = manager.init(
             task_id,
             risk=args.get("risk") or None,
@@ -441,6 +454,7 @@ class RigLockMCPServer:
             "red_example": args.get("red_example", ""),
             "green_example": args.get("green_example", ""),
         }
+        self._begin_write()  # // CHANGED
         out = invariants.add_invariant(self.repo, spec)
         return _tool_result(out, is_error=(out.get("status") != "pass"))
 
@@ -450,6 +464,7 @@ class RigLockMCPServer:
         models: list[Any] = raw_models if isinstance(raw_models, list) else []
         capabilities = args.get("capabilities") if isinstance(args.get("capabilities"), dict) else None
         mode = _str_arg(args, "mode", "mode_b")
+        self._begin_write()  # // CHANGED
         out = register_host(self._state_store(), host_name, models, capabilities=capabilities, mode=mode)
         return _tool_result(out, is_error=False)
 
@@ -458,6 +473,7 @@ class RigLockMCPServer:
         tier = _str_arg(args, "tier").strip()
         model = _str_arg(args, "model").strip()
         effort = _str_arg(args, "effort").strip()
+        self._begin_write()  # // CHANGED
         out = set_host_tier(self._state_store(), host_name, tier, model, effort=effort)
         return _tool_result(out, is_error=False)
 
@@ -479,6 +495,7 @@ class RigLockMCPServer:
             issue_or_pr=issue_or_pr,
             paths=paths,
             ttl_sec=ttl_sec,
+            before_commit=self._begin_write,  # // CHANGED
             check_semantic=check_semantic,
         )
         return _tool_result(out, is_error=(out.get("status") != "ok"))
@@ -515,7 +532,7 @@ class RigLockMCPServer:
         }
         return handlers.get(name) if isinstance(name, str) else None
 
-    def handle_request(self, message: dict[str, Any]) -> dict[str, Any] | None:
+    def handle_request(self, message: dict[str, Any], *, pending: threading.Event | None = None) -> dict[str, Any] | None:
         """Process one JSON-RPC 2.0 message. Returns None for notifications."""
         if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
             return _jsonrpc_error(message.get("id") if isinstance(message, dict) else None, -32600, "Invalid Request")
@@ -587,13 +604,20 @@ class RigLockMCPServer:
             cancel_key: str | int | None = None
             if not is_notification and _is_valid_req_id(req_id):
                 cancel_key = req_id
-                cancel_event = threading.Event()
+                cancel_event = pending or threading.Event()  # // CHANGED
                 with self._in_flight_lock:
                     self._in_flight[cancel_key] = cancel_event
 
             try:
+                self._current.key = cancel_key  # // CHANGED
+                if cancel_event is not None and cancel_event.is_set():
+                    return _jsonrpc_error(req_id, REQUEST_CANCELLED_CODE, "Request cancelled by client.")
                 self._emit_progress(progress_token, 0.0, message=f"starting {name}")
                 try:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise InterruptedError
+                    if name == "verify_change":
+                        self._begin_write()
                     tool_res = handler(arguments)
                 except (TaskError, BridgeError, claims_mod.ClaimError, lander_mod.LandError) as exc:
                     extra = getattr(exc, "extra", {})
@@ -609,6 +633,7 @@ class RigLockMCPServer:
                 self._emit_progress(progress_token, 100.0, message=f"completed {name}")
                 return None if is_notification else {"jsonrpc": "2.0", "id": req_id, "result": tool_res}
             finally:
+                self._current.key = None
                 if cancel_key is not None:
                     with self._in_flight_lock:
                         self._in_flight.pop(cancel_key, None)
@@ -657,10 +682,11 @@ def serve_stdio(
         else:
             raw_lines = sys.stdin
 
-    workers: list[threading.Thread] = []
+    # // CHANGED Keep tools FIFO while the reader handles ping and cancellation.
+    workers = ThreadPoolExecutor(max_workers=1)
 
-    def _run_tool_async(message: dict[str, Any]) -> None:
-        resp = server.handle_request(message)
+    def _run_tool_async(message: dict[str, Any], pending: threading.Event) -> None:
+        resp = server.handle_request(message, pending=pending)
         if resp is not None:
             _write_json(resp)
 
@@ -678,16 +704,21 @@ def serve_stdio(
             continue
 
         if isinstance(msg, dict) and msg.get("jsonrpc") == "2.0" and msg.get("method") == "tools/call":
-            thread = threading.Thread(target=_run_tool_async, args=(msg,), daemon=True)
-            workers.append(thread)
-            thread.start()
-            workers = [t for t in workers if t.is_alive()]
+            pending = threading.Event()
+            key = msg.get("id")
+            params = msg.get("params")
+            if _is_valid_req_id(key) and isinstance(params, dict) and server._resolve_tool_handler(params.get("name")):
+                with server._in_flight_lock:
+                    if key in server._in_flight:
+                        _write_json(_jsonrpc_error(key, -32600, "Duplicate request id"))
+                        continue
+                    server._in_flight[key] = pending
+            workers.submit(_run_tool_async, msg, pending)
             continue
 
         resp = server.handle_request(msg)
         if resp is not None:
             _write_json(resp)
 
-    for thread in workers:
-        thread.join(timeout=30.0)
+    workers.shutdown(wait=True)  # // CHANGED
     return 0

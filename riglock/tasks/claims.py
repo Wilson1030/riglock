@@ -14,7 +14,7 @@ import secrets
 import sqlite3
 import subprocess
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -282,6 +282,7 @@ def acquire_claim(
     now: float | None = None,
     db_path: Path | None = None,
     export: bool = True,
+    before_commit: Callable[[], None] | None = None,  # // CHANGED
 ) -> dict[str, Any]:
     """Atomically acquire a repo/issue-level scope claim inside one BEGIN IMMEDIATE transaction."""
     repo_path = Path(repo).expanduser().resolve()
@@ -334,6 +335,8 @@ def acquire_claim(
                 "VALUES (?, ?, ?, ?, ?, ?, 'active')",
                 (claim_id, clean_owner, clean_issue, json.dumps(norm_paths, separators=(",", ":")), ts, expires_at),
             )
+            if before_commit is not None:  # // CHANGED Roll back on cancellation.
+                before_commit()
             conn.execute("COMMIT")
     except Exception:
         if conn.in_transaction:

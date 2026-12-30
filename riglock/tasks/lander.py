@@ -1,30 +1,20 @@
 """0-token deterministic single-writer merge queue (``riglock land``).
 
-Workflow for each candidate branch/commit:
-1. Atomically claim the oldest ``queued`` entry under single-writer SQLite semantics
-   (``queued`` -> ``in_progress`` inside ``BEGIN IMMEDIATE``).
-2. Validate candidate ref exists and collect changed paths against target branch.
-3. Check active Scope Claims and transitive ``symbol_graph`` semantic conflicts (fail-closed).
-4. Run memory-isolated speculative merge via ``git merge-tree --write-tree`` against a
-   disposable temporary ``GIT_OBJECT_DIRECTORY`` (leaves repository loose object count,
-   working tree, index, and refs untouched).
-5. Run an incremental gate callback (default: deterministic Python AST check on changed
-   candidate blobs; reports ``unverified`` explicitly when no gate is evaluated).
-6. On conflict or gate failure, bounce the candidate with a minimal counterexample
-   packet (1-shot self-heal payload). On success, refuse advancing a checked-out target
-   branch (to prevent index/worktree drift); otherwise land cleanly via compare-and-swap
-   ``git update-ref``.
+Replay candidate commits serially in an isolated object store. Gate the exact
+result before publishing via guarded compare-and-swap. A shared SQLite writer
+lock serializes queue consumers and a durable intent reconciles interrupted CAS.
 """
 
 from __future__ import annotations
 
-import ast
+import sqlite3  # // CHANGED
 import json
 import secrets
 import subprocess
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -90,123 +80,76 @@ def _git(repo: Path, *args: str, extra_env: dict[str, str] | None = None, timeou
 
 
 def _resolve_ref(repo: Path, ref: str) -> str | None:
-    proc = _git(repo, "rev-parse", "--verify", "--quiet", ref)
+    proc = _git(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", ref + "^{commit}")
     if proc.returncode != 0:
         return None
     sha = proc.stdout.strip()
     return sha if sha else None
 
 
-def _objects_dir(repo: Path) -> Path | None:
-    proc = _git(repo, "rev-parse", "--path-format=absolute", "--git-path", "objects")
-    if proc.returncode != 0 or not proc.stdout.strip():
-        return None
-    path = Path(proc.stdout.strip()).resolve()
-    return path if path.is_dir() else None
+# // CHANGED Keep Git filenames and blob bytes lossless, including LF and non-ASCII.
+def _bytes(repo: Path, *args: str) -> bytes:
+    return subprocess.run(["git", *args], cwd=repo, capture_output=True, stdin=subprocess.DEVNULL,
+                          timeout=30, check=True, env=scrubbed_env()).stdout
 
 
-def _checked_out_branch(repo: Path) -> str | None:
-    proc = _git(repo, "symbolic-ref", "--quiet", "--short", "HEAD")
-    if proc.returncode != 0:
-        return None
-    name = proc.stdout.strip()
-    return name if name else None
+def _checked_out(repo: Path, ref: str) -> bool:
+    records = _bytes(repo, "worktree", "list", "--porcelain", "-z").split(b"\0")
+    return b"branch " + ref.encode() in records
 
 
-def _changed_paths(repo: Path, target_sha: str, candidate_sha: str) -> list[str]:
-    proc = _git(repo, "diff", "--name-only", f"{target_sha}...{candidate_sha}")
-    if proc.returncode != 0:
-        return []
-    return sorted({line.strip().replace("\\", "/") for line in proc.stdout.splitlines() if line.strip()})
+def _paths(repo: Path, target: str, tree: str, *, include_deleted: bool = True) -> list[str]:
+    flags = [] if include_deleted else ["--diff-filter=ACMT"]
+    raw = _bytes(repo, "diff", "--name-only", "--no-renames", "-z", *flags, target, tree, "--")
+    return [p.decode("utf-8") for p in raw.split(b"\0") if p]
 
 
-def _speculative_merge_tree(
-    repo: Path,
-    target_sha: str,
-    candidate_sha: str,
-    *,
-    isolated_objects: bool = True,
-) -> dict[str, Any]:
-    """Run ``git merge-tree --write-tree`` without mutating working tree, index, refs, or repo objects."""
-    real_obj_dir = _objects_dir(repo) if isolated_objects else None
-    if real_obj_dir is not None:
-        with tempfile.TemporaryDirectory(prefix="riglock-mt-") as tmp_obj:
-            proc = _git(
-                repo,
-                "merge-tree",
-                "--write-tree",
-                "--name-only",
-                target_sha,
-                candidate_sha,
-                extra_env={
-                    "GIT_OBJECT_DIRECTORY": tmp_obj,
-                    "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(real_obj_dir),
-                },
-            )
+def _scratch_repo(repo: Path, directory: str) -> Path:
+    scratch = Path(directory)
+    fmt = _bytes(repo, "rev-parse", "--show-object-format").decode().strip()
+    _bytes(scratch, "init", "--bare", "--object-format=" + fmt)
+    objects = _bytes(repo, "rev-parse", "--path-format=absolute", "--git-path", "objects")
+    (scratch / "objects/info/alternates").write_bytes(objects.rstrip(b"\r\n") + b"\n")
+    return scratch
+
+
+def _replay(repo: Path, target: str, candidate: str) -> dict[str, Any]:
+    """Replay each first-parent delta onto the current queue tip without checking out files."""
+    base = _bytes(repo, "merge-base", target, candidate).decode().strip()
+    head = target
+    if base == target:
+        head = candidate
     else:
-        proc = _git(repo, "merge-tree", "--write-tree", "--name-only", target_sha, candidate_sha)
-
-    lines = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
-    if proc.returncode == 0:
-        tree_sha = lines[0] if lines else ""
-        return {"ok": True, "tree_sha": tree_sha, "conflict_files": [], "detail": ""}
-    tree_sha = (
-        lines[0]
-        if lines and len(lines[0]) >= 40 and all(c in "0123456789abcdef" for c in lines[0].lower())
-        else ""
-    )
-    rest = lines[1:] if tree_sha else lines
-    conflict_files = sorted(
-        {
-            line.replace("\\", "/")
-            for line in rest
-            if not line.startswith(("CONFLICT", "Auto-merging")) and line
-        }
-    )
-    detail = "\n".join(lines[1:] if tree_sha else lines) or (proc.stderr or "").strip()
-    return {
-        "ok": False,
-        "tree_sha": tree_sha,
-        "conflict_files": conflict_files,
-        "detail": detail,
-    }
+        commits = _bytes(repo, "rev-list", "--reverse", "--first-parent", f"{base}..{candidate}")
+        for commit in commits.decode().splitlines():
+            proc = _git(repo, "merge-tree", "--write-tree", "--name-only", "-z",
+                        "--merge-base=" + commit + "^1", head, commit)
+            fields = proc.stdout.split("\0")
+            if proc.returncode:
+                return {"conflict_files": fields[1:fields.index("", 1)] if "" in fields[1:] else [],
+                        "reason": proc.stderr.strip() or "Rebase conflict at " + commit}
+            author, email, date, message = _bytes(repo, "show", "-s", "--format=%an%x00%ae%x00%aI%x00%B", commit).decode().split("\0", 3)
+            identity = {"GIT_AUTHOR_NAME": author, "GIT_AUTHOR_EMAIL": email, "GIT_AUTHOR_DATE": date,
+                        "GIT_COMMITTER_NAME": "RigLock", "GIT_COMMITTER_EMAIL": "lander@localhost"}
+            replay = _git(repo, "commit-tree", fields[0], "-p", head, "-m", message, extra_env=identity)
+            if replay.returncode:
+                raise LandError("REBASE_FAILED", replay.stderr)
+            head = replay.stdout.strip()
+    return {"rebased_commit": head, "tree_sha": _bytes(repo, "rev-parse", head + "^{tree}").decode().strip()}
 
 
-def default_tree_gate(
-    repo: Path,
-    candidate_sha: str,
-    tree_sha: str,
-    changed_paths: list[str],
-) -> dict[str, Any]:
-    """Deterministic zero-token gate checking Python syntax of changed candidate blobs."""
+def default_tree_gate(repo: Path, candidate_sha: str, tree_sha: str, changed_paths: list[str]) -> dict[str, Any]:
     violations: list[dict[str, Any]] = []
-    checked_files: list[str] = []
-    for rel in changed_paths:
-        if not rel.endswith(".py"):
-            continue
-        show = _git(repo, "show", f"{candidate_sha}:{rel}")
-        if show.returncode != 0:
-            # File may have been deleted in candidate.
-            continue
-        checked_files.append(rel)
+    checked_files = [rel for rel in changed_paths if rel.endswith(".py")]
+    for rel in checked_files:
         try:
-            ast.parse(show.stdout, filename=rel)
+            compile(_bytes(repo, "cat-file", "blob", f"{tree_sha}:{rel}"), rel, "exec", dont_inherit=True)
         except SyntaxError as exc:
-            violations.append(
-                {
-                    "code": "SYNTAX_ERROR",
-                    "file": rel,
-                    "line": int(exc.lineno or 0),
-                    "message": str(exc.msg),
-                }
-            )
-    return {
-        "status": "fail" if violations else "pass",
-        "evaluated": True,
-        "gate_name": "default_tree_gate",
-        "checked_files": checked_files,
-        "violations": violations,
-    }
+            violations.append({"code": "SYNTAX_ERROR", "file": rel, "line": exc.lineno or 0, "message": exc.msg})
+        except subprocess.CalledProcessError:
+            violations.append({"code": "UNREADABLE_BLOB", "file": rel})
+    return {"status": "fail" if violations else "pass", "evaluated": True, "gate_name": "default_tree_gate",
+            "checked_files": checked_files, "violations": violations}
 
 
 def _build_bounce_packet(
@@ -241,165 +184,60 @@ def _build_bounce_packet(
     }
 
 
+# // CHANGED Share the same speculative objects across rebase, gate and publication.
+Gate = Callable[[Path, str, str, list[str]], dict[str, Any]]
+
+
+def _bounce(check: dict[str, Any], code: str, reason: str, **details: Any) -> dict[str, Any]:
+    packet = _build_bounce_packet(candidate_ref=check["candidate_ref"], candidate_sha=check["candidate_sha"],
+                                  target_branch=check["target_branch"], target_sha=check["target_sha"],
+                                  reason=reason, code=code, **details)
+    return {**check, "status": "bounced", "code": code, "bounce_packet": packet}
+
+
 def check_candidate(
-    repo: str | Path,
-    candidate_ref: str,
-    *,
-    target_branch: str = "main",
-    owner: str = "",
-    issue_or_pr: str = "",
-    check_claims: bool = True,
-    check_semantic: bool = True,
-    gate_fn: Callable[[Path, str, str, list[str]], dict[str, Any]] | None = None,
-    now: float | None = None,
-    db_path: Path | None = None,
+    repo: str | Path, candidate_ref: str, *, target_branch: str = "main", owner: str = "",
+    issue_or_pr: str = "", check_claims: bool = True, check_semantic: bool = True,
+    gate_fn: Gate | None = None, now: float | None = None, db_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Read-only speculative merge check (never modifies branches, working tree, or repo objects)."""
-    repo_path = Path(repo).expanduser().resolve()
-    target_sha = _resolve_ref(repo_path, target_branch)
-    if target_sha is None:
-        return {
-            "schema": LAND_SCHEMA,
-            "status": "error",
-            "code": "TARGET_REF_NOT_FOUND",
-            "target_branch": target_branch,
-            "candidate_ref": candidate_ref,
-            "bounce_packet": _build_bounce_packet(
-                candidate_ref=candidate_ref,
-                candidate_sha="",
-                target_branch=target_branch,
-                target_sha="",
-                reason=f"Target branch {target_branch!r} not found.",
-                code="TARGET_REF_NOT_FOUND",
-                next_action="Verify target branch exists before running riglock land.",
-            ),
-        }
+    path = Path(repo).resolve()
+    with tempfile.TemporaryDirectory(prefix="riglock-rebase-") as temp:
+        return _check(path, _scratch_repo(path, temp), candidate_ref, target_branch, owner, issue_or_pr,
+                      check_claims, check_semantic, gate_fn, now, db_path)
 
-    candidate_sha = _resolve_ref(repo_path, candidate_ref)
-    if candidate_sha is None:
-        return {
-            "schema": LAND_SCHEMA,
-            "status": "error",
-            "code": "CANDIDATE_REF_NOT_FOUND",
-            "target_branch": target_branch,
-            "target_sha": target_sha,
-            "candidate_ref": candidate_ref,
-            "bounce_packet": _build_bounce_packet(
-                candidate_ref=candidate_ref,
-                candidate_sha="",
-                target_branch=target_branch,
-                target_sha=target_sha,
-                reason=f"Candidate ref {candidate_ref!r} not found.",
-                code="CANDIDATE_REF_NOT_FOUND",
-                next_action="Verify candidate branch/commit SHA exists.",
-            ),
-        }
 
-    changed = _changed_paths(repo_path, target_sha, candidate_sha)
-
+def _check(repo: Path, scratch: Path, candidate_ref: str, target_branch: str, owner: str, issue: str,
+           check_claims: bool, semantic: bool, gate: Gate | None, now: float | None, db: Path | None) -> dict[str, Any]:
+    ref = "refs/heads/" + target_branch.removeprefix("refs/heads/")
+    target = _resolve_ref(repo, ref)
+    candidate = _resolve_ref(repo, candidate_ref)
+    result: dict[str, Any] = {"schema": LAND_SCHEMA, "target_branch": target_branch, "target_sha": target or "",
+                              "candidate_ref": candidate_ref, "candidate_sha": candidate or "", "bounce_packet": None}
+    if not target or not candidate:
+        code = "TARGET_REF_NOT_FOUND" if not target else "CANDIDATE_REF_NOT_FOUND"
+        return {**_bounce(result, code, "Verify target and candidate refs."), "status": "error"}
+    replay = _replay(scratch, target, candidate)
+    if "reason" in replay:
+        return _bounce(result, "MERGE_CONFLICT", replay["reason"], conflict_files=replay["conflict_files"],
+                       rebase_required=True, next_action="Resolve conflicts on the candidate and retry.")
+    result.update(replay)
+    tree = replay["tree_sha"]
+    changed = _paths(scratch, target, tree)
+    result["changed_paths"] = changed
     if check_claims and changed:
-        claim_res = claims_mod.check_claim_conflicts(
-            repo_path,
-            changed,
-            owner=owner,
-            issue_or_pr=issue_or_pr,
-            check_semantic=check_semantic,
-            now=now,
-            db_path=db_path,
-        )
-        if claim_res.get("status") == "conflict":
-            conflicts = list(claim_res.get("conflicts") or [])
-            return {
-                "schema": LAND_SCHEMA,
-                "status": "bounced",
-                "code": "SCOPE_CLAIM_CONFLICT",
-                "target_branch": target_branch,
-                "target_sha": target_sha,
-                "candidate_ref": candidate_ref,
-                "candidate_sha": candidate_sha,
-                "changed_paths": changed,
-                "bounce_packet": _build_bounce_packet(
-                    candidate_ref=candidate_ref,
-                    candidate_sha=candidate_sha,
-                    target_branch=target_branch,
-                    target_sha=target_sha,
-                    reason="Candidate overlaps an active scope claim or shared symbol-graph impact closure.",
-                    code="SCOPE_CLAIM_CONFLICT",
-                    claim_conflicts=conflicts,
-                    next_action="Wait for conflicting claim to release or coordinate scope before retrying.",
-                ),
-            }
-
-    merge_res = _speculative_merge_tree(repo_path, target_sha, candidate_sha, isolated_objects=True)
-    if not merge_res["ok"]:
-        return {
-            "schema": LAND_SCHEMA,
-            "status": "bounced",
-            "code": "MERGE_CONFLICT",
-            "target_branch": target_branch,
-            "target_sha": target_sha,
-            "candidate_ref": candidate_ref,
-            "candidate_sha": candidate_sha,
-            "changed_paths": changed,
-            "bounce_packet": _build_bounce_packet(
-                candidate_ref=candidate_ref,
-                candidate_sha=candidate_sha,
-                target_branch=target_branch,
-                target_sha=target_sha,
-                reason=merge_res["detail"] or "Speculative merge-tree reported conflicts.",
-                code="MERGE_CONFLICT",
-                conflict_files=merge_res["conflict_files"],
-                rebase_required=True,
-                next_action="Rebase candidate onto current target branch and resolve listed conflict_files.",
-            ),
-        }
-
-    # Never fabricate gate=pass when no gate was actually evaluated.
-    if gate_fn is None:
-        gate_result: dict[str, Any] = {
-            "status": "unverified",
-            "evaluated": False,
-            "violations": [],
-        }
+        claims = claims_mod.check_claim_conflicts(repo, changed, owner=owner, issue_or_pr=issue,
+                                                 check_semantic=semantic, now=now, db_path=db)
+        if claims["status"] == "conflict":
+            return _bounce(result, "SCOPE_CLAIM_CONFLICT", "Active scope overlap.", claim_conflicts=claims["conflicts"])
+    if gate is None:
+        result["gate"] = {"status": "unverified", "evaluated": False, "violations": []}
     else:
-        gate_result = dict(gate_fn(repo_path, candidate_sha, merge_res["tree_sha"], changed))
-        if gate_result.get("status") not in ("pass", "ok"):
-            return {
-                "schema": LAND_SCHEMA,
-                "status": "bounced",
-                "code": "GATE_FAILED",
-                "target_branch": target_branch,
-                "target_sha": target_sha,
-                "candidate_ref": candidate_ref,
-                "candidate_sha": candidate_sha,
-                "tree_sha": merge_res["tree_sha"],
-                "changed_paths": changed,
-                "gate": gate_result,
-                "bounce_packet": _build_bounce_packet(
-                    candidate_ref=candidate_ref,
-                    candidate_sha=candidate_sha,
-                    target_branch=target_branch,
-                    target_sha=target_sha,
-                    reason="Incremental gate verification failed on speculative merge result.",
-                    code="GATE_FAILED",
-                    gate_violations=list(gate_result.get("violations") or []),
-                    next_action="Fix listed gate violations in candidate branch and resubmit to riglock land.",
-                ),
-            }
-
-    return {
-        "schema": LAND_SCHEMA,
-        "status": "ready",
-        "code": "OK",
-        "target_branch": target_branch,
-        "target_sha": target_sha,
-        "candidate_ref": candidate_ref,
-        "candidate_sha": candidate_sha,
-        "tree_sha": merge_res["tree_sha"],
-        "changed_paths": changed,
-        "gate": gate_result,
-        "bounce_packet": None,
-    }
+        report = gate(scratch, candidate, tree, _paths(scratch, target, tree, include_deleted=False))
+        result["gate"] = report
+        if report.get("status") not in ("pass", "ok") or report.get("evaluated", True) is not True:
+            return _bounce(result, "GATE_FAILED", "Proposed tree failed verification.",
+                           gate_violations=report.get("violations"), next_action="Fix the candidate and retry.")
+    return {**result, "status": "ready", "code": "OK"}
 
 
 def enqueue_candidate(
@@ -527,6 +365,7 @@ def _claim_next_entry(store: StateStore, *, ts: float) -> dict[str, Any] | None:
             "owner": str(row["owner"]),
             "issue_or_pr": str(row["issue_or_pr"]),
             "status": "in_progress",
+            "attempt": json.loads(row["result_json"]).get("attempt", 0),  # // CHANGED
             "enqueued_at": float(row["enqueued_at"]),
         }
     except Exception:
@@ -564,181 +403,110 @@ def _finalize_entry(
         conn.close()
 
 
-def _create_merge_commit(
-    repo: Path,
-    *,
-    tree_sha: str,
-    parent_target: str,
-    parent_candidate: str,
-    message: str,
-) -> str | None:
-    proc = _git(repo, "commit-tree", tree_sha, "-p", parent_target, "-p", parent_candidate, "-m", message)
-    if proc.returncode != 0:
-        return None
-    sha = proc.stdout.strip()
-    return sha if sha else None
+# // CHANGED The OS releases this independent SQLite write lock even on process death.
+@contextmanager
+def _writer(db: Path) -> Iterator[bool]:
+    with closing(sqlite3.connect(str(db) + ".land-lock", timeout=0)) as lock:
+        try:
+            lock.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc):
+                raise
+            yield False
+        else:
+            yield True
+
+
+def _recover(repo: Path, store: StateStore, ts: float) -> None:
+    for row in list_queue(repo, status_filter="in_progress", db_path=store.db_path):
+        intent = row["result"]
+        commit = intent.get("merge_commit")
+        ref = "refs/heads/" + row["target_branch"].removeprefix("refs/heads/")
+        if commit and _git(repo, "merge-base", "--is-ancestor", commit, ref).returncode == 0:
+            _finalize_entry(store, row["entry_id"], "landed", intent, ts=ts)
+        else:
+            _finalize_entry(store, row["entry_id"], "queued", {"attempt": intent.get("attempt", 0)}, ts=ts)
+
+
+def _publish(repo: Path, scratch: Path, store: StateStore, check: dict[str, Any], ts: float) -> dict[str, Any]:
+    ref = "refs/heads/" + check["target_branch"].removeprefix("refs/heads/")
+    if check["gate"].get("status") not in ("pass", "ok"):
+        return _bounce(check, "GATE_REQUIRED", "Landing requires a verified gate.")
+    if _checked_out(repo, ref):
+        return _bounce(check, "TARGET_CHECKED_OUT", "Target checked out in a worktree.")
+    commit = check["rebased_commit"]
+    if _resolve_ref(repo, commit) is None:
+        _bytes(repo, "fetch", "--no-write-fetch-head", "--no-tags", "--no-auto-maintenance", scratch.as_posix(), commit)
+    if _bytes(repo, "rev-parse", commit + "^{tree}").decode().strip() != check["tree_sha"]:
+        raise LandError("TREE_MISMATCH", "Published tree differs from verified tree.")
+    landed = {**check, "status": "landed", "code": "LANDED", "merge_commit": commit}
+    if not _finalize_entry(store, check["entry_id"], "in_progress", landed, ts=ts):
+        raise LandError("QUEUE_CHANGED", "Queue ownership lost before publication.")
+    if _checked_out(repo, ref):
+        return _bounce(check, "TARGET_CHECKED_OUT", "Target checked out in a worktree.")
+    if _git(repo, "update-ref", "--no-deref", ref, commit, check["target_sha"]).returncode:
+        return _bounce(check, "TARGET_MOVED", "Target moved during publication.", rebase_required=True)
+    return landed
 
 
 def process_next(
-    repo: str | Path,
-    *,
-    dry_run: bool = False,
-    check_claims: bool = True,
-    check_semantic: bool = True,
-    gate_fn: Callable[[Path, str, str, list[str]], dict[str, Any]] | None = None,
-    now: float | None = None,
-    db_path: Path | None = None,
+    repo: str | Path, *, dry_run: bool = False, check_claims: bool = True, check_semantic: bool = True,
+    gate_fn: Gate | None = default_tree_gate, now: float | None = None, db_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Process the oldest queued candidate under atomic single-writer semantics.
-
-    - ``dry_run=True`` leaves the entry ``queued`` so the next normal run still processes it.
-    - Concurrent callers atomically claim distinct FIFO rows; a row already ``landed`` can never
-      be overwritten to ``bounced``.
-    - Refuses to advance a currently checked-out target branch so index/worktree stay clean.
-    """
-    repo_path = Path(repo).expanduser().resolve()
-    resolved_db = db_path if db_path is not None else _db_path(repo_path)
-    store = StateStore(resolved_db)
+    path = Path(repo).resolve()
+    store = StateStore(db_path or _db_path(path))
     _ensure_table(store)
     ts = time.time() if now is None else float(now)
-
-    if dry_run:
-        queued = list_queue(repo_path, status_filter="queued", db_path=resolved_db)
-        if not queued:
+    with _writer(store.db_path) as acquired:
+        if not acquired:
+            return {"schema": LAND_SCHEMA, "status": "busy", "code": "LAND_BUSY"}
+        if dry_run:
+            queue = list_queue(path, status_filter="queued", db_path=store.db_path)
+            item = queue[0] if queue else None
+        else:
+            _recover(path, store, ts)
+            item = _claim_next_entry(store, ts=ts)
+        if not item:
             return {"schema": LAND_SCHEMA, "status": "empty", "entry": None}
-        item = queued[0]
-        check = check_candidate(
-            repo_path,
-            item["candidate_ref"],
-            target_branch=item["target_branch"],
-            owner=item["owner"],
-            issue_or_pr=item["issue_or_pr"],
-            check_claims=check_claims,
-            check_semantic=check_semantic,
-            gate_fn=gate_fn,
-            now=ts,
-            db_path=resolved_db,
-        )
-        # Preserve queued status so the following normal `land run` processes this item.
-        return {**check, "entry_id": item["entry_id"], "dry_run": True}
+        try:
+            with tempfile.TemporaryDirectory(prefix="riglock-rebase-") as temp:
+                scratch = _scratch_repo(path, temp)
+                result = _check(path, scratch, item["candidate_ref"], item["target_branch"], item["owner"],
+                                item["issue_or_pr"], check_claims, check_semantic, gate_fn, ts, store.db_path)
+                result["entry_id"] = item["entry_id"]
+                if dry_run:
+                    return {**result, "dry_run": True}
+                result["attempt"] = item["attempt"]
+                if result["status"] == "ready":
+                    result = _publish(path, scratch, store, result, ts)
+                if result.get("bounce_packet"):
+                    result["bounce_packet"].update(owner=item["owner"], entry_id=item["entry_id"],
+                                                   retry_budget=int(bool(item["owner"]) and not item["attempt"]))
+                _finalize_entry(store, item["entry_id"], result["status"], result, ts=ts)
+                return result
+        except Exception:
+            if not dry_run:
+                _recover(path, store, ts)
+            raise
 
-    claimed_item = _claim_next_entry(store, ts=ts)
-    if claimed_item is None:
-        return {"schema": LAND_SCHEMA, "status": "empty", "entry": None}
-    item = claimed_item
 
-    check = check_candidate(
-        repo_path,
-        item["candidate_ref"],
-        target_branch=item["target_branch"],
-        owner=item["owner"],
-        issue_or_pr=item["issue_or_pr"],
-        check_claims=check_claims,
-        check_semantic=check_semantic,
-        gate_fn=gate_fn,
-        now=ts,
-        db_path=resolved_db,
-    )
-    if check["status"] != "ready":
-        final_status = "bounced" if check["status"] == "bounced" else "error"
-        _finalize_entry(store, item["entry_id"], final_status, check, ts=ts)
-        return {**check, "entry_id": item["entry_id"]}
+def repair_inbox(repo: str | Path, owner: str) -> list[dict[str, Any]]:
+    """Durable pull delivery for the original worker, shared across linked worktrees."""
+    return [row["result"]["bounce_packet"] for row in list_queue(repo, status_filter="bounced")
+            if owner and row["owner"] == owner and row["result"].get("bounce_packet")]
 
-    # Refuse advancing a target branch that is currently checked out to avoid dirty index/worktree drift.
-    short_target = item["target_branch"].removeprefix("refs/heads/")
-    checked_out = _checked_out_branch(repo_path)
-    if checked_out is not None and checked_out == short_target:
-        bounced = {
-            **check,
-            "status": "bounced",
-            "code": "TARGET_CHECKED_OUT",
-            "entry_id": item["entry_id"],
-            "bounce_packet": _build_bounce_packet(
-                candidate_ref=item["candidate_ref"],
-                candidate_sha=check["candidate_sha"],
-                target_branch=item["target_branch"],
-                target_sha=check["target_sha"],
-                reason=f"Target branch {short_target!r} is currently checked out; refusing bare ref advance to avoid dirty index/worktree drift.",
-                code="TARGET_CHECKED_OUT",
-                next_action="Detach HEAD or switch away from target branch before running riglock land run.",
-            ),
-        }
-        _finalize_entry(store, item["entry_id"], "bounced", bounced, ts=ts)
-        return bounced
 
-    # Recompute merge tree into the real object store right before creating the merge commit.
-    real_merge = _speculative_merge_tree(repo_path, check["target_sha"], check["candidate_sha"], isolated_objects=False)
-    if not real_merge["ok"]:
-        bounced = {
-            **check,
-            "status": "bounced",
-            "code": "MERGE_CONFLICT",
-            "entry_id": item["entry_id"],
-            "bounce_packet": _build_bounce_packet(
-                candidate_ref=item["candidate_ref"],
-                candidate_sha=check["candidate_sha"],
-                target_branch=item["target_branch"],
-                target_sha=check["target_sha"],
-                reason=real_merge["detail"] or "Merge-tree reported conflicts.",
-                code="MERGE_CONFLICT",
-                conflict_files=real_merge["conflict_files"],
-                rebase_required=True,
-                next_action="Rebase candidate onto current target branch and resolve listed conflict_files.",
-            ),
-        }
-        _finalize_entry(store, item["entry_id"], "bounced", bounced, ts=ts)
-        return bounced
-
-    merge_msg = f"riglock land: merge {item['candidate_ref']} into {item['target_branch']}"
-    if item["issue_or_pr"]:
-        merge_msg += f" ({item['issue_or_pr']})"
-    new_commit = _create_merge_commit(
-        repo_path,
-        tree_sha=real_merge["tree_sha"],
-        parent_target=check["target_sha"],
-        parent_candidate=check["candidate_sha"],
-        message=merge_msg,
-    )
-    if new_commit is None:
-        err_result = {
-            **check,
-            "status": "error",
-            "code": "COMMIT_TREE_FAILED",
-            "entry_id": item["entry_id"],
-        }
-        _finalize_entry(store, item["entry_id"], "error", err_result, ts=ts)
-        return err_result
-
-    target_ref = item["target_branch"]
-    if not target_ref.startswith("refs/"):
-        target_ref = f"refs/heads/{target_ref}"
-    upd = _git(repo_path, "update-ref", target_ref, new_commit, check["target_sha"])
-    if upd.returncode != 0:
-        bounced = {
-            **check,
-            "status": "bounced",
-            "code": "TARGET_MOVED",
-            "entry_id": item["entry_id"],
-            "bounce_packet": _build_bounce_packet(
-                candidate_ref=item["candidate_ref"],
-                candidate_sha=check["candidate_sha"],
-                target_branch=item["target_branch"],
-                target_sha=check["target_sha"],
-                reason="Target branch moved concurrently during atomic compare-and-swap update-ref.",
-                code="TARGET_MOVED",
-                rebase_required=True,
-                next_action="Re-enqueue candidate to merge against the updated target branch.",
-            ),
-        }
-        _finalize_entry(store, item["entry_id"], "bounced", bounced, ts=ts)
-        return bounced
-
-    landed = {
-        **check,
-        "status": "landed",
-        "code": "LANDED",
-        "entry_id": item["entry_id"],
-        "merge_commit": new_commit,
-    }
-    _finalize_entry(store, item["entry_id"], "landed", landed, ts=ts)
-    return landed
+def retry_candidate(repo: str | Path, entry_id: str, owner: str) -> dict[str, Any]:
+    """Consume the original worker's single repair allowance in the same transaction."""
+    store = StateStore(_db_path(Path(repo).resolve()))
+    _ensure_table(store)
+    with closing(store._connect()) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT result_json FROM land_queue WHERE entry_id=? AND owner=? AND status='bounced'",
+                           (entry_id, owner)).fetchone()
+        if not owner or not row or json.loads(row["result_json"]).get("bounce_packet", {}).get("retry_budget") != 1:
+            return {"status": "error", "code": "RETRY_DENIED"}
+        conn.execute("UPDATE land_queue SET status='queued', result_json=?, updated_at=? WHERE entry_id=?",
+                     (json.dumps({"attempt": 1}), time.time(), entry_id))
+        conn.commit()
+    return {"status": "queued", "entry_id": entry_id, "retry_budget": 0}

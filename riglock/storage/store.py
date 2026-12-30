@@ -117,13 +117,13 @@ class StateStore:
         now: float | None = None,
     ) -> dict[str, Any]:
         """Atomically acquire a lease, reclaiming expired leases automatically."""
-        ts = time.time() if now is None else float(now)
         ttl = max(0.001, float(ttl_sec))
         pid = int(host_pid) if host_pid is not None else os.getpid()
         conn: sqlite3.Connection | None = None
         try:
             conn = self._connect()
             conn.execute("BEGIN IMMEDIATE")
+            ts = time.time() if now is None else float(now)  # // CHANGED Exclude writer wait from TTL.
             row = conn.execute(
                 "SELECT scope, owner_id, host_pid, acquired_at, ttl_sec, heartbeat_at "
                 "FROM leases WHERE scope = ?",
@@ -179,12 +179,13 @@ class StateStore:
         *,
         ttl_sec: float | None = None,
         now: float | None = None,
+        _connection: sqlite3.Connection | None = None,  # // CHANGED
     ) -> dict[str, Any]:
         """Renew heartbeat (and optionally TTL) for an actively owned lease."""
-        ts = time.time() if now is None else float(now)
-        conn = self._connect()
+        conn = _connection if _connection is not None else self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            ts = time.time() if now is None else float(now)  # // CHANGED Exclude writer wait from TTL.
             row = conn.execute(
                 "SELECT scope, owner_id, host_pid, acquired_at, ttl_sec, heartbeat_at "
                 "FROM leases WHERE scope = ?",
@@ -226,7 +227,8 @@ class StateStore:
                 conn.execute("ROLLBACK")
             raise
         finally:
-            conn.close()
+            if _connection is None:  # // CHANGED The heartbeat owns its connection.
+                conn.close()
         return result
 
     def release_lease(self, scope: str, owner_id: str) -> bool:

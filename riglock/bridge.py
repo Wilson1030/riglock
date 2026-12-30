@@ -11,6 +11,7 @@ Strict compliance guardrails:
 
 from __future__ import annotations
 
+import http.client  # // CHANGED
 import json
 import os
 import re
@@ -190,7 +191,8 @@ def _validate_https_endpoint(endpoint: str) -> None:
 
 def _validate_loopback_ollama_url(base_url: str) -> None:
     parsed = urllib.parse.urlparse(base_url)
-    if parsed.scheme not in ("http", "https") or parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+    if (parsed.scheme not in ("http", "https") or parsed.hostname not in ("127.0.0.1", "localhost", "::1")
+            or parsed.username is not None or parsed.query or parsed.fragment or parsed.path):  # // CHANGED
         raise BridgeError(
             "NON_LOOPBACK_OLLAMA_URL",
             f"OllamaDriver only permits loopback URLs; got {base_url!r}.",
@@ -255,6 +257,8 @@ class OrcaCLIDriver:
                 "OrcaCLIDriver requires exactly one of agent or terminal (constructor or request.metadata).",
             )
         model = str(request.mapped_model or "").strip()
+        if terminal and (model or effort):  # // CHANGED
+            raise BridgeError("UNSUPPORTED_TERMINAL_ROUTE", "Terminal dispatch cannot select model or effort.")
         if effort and not model:
             raise BridgeError(
                 "INVALID_DISPATCH_REQUEST",
@@ -283,6 +287,7 @@ class OrcaCLIDriver:
         try:
             proc = self._runner(
                 argv,
+                stdin=subprocess.DEVNULL,  # // CHANGED
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -325,9 +330,16 @@ class OrcaCLIDriver:
                 error="Orca CLI exited 0 without a valid JSON launch receipt.",
                 raw={"tier": canonical_tier},
             )
-        dispatch_id = str(parsed.get("dispatch_id") or parsed.get("dispatchId") or "").strip()
-        status = str(parsed.get("status") or "dispatched").strip().lower()
-        if not dispatch_id or status in {"failed", "error", "outcome_unknown"}:
+        # // CHANGED A successful exit alone is insufficient evidence of launch.
+        receipt = parsed.get("result", parsed)
+        if not isinstance(receipt, dict):
+            receipt = {}
+        raw_id = receipt.get("dispatch_id", receipt.get("dispatchId"))
+        dispatch_id = raw_id.strip() if isinstance(raw_id, str) else ""
+        state = receipt.get("status")
+        status = state.strip().lower() if isinstance(state, str) else ""
+        if (not dispatch_id or status not in {"running", "started", "dispatched", "completed"}
+                or parsed.get("ok", True) is not True or receipt.get("ok", True) is not True):
             return DispatchResult(
                 ok=False,
                 driver=self.driver_kind,
@@ -347,6 +359,57 @@ class OrcaCLIDriver:
             output=raw_out,
             raw=parsed,
         )
+
+
+# // CHANGED Only these provider-specific origins and paths receive credentials.
+_API_BASES = {
+    "openai": "https://api.openai.com/v1",
+    "anthropic": "https://api.anthropic.com/v1",
+    "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
+    "deepseek": "https://api.deepseek.com/v1",
+    "xai": "https://api.x.ai/v1",
+    "openrouter": "https://openrouter.ai/api/v1",
+}
+
+
+def _dispatch_http(request: DispatchRequest, base: str, provider: str,
+                   env: Mapping[str, str] | None = None) -> DispatchResult:
+    """One bounded POST. Never follow redirects or include credentials in receipts."""
+    driver = "ollama" if provider == "ollama" else "official_api"
+    parsed = urllib.parse.urlsplit(base)
+    client = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    conn = client(parsed.hostname or "", parsed.port, timeout=request.timeout_sec)
+    headers = {"Content-Type": "application/json"}
+    try:
+        prompt = (Path(request.worktree) / request.spec_file).read_text(encoding="utf-8")
+        payload: dict[str, Any] = {"model": request.mapped_model, "messages": [{"role": "user", "content": prompt}]}
+        path = "/chat/completions"
+        if env is not None:
+            key = env[KEY_BY_PROVIDER[provider]]
+            if provider == "anthropic":
+                path = "/messages"
+                headers.update({"x-api-key": key, "anthropic-version": "2023-06-01"})
+                payload["max_tokens"] = 4096
+            else:
+                headers["Authorization"] = f"Bearer {key}"
+        conn.request("POST", parsed.path + path, json.dumps(payload).encode(), headers)
+        response = conn.getresponse()
+        raw: dict[str, Any] = {"status_code": response.status}
+        if response.status != 200:
+            retry = response.getheader("Retry-After") or ""
+            if retry.isdecimal():
+                raw["retry_after"] = int(retry)
+            status = "rate_limited" if response.status == 429 else "failed"
+            return DispatchResult(False, driver, request.task_id, status=status, raw=raw)
+        data = json.loads(response.read())
+        output = data["content"][0]["text"] if provider == "anthropic" else data["choices"][0]["message"]["content"]
+        if not isinstance(output, str) or not output.strip():
+            raise ValueError("Empty completion")
+        return DispatchResult(True, driver, request.task_id, output=output, raw=raw)
+    except (OSError, http.client.HTTPException, KeyError, ValueError, TypeError, IndexError) as exc:
+        return DispatchResult(False, driver, request.task_id, status="error", error=type(exc).__name__)
+    finally:
+        conn.close()
 
 
 class OfficialAPIDriver:
@@ -386,6 +449,10 @@ class OfficialAPIDriver:
             )
         if self.endpoint:
             _validate_https_endpoint(self.endpoint)
+            base = _API_BASES[self.provider]  # // CHANGED
+            suffix = "/messages" if self.provider == "anthropic" else "/chat/completions"
+            if self.endpoint.rstrip("/") not in (base, base + suffix):
+                raise BridgeError("INVALID_ENDPOINT", "Endpoint does not match the configured provider.")
         # Enumerate names only; NEVER invoke Mapping.__contains__ / __getitem__ on credential values.
         source = os.environ if self._env is None else self._env
         present_names = set(iter(source))
@@ -407,12 +474,8 @@ class OfficialAPIDriver:
                 error=f"Provider {self.provider!r} is in 429 cooldown for {rem:.1f}s.",
                 raw={"status_code": 429, "retry_after": rem},
             )
-        if self._transport is None:
-            raise BridgeError(
-                "NO_TRANSPORT_CONFIGURED",
-                "OfficialAPIDriver requires an explicit transport callable; RigLock kernel never makes implicit network calls.",
-            )
-        result = self._transport(request)
+        # // CHANGED Production transport is bound only at explicit dispatch.
+        result = self._transport(request) if self._transport is not None else _dispatch_http(request, _API_BASES[self.provider], self.provider, os.environ if self._env is None else self._env)
         if result.raw.get("status_code") == 429 or result.status == "rate_limited":
             retry_after_raw = result.raw.get("retry_after")
             retry_after = float(retry_after_raw) if isinstance(retry_after_raw, (int, float)) else None
@@ -454,12 +517,8 @@ class OllamaDriver:
                 error=f"Ollama driver is in 429 cooldown for {rem:.1f}s.",
                 raw={"status_code": 429, "retry_after": rem},
             )
-        if self._transport is None:
-            raise BridgeError(
-                "NO_TRANSPORT_CONFIGURED",
-                "OllamaDriver requires an explicit transport callable; RigLock kernel never makes implicit network calls.",
-            )
-        result = self._transport(request)
+        # // CHANGED Production transport is bound only at explicit dispatch.
+        result = self._transport(request) if self._transport is not None else _dispatch_http(request, self.base_url + "/v1", "ollama")
         if result.raw.get("status_code") == 429 or result.status == "rate_limited":
             retry_after_raw = result.raw.get("retry_after")
             retry_after = float(retry_after_raw) if isinstance(retry_after_raw, (int, float)) else None
@@ -553,7 +612,14 @@ def load_host_profile(store: StateStore, host_name: str) -> dict[str, Any] | Non
     if row is None:
         return None
     loaded = json.loads(str(row["profile_json"]))
-    return loaded if isinstance(loaded, dict) else None
+    return _reconcile_profile(loaded) if isinstance(loaded, dict) else None  # // CHANGED
+
+
+def _reconcile_profile(profile: dict[str, Any]) -> dict[str, Any]:
+    # // CHANGED Older rows could contain unsupported overrides for fixed hosts.
+    if (profile.get("capabilities") or {}).get("can_select_model") is not True:
+        profile.update(score_models_to_tiers(profile.get("models") or [], can_select_model=False))
+    return profile
 
 
 def list_host_profiles(store: StateStore) -> list[dict[str, Any]]:
@@ -571,7 +637,7 @@ def list_host_profiles(store: StateStore) -> list[dict[str, Any]]:
         try:
             loaded = json.loads(str(row["profile_json"]))
             if isinstance(loaded, dict):
-                out.append(loaded)
+                out.append(_reconcile_profile(loaded))  # // CHANGED
         except json.JSONDecodeError:
             continue
     return out
@@ -949,10 +1015,15 @@ def _resolve_or_create_worktree(
         )
     if target.exists() and (target / ".git").exists():
         # Confirm target is a linked worktree (its .git entry is a file, not a main checkout dir).
-        if (target / ".git").is_dir():
+        # // CHANGED Compare Git identities before any packet or spec write.
+        common = ("rev-parse", "--path-format=absolute", "--git-common-dir")
+        source = _git(repo_resolved, *common)
+        linked = _git(target, *common)
+        if (not (target / ".git").is_file() or source.returncode or linked.returncode
+                or Path(source.stdout.strip()).resolve() != Path(linked.stdout.strip()).resolve()):
             raise BridgeError(
                 "UNISOLATED_WORKTREE",
-                f"Existing directory {target.as_posix()} is a standalone checkout, not an isolated linked worktree.",
+                f"Existing directory {target.as_posix()} is not a linked worktree of this repository.",
             )
         return target
     if not create_worktree:
@@ -986,7 +1057,7 @@ def build_dispatch_packet(
     notes: Sequence[str] = (),
     owner: str = "",
     issue_or_pr: str = "",
-    check_claims: bool = False,
+    check_claims: bool = True,  # // CHANGED
 ) -> dict[str, Any]:
     """Build a deterministic Mode B Host-Native Dispatch Packet with worktree isolation."""
     repo_path = Path(repo).expanduser().resolve()

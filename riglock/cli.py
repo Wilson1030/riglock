@@ -245,6 +245,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_land_run.add_argument("--no-semantic", action="store_true", help="Skip symbol-graph conflict check")
     p_land_run.add_argument("--no-gate", action="store_true", help="Skip default candidate tree gate")
     p_land_run.add_argument("--json", action="store_true", help="Emit JSON output")
+    for action in ("inbox", "retry"):  # // CHANGED
+        repair = land_sub.add_parser(action, help="Read owner bounces or retry one repaired entry")
+        repair.add_argument("--repo", default=".")
+        repair.add_argument("--owner", required=True)
+        repair.add_argument("--json", action="store_true")
+        if action == "retry":
+            repair.add_argument("entry_id")
     p_land_list = land_sub.add_parser("list", help="List queued and processed land entries")
     p_land_list.add_argument("--repo", default=".", help="Target git repository root")
     p_land_list.add_argument("--json", action="store_true", help="Emit JSON output")
@@ -261,7 +268,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_br_pkt.add_argument("--owner", default="", help="Optional claim owner")
     p_br_pkt.add_argument("--issue", default="", help="Optional linked issue or PR")
     p_br_pkt.add_argument("--risk", default="standard", help="Risk tier (fast, standard, high)")
-    p_br_pkt.add_argument("--check-claims", action="store_true", help="Fail closed if allowed_paths conflict with active claims")
+    p_br_pkt.add_argument("--check-claims", action="store_true", default=True, help="Fail closed if allowed_paths conflict with active claims")
     p_br_pkt.add_argument("--worktree-dir", default=None, help="Optional isolated linked worktree path")
     p_br_pkt.add_argument("--json", action="store_true", help="Emit JSON output")
     p_br_bnd = bridge_sub.add_parser("bundle", help="Export portable SOUL/Skill/MCP mount bundle for a Bot host")
@@ -870,6 +877,12 @@ def _handle_land_command(args: argparse.Namespace) -> int:
         )
         _emit_json(out)
         return 0 if out.get("status") in ("landed", "ready", "empty") else 1
+    if args.land_command == "inbox":  # // CHANGED
+        return _emit_json({"status": "ok", "packets": lander_mod.repair_inbox(args.repo, args.owner)})
+    if args.land_command == "retry":
+        out = lander_mod.retry_candidate(args.repo, args.entry_id, args.owner)
+        _emit_json(out)
+        return 0 if out["status"] == "queued" else 1
     items = lander_mod.list_queue(args.repo)
     return _emit_json({"status": "ok", "entries": items})
 

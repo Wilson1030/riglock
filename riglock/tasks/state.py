@@ -14,7 +14,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager
 from contextvars import ContextVar  # // CHANGED
 from datetime import datetime, timezone
 from pathlib import Path
@@ -69,12 +69,14 @@ def _repo_guard(repo: Path, root: Path, *, db_path: Path | None = None) -> Itera
     resolved_db = db_path if db_path is not None else (ledger.repo_state_dir(repo, root) / "state.db")
     scope = f"repo:{repo.resolve()}"
     key = (resolved_db.resolve(), scope)  # // CHANGED
-    with _GUARD_RLOCK:
+    with _GUARD_RLOCK, ExitStack() as guard_resources:  # // CHANGED
         owners = _GUARD_OWNERS.get()
         if key in owners:
             yield
             return
         store = StateStore(resolved_db)
+        # // CHANGED Keep the acquired WAL alive until release, including the first beat.
+        guard_resources.enter_context(closing(store._connect()))
         owner_id = f"pid:{os.getpid()}:tid:{threading.get_ident()}:{secrets.token_hex(4)}"
         deadline = time.monotonic() + max(0.0, _GUARD_WAIT_TIMEOUT)
         while True:
@@ -96,16 +98,23 @@ def _repo_guard(repo: Path, root: Path, *, db_path: Path | None = None) -> Itera
         lost = threading.Event()  # // CHANGED
 
         def _heartbeat() -> None:
-            delay = hb_interval
-            while not stop_event.wait(delay):
-                try:
-                    store.renew_lease(scope, owner_id, ttl_sec=_GUARD_LEASE_TTL)
-                    delay = hb_interval
-                except LeaseContentionError as exc:
-                    if exc.owner_id != "sqlite-busy":
-                        lost.set()
-                        return
-                    delay = min(0.02, hb_interval)
+            # // CHANGED Keep WAL open between beats. Only ephemeral renewals use NORMAL.
+            with ExitStack() as resources:
+                conn = None
+                delay = hb_interval
+                while not stop_event.wait(delay):
+                    started = time.monotonic()
+                    try:
+                        if conn is None:
+                            conn = resources.enter_context(closing(store._connect()))
+                            conn.execute("PRAGMA synchronous=NORMAL")
+                        store.renew_lease(scope, owner_id, ttl_sec=_GUARD_LEASE_TTL, _connection=conn)
+                        delay = max(0.0, hb_interval - (time.monotonic() - started))
+                    except LeaseContentionError as exc:
+                        if exc.owner_id != "sqlite-busy":
+                            lost.set()
+                            return
+                        delay = min(0.02, hb_interval)
 
         hb_thread = threading.Thread(target=_heartbeat, name=f"riglock-hb-{os.getpid()}", daemon=True)
         hb_thread.start()
@@ -205,6 +214,7 @@ def compute_failure_fingerprint(
 def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     proc = subprocess.run(
         ["git", *args], cwd=str(repo), capture_output=True, text=True,
+        stdin=subprocess.DEVNULL, timeout=30,  # // CHANGED
         encoding="utf-8", errors="replace", check=False, env=scrubbed_env(),
     )
     if check and proc.returncode != 0:
@@ -1278,7 +1288,7 @@ class TaskManager:
             try:
                 proc = subprocess.run(argv, cwd=str(worktree), shell=False, capture_output=True,
                                       text=True, encoding="utf-8", errors="replace",
-                                      timeout=timeout, env=env)
+                                      timeout=timeout, env=env, stdin=subprocess.DEVNULL)  # // CHANGED
                 rc, output = proc.returncode, (proc.stdout or "") + (proc.stderr or "")
             except subprocess.TimeoutExpired:
                 rc, output = 124, f"command timed out after {timeout}s"
