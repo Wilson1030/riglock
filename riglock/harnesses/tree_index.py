@@ -12,6 +12,7 @@ from typing import Any
 
 from riglock import __version__
 from riglock.events import _check_root
+from riglock.policy.failure_packs import pack_state_digest
 
 
 DIFF_ARGS = ("-c", "core.quotePath=false", "diff", "--src-prefix=a/", "--dst-prefix=b/", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", "--patch",
@@ -27,7 +28,7 @@ def fingerprint(repo: Path, raw: bytes, policy: dict[str, Any]) -> str:
     cache = _check_root(repo) / ".riglock"
     cache.mkdir(parents=True, exist_ok=True)
     path = cache / "tree_index.json"
-    version = json.dumps([__version__, sys.version, policy], sort_keys=True)
+    version = json.dumps([__version__, sys.version, policy, pack_state_digest(repo)], sort_keys=True)
     try:
         prior = json.loads(path.read_bytes())
     except (OSError, ValueError):
@@ -54,8 +55,14 @@ def receipt(raw: bytes) -> str:
     base = Path(__file__).parent
     digest = hashlib.sha256(raw)
     digest.update((sys.version + __version__).encode())
-    for name in ("git_gate.py", "static_quality_gate.py", "tree_index.py", "../policy/risk.py", "../policy/env.py"):
+    for name in ("git_gate.py", "static_quality_gate.py", "tree_index.py", "../policy/risk.py", "../policy/env.py", "../policy/failure_packs.py"):
         digest.update((base / name).read_bytes())
+    return digest.hexdigest()
+
+
+def _receipt_for_repo(repo: Path, raw: bytes) -> str:
+    digest = hashlib.sha256(receipt(raw).encode("ascii"))
+    digest.update(pack_state_digest(repo).encode("ascii"))
     return digest.hexdigest()
 
 
@@ -97,7 +104,7 @@ def _probe(repo: Path, fmt: str, pending: list[bytes]) -> bool:
             if proc.communicate()[0] or proc.returncode or generation != index_generation(repo) or (repo / policy).exists():
                 return False
         raw = raw.replace(b"\r\n", b"\n")
-        token = receipt(raw)
+        token = _receipt_for_repo(repo, raw)
         if token != events[-1]["receipt"]:
             if raw and not (repo / policy).exists():
                 pending.append(raw)

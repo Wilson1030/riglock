@@ -52,6 +52,7 @@ from riglock.gate.engine import (
 from riglock.gate.envelope import EXIT_FAIL, build_envelope, exit_code_for_status
 from riglock.policy.authorization import verify_authorization_ticket
 from riglock.policy.env import scrubbed_env
+from riglock.policy import failure_packs
 from riglock.policy.risk import (
     DEFAULT_POLICY as DEFAULT_POLICY,
     DEFAULT_VERIFY as DEFAULT_VERIFY,
@@ -3189,6 +3190,36 @@ def _snapshot_blobs(repo: Path, raw: str, patch: str) -> dict[str, str]:
     return blobs
 
 
+def _staged_failure_pack_violations(
+    repo: Path,
+    staged_files: list[str],
+    source_loader: Callable[[str], str],
+) -> list[dict[str, Any]]:
+    """Evaluate enforced Failure Packs against staged git index blob contents."""
+    pack_ids = failure_packs.enforced_pack_ids(repo)
+    if not pack_ids:
+        return []
+    violations: list[dict[str, Any]] = []
+    for rel in staged_files:
+        if not failure_packs.pack_matches_path(pack_ids, rel):
+            continue
+        text = source_loader(rel).replace("\r\n", "\n")
+        for hit in failure_packs.evaluate_enabled_packs_on_text(pack_ids, rel, text):
+            pack_id = str(hit.get("pack_id") or "")
+            rule_id = str(hit.get("rule_id") or "PACK_RULE")
+            message = str(hit.get("message") or "Failure pack rule violated.")
+            entry = make_violation(
+                rule_id,
+                str(hit["path"]),
+                int(hit["line"]),
+                f"[{pack_id}] {message}",
+                f"Fix {pack_id} ({rule_id}): {message}",
+            )
+            entry["pack_id"] = pack_id
+            violations.append(entry)
+    return violations
+
+
 def _staged_syntax_errors(staged_files: list[str], _staged_loader: Callable[[str], str]) -> list[dict[str, Any]]:
     violations: list[dict[str, Any]] = []
     for f in staged_files:
@@ -3331,6 +3362,7 @@ def cmd_pre_commit_check(a: argparse.Namespace) -> int:
             repo, ("--cached",), diff_text=cached_diff, source_loader=_staged_loader,
         ))
     violations.extend(check_custom_diff_rules(repo, policy, ("--cached",), diff_text=cached_diff))
+    violations.extend(_staged_failure_pack_violations(repo, staged_files, _staged_loader))
     violations.extend(_staged_toolchain_violations(
         repo, staged_files, policy,
         typecheck=bool(getattr(a, "typecheck", False)),
@@ -3369,7 +3401,8 @@ def _record_staged(repo: Path, a: argparse.Namespace, raw: str, change: str, sta
                     and all(re.fullmatch(r"[\w./-]+\.py", f) and not is_anti_gaming_test_file(f)
                             and not f.endswith("conftest.py") for f in staged_files))
         record(repo, change, not violations, (time.perf_counter()-started)*1000, failures + authorized,
-               override=bool(authorized), preview=getattr(a, "dry_run", False), receipt=tree_index.receipt(raw.encode()) if reusable else "")
+               override=bool(authorized), preview=getattr(a, "dry_run", False),
+               receipt=tree_index._receipt_for_repo(repo, raw.encode()) if reusable else "")
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise GateError(f"Event ledger unavailable: {exc}", []) from exc
 
