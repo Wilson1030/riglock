@@ -320,6 +320,24 @@ def _canonical_path(raw: str) -> str:
     return path.casefold() if os.name == "nt" else path
 
 
+def _restore_incomplete_merge(repo: Path, main: str, head: str) -> None:
+    # // CHANGED Restore only staged task deltas whose index content matches the gated head.
+    if _out(repo, "rev-parse", "HEAD") != main or _git(repo, "merge-base", "--is-ancestor", main, head, check=False).returncode:
+        return
+    changes = _git(repo, "diff", "--no-renames", "--name-only", "-z", main, head, "--").stdout
+    for name in changes.split("\0"):
+        if not name or "\ufffd" in name:
+            continue
+        path = f":(literal){name}"
+        if _git(repo, "diff", "--cached", "--quiet", head, "--", path, check=False).returncode:
+            continue
+        flags = ["--staged"]
+        recreated = (repo / name).exists() and not _git(repo, "ls-files", "-z", "--", path).stdout
+        if not recreated and _git(repo, "diff", "--quiet", "--", path, check=False).returncode == 0:
+            flags.append("--worktree")
+        _git(repo, "restore", "--source", main, *flags, "--", path)
+
+
 def _clean(repo: Path) -> bool:
     return _out(repo, "status", "--porcelain") == ""
 
@@ -834,6 +852,7 @@ class TaskManager:
         branch = f"task/{task_id}"
         branch_existed = _git(self.repo, "rev-parse", "--verify", f"refs/heads/{branch}", check=False).returncode == 0
         created = False
+        initializing = False  # // CHANGED Only override Git’s temporary initialization lock.
         base = ""  # // CHANGED Only clean up the expected new branch tip.
         try:
             if offline:
@@ -847,6 +866,8 @@ class TaskManager:
                 if not branch_existed and (worktree / ".git").is_file():
                     created = (_out(worktree, "symbolic-ref", "HEAD") == f"refs/heads/{branch}"
                                and _out(worktree, "rev-parse", "HEAD") == base)
+                    lock = Path(_out(worktree, "rev-parse", "--absolute-git-dir")) / "locked"
+                    initializing = lock.is_file() and lock.read_bytes().strip() == b"initializing"
                 raise TaskError("WORKTREE_TIMEOUT", "Task worktree creation timed out.") from exc
             created = True
             providers = self.providers()
@@ -883,7 +904,8 @@ class TaskManager:
             return self.summary(state)
         except Exception:
             if created:
-                _git(self.repo, "worktree", "remove", "--force", str(worktree), check=False)
+                force = ["--force", "--force"] if initializing else ["--force"]
+                _git(self.repo, "worktree", "remove", *force, str(worktree), check=True)
             if not branch_existed and base and not worktree.exists():
                 _git(self.repo, "update-ref", "-d", f"refs/heads/{branch}", base, check=False)
             shutil.rmtree(self._dir(task_id), ignore_errors=True)
@@ -1603,6 +1625,8 @@ class TaskManager:
         except subprocess.TimeoutExpired as exc:
             merged_sha = _main_sha(self.repo)
             if _out(self.repo, "show", "-s", "--format=%P", merged_sha).split() != [main_sha, head]:
+                if merged_sha == main_sha:
+                    _restore_incomplete_merge(self.repo, main_sha, head)
                 raise TaskError("MERGE_FAILED", "Timed out without a confirmed merge on main.") from exc
         else:
             if merged.returncode != 0:

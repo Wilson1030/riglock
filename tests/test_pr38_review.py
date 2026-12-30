@@ -100,26 +100,26 @@ class ReviewTests(unittest.TestCase):
 
     def test_export_lock_and_atomic_replace(self) -> None:
         self.claim("a", "a.py")
-        dest = self.repo / ".riglock/claims.json"
+        dest = (self.repo / ".riglock/claims.json").resolve()  # // CHANGED Resolve runner temp aliases.
         original = Path.replace
-        observed = threading.Event()
+        replacements: list[Path] = []
 
         def inspect(path: Path, target: Path) -> Path:
-            if target == dest:
-                self.assertEqual(len(json.loads(dest.read_bytes())["claims"]), 1)
-                self.assertEqual(len(json.loads(path.read_bytes())["claims"]), 2)
-                conn = sqlite3.connect(dest.parent / "state.db", timeout=0)
-                try:
-                    with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
-                        conn.execute("BEGIN IMMEDIATE")
-                finally:
-                    conn.close()
-                observed.set()
+            self.assertTrue(target.samefile(dest))
+            self.assertEqual(len(json.loads(dest.read_bytes())["claims"]), 1)
+            self.assertEqual(len(json.loads(path.read_bytes())["claims"]), 2)
+            conn = sqlite3.connect(dest.parent / "state.db", timeout=0)
+            try:
+                with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                    conn.execute("BEGIN IMMEDIATE")
+            finally:
+                conn.close()
+            replacements.append(target.resolve())
             return original(path, target)
 
         with patch.object(Path, "replace", inspect):
             self.claim("b", "b.py")
-        self.assertTrue(observed.is_set())
+        self.assertEqual(replacements, [dest])  # // CHANGED Path.replace is synchronous.
         self.assertEqual(json.loads(dest.read_bytes())["claims"], claims.list_claims(self.repo))
 
     def test_ttl_after_graph(self) -> None:
@@ -236,6 +236,8 @@ class ReviewTests(unittest.TestCase):
         def timeout(path: Path, *args: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
             result = original(path, *args, **kwargs)
             if args[:2] == ("worktree", "add"):
+                admin = Path(_git(Path(args[-2]), "rev-parse", "--absolute-git-dir"))
+                (admin / "locked").write_bytes(b"initializing")
                 raise subprocess.TimeoutExpired(args, 30)
             return result
 
@@ -277,6 +279,9 @@ class ReviewTests(unittest.TestCase):
             if args[0] == "merge":
                 if complete:
                     original(path, *args, **kwargs).check_returncode()
+                else:
+                    _git(path, "restore", "--source", args[2], "--staged", "--worktree", "--", "notes.md")
+                    self.assertIn("notes.md", _git(path, "diff", "--cached", "--name-only"))
                 raise subprocess.TimeoutExpired(args, 30)
             return original(path, *args, **kwargs)
 
@@ -285,6 +290,7 @@ class ReviewTests(unittest.TestCase):
                 self.manager.merge("example")
             self.assertEqual(caught.exception.code, "MERGE_FAILED")
             self.assertIsNotNone(self.manager.load("example")["lock"])
+            self.assertEqual(_git(self.repo, "status", "--porcelain"), "")
             complete = True
             result = self.manager.merge("example")
         self.assertEqual(result["merged_sha"], _git(self.repo, "rev-parse", "main"))
@@ -303,3 +309,94 @@ class ReviewTests(unittest.TestCase):
         with patch.object(sqlite3, "connect", return_value=conn), self.assertRaises(LeaseContentionError):
             store._connect()
         conn.close.assert_called_once()
+
+    # // CHANGED PR #38 follow-up review.
+    def test_dispatch_timeout_and_initializing_checkout(self) -> None:
+        original = bridge._git
+        target = self.root / "worker"
+
+        def timeout(path: Path, *args: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            result = original(path, *args, **kwargs)
+            if args[:2] == ("worktree", "add"):
+                admin = Path(_git(target, "rev-parse", "--absolute-git-dir"))
+                (admin / "locked").write_bytes(b"initializing")
+                raise subprocess.TimeoutExpired(args, 30)
+            return result
+
+        def packet() -> None:
+            bridge.build_dispatch_packet(self.repo, task_id="worker", goal="g", worktree_dir=target)
+
+        with patch.object(bridge, "_git", timeout), self.assertRaises(bridge.BridgeError) as caught:
+            packet()
+        self.assertEqual(caught.exception.code, "WORKTREE_TIMEOUT")
+        self.assertFalse(target.exists())
+        self.assertNotIn("riglock/worker", _git(self.repo, "branch"))
+        _git(self.repo, "worktree", "add", "-b", "riglock/worker", str(target))
+        _git(self.repo, "worktree", "lock", "--reason", "initializing", str(target))
+        edited = target / "src/core.py"
+        edited.write_bytes(b"worker edit\n")
+        with self.assertRaises(bridge.BridgeError) as caught:
+            packet()
+        self.assertEqual(caught.exception.code, "WORKTREE_INITIALIZING")
+        _git(self.repo, "worktree", "unlock", str(target))
+        packet()
+        self.assertEqual(edited.read_bytes(), b"worker edit\n")
+
+    def test_graph_outside_writer_and_fresh_claims(self) -> None:
+        _git(self.repo, "switch", "-c", "feature")
+        self.commit("x", "ok")
+        lander.enqueue_candidate(self.repo, "feature")
+
+        def gate(*args: Any) -> dict[str, Any]:
+            self.claim("a", "other")
+            return {"status": "pass"}
+
+        def scan(repo: Path) -> dict[str, Any]:
+            self.assertEqual(self.claim("b", "x")["status"], "ok")
+            return {}
+
+        with patch.object(lander, "testmap", side_effect=scan) as graph:
+            result = lander.process_next(self.repo, gate_fn=gate)
+        graph.assert_called_once()
+        self.assertEqual(result["code"], "SCOPE_CLAIM_CONFLICT")
+
+    def test_ref_timeout_returns_only_confirmed_result(self) -> None:
+        _git(self.repo, "switch", "-c", "feature")
+        self.commit("x", "ok")
+        lander.enqueue_candidate(self.repo, "feature")
+        original = lander._git
+        complete = False
+
+        def timeout(path: Path, *args: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if args[0] == "update-ref":
+                if complete:
+                    original(path, *args, **kwargs).check_returncode()
+                raise subprocess.TimeoutExpired(args, 30)
+            return original(path, *args, **kwargs)
+
+        with patch.object(lander, "_git", timeout), patch.object(lander, "testmap") as graph:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                lander.process_next(self.repo)
+            self.assertEqual(lander.list_queue(self.repo)[0]["status"], "queued")
+            complete = True
+            result = lander.process_next(self.repo)
+            graph.assert_not_called()
+        self.assertEqual(result["status"], "landed")
+        self.assertEqual(result, lander.list_queue(self.repo)[0]["result"])
+        self.assertEqual(result["merge_commit"], _git(self.repo, "rev-parse", "main"))
+
+    def test_restore_preserves_unrelated_changes(self) -> None:
+        repo = self.repo
+        before = _git(repo, "rev-parse", "main")
+        _git(repo, "switch", "-c", "feature")
+        self.commit("src/core.py", "task\n")
+        self.commit("notes.md", "task\n")
+        _git(repo, "switch", "main")
+        _git(repo, "restore", "--source", "feature", "--staged", "--worktree", "--", "src/core.py", "notes.md")
+        (repo / "src/core.py").write_bytes(b"user edit\n")
+        (repo / "extra.txt").write_bytes(b"unrelated\n")
+        _git(repo, "add", "extra.txt")
+        state._restore_incomplete_merge(repo, before, "feature")
+        self.assertEqual(_git(repo, "diff", "--cached", "--name-only"), "extra.txt")
+        self.assertEqual((repo / "src/core.py").read_bytes(), b"user edit\n")
+        self.assertFalse((repo / "notes.md").exists())

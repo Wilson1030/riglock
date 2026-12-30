@@ -999,6 +999,34 @@ def _git(repo: Path, *args: str, check: bool = False, timeout: float = 30.0) -> 
     return proc
 
 
+def _initializing(target: Path) -> bool:
+    admin = _git(target, "rev-parse", "--absolute-git-dir", check=True).stdout.strip()
+    lock = Path(admin) / "locked"
+    return lock.is_file() and lock.read_bytes().strip() == b"initializing"
+
+
+def _add_dispatch_worktree(repo: Path, target: Path, branch: str) -> None:
+    # // CHANGED Never remove a pre-existing path, branch or worker's edits.
+    ref = f"refs/heads/{branch}"
+    exists = _git(repo, "show-ref", "--verify", ref).returncode == 0
+    base = _git(repo, "rev-parse", "--verify", ref if exists else "HEAD", check=True).stdout.strip()
+    new_path = not target.exists()
+    args = (str(target), branch) if exists else ("-b", branch, str(target), base)
+    try:
+        _git(repo, "worktree", "add", *args, check=True)
+    except subprocess.TimeoutExpired as exc:
+        if (new_path and (target / ".git").is_file()
+                and _git(target, "symbolic-ref", "HEAD").stdout.strip() == ref
+                and _git(target, "rev-parse", "HEAD").stdout.strip() == base):
+            if _initializing(target):
+                _git(repo, "worktree", "remove", "--force", "--force", str(target), check=True)
+            else:
+                _git(repo, "worktree", "remove", str(target))
+        if not exists and not target.exists():
+            _git(repo, "update-ref", "-d", ref, base)
+        raise BridgeError("WORKTREE_TIMEOUT", "Dispatch worktree creation timed out.") from exc
+
+
 def _resolve_or_create_worktree(
     repo: Path,
     task_id: str,
@@ -1034,18 +1062,15 @@ def _resolve_or_create_worktree(
                 "UNISOLATED_WORKTREE",
                 f"Existing directory {target.as_posix()} is not a linked worktree of this repository.",
             )
+        if _initializing(target):  # // CHANGED A registered checkout may be incomplete.
+            raise BridgeError("WORKTREE_INITIALIZING", "Dispatch worktree is still initializing.")
         return target
     if not create_worktree:
         raise BridgeError(
             "WORKTREE_REQUIRED",
             f"Isolated worktree {target.as_posix()} does not exist and create_worktree=False.",
         )
-    branch = f"riglock/{safe_id}"
-    branch_exists = _git(repo_resolved, "show-ref", "--verify", f"refs/heads/{branch}").returncode == 0
-    if branch_exists:
-        _git(repo_resolved, "worktree", "add", str(target), branch, check=True)
-    else:
-        _git(repo_resolved, "worktree", "add", "-b", branch, str(target), "HEAD", check=True)
+    _add_dispatch_worktree(repo_resolved, target, f"riglock/{safe_id}")
     return target
 
 

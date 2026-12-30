@@ -158,6 +158,12 @@ def detect_claim_conflicts(
     norm_paths = _normalize_paths(paths)
     conflicts: list[dict[str, Any]] = []
 
+    # // CHANGED Skip the graph if no other live reservation applies.
+    applicable = [c for c in existing_claims if c.get("status", "active") == "active"
+                  and float(c.get("expires_at", 0.0)) > ts
+                  and not (owner and issue_or_pr and c.get("owner") == owner and c.get("issue_or_pr") == issue_or_pr)]
+    if not applicable:
+        return conflicts
     sym_graph: dict[str, Any] | None = graph
     target_impact: set[str] = set()
     if check_semantic and repo_path.is_dir():
@@ -165,13 +171,7 @@ def detect_claim_conflicts(
             sym_graph = testmap(repo_path)
         target_impact = _compute_impact_modules(repo_path, norm_paths, graph=sym_graph)
 
-    for claim in existing_claims:
-        if claim.get("status", "active") != "active":
-            continue
-        if float(claim.get("expires_at", 0.0)) <= ts:
-            continue
-        if owner and issue_or_pr and claim.get("owner") == owner and claim.get("issue_or_pr") == issue_or_pr:
-            continue
+    for claim in applicable:
         other_paths = [str(p) for p in claim.get("paths", [])]
         path_hits = sorted(
             {

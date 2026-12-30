@@ -18,6 +18,7 @@ from contextlib import ExitStack, closing, contextmanager, nullcontext  # // CHA
 from pathlib import Path
 from typing import Any
 
+from riglock.harnesses.symbol_graph import testmap  # // CHANGED
 from riglock.policy.env import scrubbed_env
 from riglock.storage.store import StateStore
 import riglock.tasks.claims as claims_mod
@@ -455,15 +456,38 @@ def _writer(db: Path) -> Iterator[bool]:
             yield True
 
 
-def _recover(repo: Path, store: StateStore, ts: float) -> None:
+def _recover(repo: Path, store: StateStore, ts: float) -> dict[str, dict[str, Any]]:
+    confirmed: dict[str, dict[str, Any]] = {}  # // CHANGED
     for row in list_queue(repo, status_filter="in_progress", db_path=store.db_path):
         intent = row["result"]
         commit = intent.get("merge_commit")
         ref = "refs/heads/" + row["target_branch"].removeprefix("refs/heads/")
         if commit and _git(repo, "merge-base", "--is-ancestor", commit, ref).returncode == 0:
-            _finalize_entry(store, row["entry_id"], "landed", intent, ts=ts)
+            if _finalize_entry(store, row["entry_id"], "landed", intent, ts=ts):
+                confirmed[row["entry_id"]] = intent
         else:
             _finalize_entry(store, row["entry_id"], "queued", {"attempt": intent.get("attempt", 0)}, ts=ts)
+    return confirmed
+
+
+def _publication_conflicts(conn: sqlite3.Connection, repo: Path, paths: list[str], item: dict[str, Any],
+                           semantic: bool, now: float | None) -> list[dict[str, Any]]:
+    # // CHANGED Release the writer during scanning, then read fresh rows under the CAS lock.
+    graph = None
+    while True:
+        conn.execute("BEGIN IMMEDIATE")
+        stamp = time.time() if now is None else now
+        active = [row for row in claims_mod._read_active_rows(conn, ts=stamp)
+                  if (row["owner"], row["issue_or_pr"]) != (item["owner"], item["issue_or_pr"])]
+        if not active:
+            return []
+        if not semantic or graph is not None:
+            return claims_mod.detect_claim_conflicts(
+                repo, paths, active, owner=item["owner"], issue_or_pr=item["issue_or_pr"],
+                now=stamp, check_semantic=semantic, graph=graph,
+            )
+        conn.execute("ROLLBACK")
+        graph = testmap(repo)
 
 
 def _publish(repo: Path, scratch: Path, store: StateStore, check: dict[str, Any], ts: float,
@@ -484,13 +508,7 @@ def _publish(repo: Path, scratch: Path, store: StateStore, check: dict[str, Any]
     # // CHANGED Hold the shared claim writer lock from final validation through ref CAS.
     with closing(store._connect()) as conn:
         if check_claims and check["changed_paths"]:
-            conn.execute("BEGIN IMMEDIATE")
-            stamp = time.time() if now is None else now
-            active = claims_mod._read_active_rows(conn, ts=stamp)
-            conflicts = claims_mod.detect_claim_conflicts(
-                repo, check["changed_paths"], active, owner=item["owner"], issue_or_pr=item["issue_or_pr"],
-                now=stamp, check_semantic=semantic,
-            )
+            conflicts = _publication_conflicts(conn, repo, check["changed_paths"], item, semantic, now)
             if conflicts:
                 return _bounce(check, "SCOPE_CLAIM_CONFLICT", "Active scope overlap.", claim_conflicts=conflicts)
         try:
@@ -537,9 +555,11 @@ def process_next(
                                                    retry_budget=int(bool(item["owner"]) and not item["attempt"]))
                 _finalize_entry(store, item["entry_id"], result["status"], result, ts=ts)
                 return result
-        except Exception:
+        except Exception as exc:
             if not dry_run:
-                _recover(path, store, ts)
+                confirmed = _recover(path, store, ts)
+                if isinstance(exc, subprocess.TimeoutExpired) and item["entry_id"] in confirmed:
+                    return confirmed[item["entry_id"]]  # // CHANGED Ref advanced before hook timeout.
             raise
 
 
