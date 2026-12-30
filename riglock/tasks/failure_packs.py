@@ -22,6 +22,7 @@ from riglock.policy.failure_packs import (
     pack_matches_path,
     pack_state_digest,
     save_pack_state,
+    snapshot_pack_state,
 )
 
 __all__ = [
@@ -39,4 +40,5 @@ __all__ = [
     "pack_matches_path",
     "pack_state_digest",
     "save_pack_state",
+    "snapshot_pack_state",
 ]

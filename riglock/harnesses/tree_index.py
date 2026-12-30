@@ -60,9 +60,10 @@ def receipt(raw: bytes) -> str:
     return digest.hexdigest()
 
 
-def _receipt_for_repo(repo: Path, raw: bytes) -> str:
+def _receipt_for_repo(repo: Path, raw: bytes, pack_digest: str | None = None) -> str:
     digest = hashlib.sha256(receipt(raw).encode("ascii"))
-    digest.update(pack_state_digest(repo).encode("ascii"))
+    token = pack_state_digest(repo) if pack_digest is None else pack_digest
+    digest.update(token.encode("ascii"))
     return digest.hexdigest()
 
 

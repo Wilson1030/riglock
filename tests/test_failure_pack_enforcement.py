@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from riglock import cli
 from riglock.harnesses import git_gate
@@ -203,6 +204,54 @@ class TestFailurePackEnforcement(unittest.TestCase):
             sqg_rules = {(v.get("pack_id"), v["rule_id"]) for v in sqg_report["violations"]}
             self.assertIn(("ts-react", "TS_DANGEROUS_HTML"), sqg_rules)
             self.assertIn(("windows-git", "WIN_HARDCODED_GIT_HOOKS"), sqg_rules)
+
+    def test_invalid_utf8_pack_state_does_not_crash_check_or_static_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp) / "repo", {"app.py": "VALUE = 1\n"})
+            state_path = repo / failure_packs.PACK_STATE_REL
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_bytes(b"\xff")
+            _write_and_stage(repo, "app.py", "def bad(items=[]):\n    return items\n")
+
+            rc_check, payload_check = _run_cli_json(["check", "--repo", str(repo), "--format", "json"])
+            self.assertEqual(rc_check, 0, payload_check)
+
+            rc_gate, payload_gate = _run_git_gate_json(repo)
+            self.assertEqual(rc_gate, 0, payload_gate)
+
+            sqg_report = sqg.evaluate_repo(repo, typecheck=False)
+            self.assertTrue(sqg_report["passed"], sqg_report["violations"])
+
+    def test_pre_scan_pack_digest_prevents_mid_run_enable_from_poisoning_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp) / "repo", {"app.py": "VALUE = 1\n"})
+            _write_and_stage(repo, "app.py", "def bad(items=[]):\n    return items\n")
+
+            orig_scan = git_gate._staged_failure_pack_violations
+
+            def _scan_then_enable(
+                staged_files: list[str],
+                source_loader: Any,
+                pack_ids: Any,
+            ) -> list[dict[str, Any]]:
+                hits = orig_scan(staged_files, source_loader, pack_ids)
+                failure_packs.save_pack_state(repo, {"python-pytest": "enforce"})
+                return hits
+
+            with patch.object(git_gate, "_staged_failure_pack_violations", side_effect=_scan_then_enable):
+                rc_first, payload_first = _run_cli_json(["check", "--repo", str(repo), "--format", "json"])
+            self.assertEqual(rc_first, 0, payload_first)
+
+            # Next check MUST NOT reuse the cached clean receipt stamped with the pre-scan digest.
+            rc_second, payload_second = _run_cli_json(["check", "--repo", str(repo), "--format", "json"])
+            self.assertNotEqual(rc_second, 0, payload_second)
+            self.assertTrue(
+                any(
+                    v["rule_id"] == "PY_MUTABLE_DEFAULT_ARG" and v.get("pack_id") == "python-pytest"
+                    for v in payload_second["violations"]
+                ),
+                payload_second,
+            )
 
 
 if __name__ == "__main__":

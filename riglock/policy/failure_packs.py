@@ -273,26 +273,32 @@ def evaluate_pack_on_text(pack_id: str, rel_path: str, text: str) -> list[dict[s
     return hits
 
 
-def load_pack_state(repo: str | Path) -> dict[str, str]:
-    """Load per-pack enforcement mode (``shadow`` | ``enforce``) from ``.riglock/packs.json``."""
-    root = Path(repo).expanduser().resolve()
-    state_path = root / PACK_STATE_REL
+def _parse_pack_modes(raw: bytes) -> dict[str, str]:
     state = {pid: BUILTIN_PACKS[pid].default_mode for pid in sorted(BUILTIN_PACKS)}
-    if not state_path.is_file():
-        return state
     try:
-        raw = json.loads(state_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        decoded = json.loads(raw.decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError):
         return state
-    if isinstance(raw, Mapping):
-        inner = raw.get("packs")
-        packs: Mapping[Any, Any] = inner if isinstance(inner, Mapping) else raw
+    if isinstance(decoded, Mapping):
+        inner = decoded.get("packs")
+        packs: Mapping[Any, Any] = inner if isinstance(inner, Mapping) else decoded
         for pid, mode in packs.items():
             key = str(pid).strip().lower()
             val = str(mode).strip().lower()
             if key in state and val in {"shadow", "enforce"}:
                 state[key] = val
     return state
+
+
+def load_pack_state(repo: str | Path) -> dict[str, str]:
+    """Load per-pack enforcement mode (``shadow`` | ``enforce``) from ``.riglock/packs.json``."""
+    state_path = Path(repo).expanduser().resolve() / PACK_STATE_REL
+    if not state_path.is_file():
+        return {pid: BUILTIN_PACKS[pid].default_mode for pid in sorted(BUILTIN_PACKS)}
+    try:
+        return _parse_pack_modes(state_path.read_bytes())
+    except OSError:
+        return {pid: BUILTIN_PACKS[pid].default_mode for pid in sorted(BUILTIN_PACKS)}
 
 
 def save_pack_state(repo: str | Path, state: Mapping[str, str]) -> Path:
@@ -310,13 +316,23 @@ def save_pack_state(repo: str | Path, state: Mapping[str, str]) -> Path:
     return state_path
 
 
-def enforced_pack_ids(repo: str | Path) -> tuple[str, ...]:
-    """Return sorted built-in pack IDs currently set to ``enforce`` for *repo*."""
+def snapshot_pack_state(repo: str | Path) -> tuple[tuple[str, ...], str]:
+    """Atomically read ``.riglock/packs.json`` once and return ``(enforced_ids, digest)``."""
     state_path = Path(repo).expanduser().resolve() / PACK_STATE_REL
     if not state_path.is_file():
-        return ()
-    state = load_pack_state(repo)
-    return tuple(pid for pid, mode in sorted(state.items()) if mode == "enforce")
+        return (), "absent"
+    try:
+        raw = state_path.read_bytes()
+    except OSError:
+        return (), "unreadable"
+    state = _parse_pack_modes(raw)
+    enforced = tuple(pid for pid, mode in sorted(state.items()) if mode == "enforce")
+    return enforced, hashlib.sha256(raw).hexdigest()
+
+
+def enforced_pack_ids(repo: str | Path) -> tuple[str, ...]:
+    """Return sorted built-in pack IDs currently set to ``enforce`` for *repo*."""
+    return snapshot_pack_state(repo)[0]
 
 
 def pack_state_digest(repo: str | Path) -> str:

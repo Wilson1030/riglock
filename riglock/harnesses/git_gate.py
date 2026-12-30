@@ -3191,12 +3191,11 @@ def _snapshot_blobs(repo: Path, raw: str, patch: str) -> dict[str, str]:
 
 
 def _staged_failure_pack_violations(
-    repo: Path,
     staged_files: list[str],
     source_loader: Callable[[str], str],
+    pack_ids: Sequence[str],
 ) -> list[dict[str, Any]]:
     """Evaluate enforced Failure Packs against staged git index blob contents."""
-    pack_ids = failure_packs.enforced_pack_ids(repo)
     if not pack_ids:
         return []
     violations: list[dict[str, Any]] = []
@@ -3205,9 +3204,9 @@ def _staged_failure_pack_violations(
             continue
         text = source_loader(rel).replace("\r\n", "\n")
         for hit in failure_packs.evaluate_enabled_packs_on_text(pack_ids, rel, text):
-            pack_id = str(hit.get("pack_id") or "")
-            rule_id = str(hit.get("rule_id") or "PACK_RULE")
-            message = str(hit.get("message") or "Failure pack rule violated.")
+            pack_id = str(hit.get("pack_id", ""))
+            rule_id = str(hit.get("rule_id", "PACK_RULE"))
+            message = str(hit.get("message", "Failure pack rule violated."))
             entry = make_violation(
                 rule_id,
                 str(hit["path"]),
@@ -3362,7 +3361,8 @@ def cmd_pre_commit_check(a: argparse.Namespace) -> int:
             repo, ("--cached",), diff_text=cached_diff, source_loader=_staged_loader,
         ))
     violations.extend(check_custom_diff_rules(repo, policy, ("--cached",), diff_text=cached_diff))
-    violations.extend(_staged_failure_pack_violations(repo, staged_files, _staged_loader))
+    enforced_packs, pack_digest = failure_packs.snapshot_pack_state(repo)
+    violations.extend(_staged_failure_pack_violations(staged_files, _staged_loader, enforced_packs))
     violations.extend(_staged_toolchain_violations(
         repo, staged_files, policy,
         typecheck=bool(getattr(a, "typecheck", False)),
@@ -3371,7 +3371,7 @@ def cmd_pre_commit_check(a: argparse.Namespace) -> int:
     if not hasattr(a, "snapshot") and generation != tree_index.index_generation(repo):
         violations.append(make_violation("INDEX_CHANGED", ".", 0, "Index changed during validation.",
                                          "Retry the check against a stable index."))
-    _record_staged(repo, a, snapshot, change, staged_files, policy, violations, _staged_loader, started, authorized)
+    _record_staged(repo, a, snapshot, change, staged_files, policy, violations, _staged_loader, started, authorized, pack_digest)
     if violations and getattr(a, "fix", False) and all(v["rule_id"] == "COMMENT_NOISE" for v in violations):
         changed = _fix_noise(repo, violations, a.dry_run, blobs)
         if changed:
@@ -3387,7 +3387,7 @@ def cmd_pre_commit_check(a: argparse.Namespace) -> int:
 
 def _record_staged(repo: Path, a: argparse.Namespace, raw: str, change: str, staged_files: list[str],
                    policy: dict[str, Any], violations: list[dict[str, Any]], _staged_loader: Callable[[str], str],
-                   started: float, authorized: list[dict[str, Any]]) -> None:
+                   started: float, authorized: list[dict[str, Any]], pack_digest: str | None = None) -> None:
     from riglock.events import record
     entries = raw.partition("\0\0")[0].split("\0")
     failures = []
@@ -3402,7 +3402,7 @@ def _record_staged(repo: Path, a: argparse.Namespace, raw: str, change: str, sta
                             and not f.endswith("conftest.py") for f in staged_files))
         record(repo, change, not violations, (time.perf_counter()-started)*1000, failures + authorized,
                override=bool(authorized), preview=getattr(a, "dry_run", False),
-               receipt=tree_index._receipt_for_repo(repo, raw.encode()) if reusable else "")
+               receipt=tree_index._receipt_for_repo(repo, raw.encode(), pack_digest=pack_digest) if reusable else "")
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise GateError(f"Event ledger unavailable: {exc}", []) from exc
 
