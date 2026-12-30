@@ -14,6 +14,7 @@ import re
 import subprocess
 import tempfile
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -385,6 +386,290 @@ def _run_test_cmd(cwd: Path, test_cmd: str | Sequence[str], *, timeout: float, a
         return 127, f"command execution failed: {exc}"
 
 
+_INFRA_FAILURE_EXIT_CODES: frozenset[int] = frozenset({124, 127})
+_PYTHON_VALUE_FLAGS: frozenset[str] = frozenset({"-W", "-X", "--check-hash-based-pycs"})
+_PYTEST_VALUE_FLAGS: frozenset[str] = frozenset({
+    "-k", "-m", "-c", "-o", "-p", "-W", "-n",
+    "--assert", "--capture", "--import-mode", "--maxfail", "--rootdir", "--confcutdir", "--basetemp",
+    "--junitxml", "--log-level", "--log-cli-level", "--log-file", "--ignore", "--ignore-glob",
+    "--deselect", "--override-ini", "--tb", "--show-capture", "--color", "--durations",
+    "--cov", "--cov-report", "--cov-config", "--timeout",
+})
+_UNITTEST_VALUE_FLAGS: frozenset[str] = frozenset({
+    "-k", "-s", "--start-directory", "-t", "--top-level-directory", "-p", "--pattern",
+})
+_NODE_VALUE_FLAGS: frozenset[str] = frozenset({
+    "-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions",
+    "--env-file", "--test-name-pattern", "--test-reporter", "--test-reporter-destination",
+})
+_NODE_EVAL_FLAGS: frozenset[str] = frozenset({"-e", "--eval", "-p", "--print"})
+_SHELL_NAMES: frozenset[str] = frozenset({"cmd", "sh", "bash", "zsh", "dash", "pwsh", "powershell"})
+_SHELL_CMD_FLAGS: frozenset[str] = frozenset({"/c", "/k", "-c", "-f", "-file"})
+_ZERO_TESTS_RE = re.compile(r"(?im)^(?:Ran\s+0\s+tests\b|=+\s*(?:no tests ran|.*collected 0 items)|collected 0 items\b)")
+_UNITTEST_RAN_RE = re.compile(r"(?m)^Ran\s+(\d+)\s+tests?\s+in\b")
+_UNITTEST_FAILED_TEST_RE = re.compile(r"(?m)^ERROR:\s+.*\(unittest\.loader\._FailedTest(?:\.[^)]+)?\)")
+_UNITTEST_SUMMARY_RE = re.compile(r"(?m)^FAILED\s*\(([^)]+)\)")
+_PYTHON_CANNOT_OPEN_RE = re.compile(r"(?im)^[^\n]*:\s*can't open file\s+'")
+_PYTHON_NO_MODULE_RE = re.compile(r"(?im)^[^\n]*:\s*No module named\s+")
+_NODE_CANNOT_FIND_RE = re.compile(r"(?m)^Error:\s+Cannot find module\s+'")
+_SHELL_NOT_FOUND_RE = re.compile(
+    r"(?im)(?:is not recognized as an internal or external command"
+    r"|the system cannot find the (?:file|path) specified"
+    r"|^[^\n]*:\s*(?:line\s+\d+:\s*)?command not found\b"
+    r"|^(?:sh|bash|zsh|dash|cmd(?:\.exe)?|pwsh|powershell)[^\n]*:\s*[^\n]*(?:not found|no such file or directory))"
+)
+
+
+@dataclass(frozen=True)
+class _RunnerContract:
+    kind: str
+    path_targets: tuple[str, ...] = ()
+    module_targets: tuple[str, ...] = ()
+
+
+def _positional_tokens(
+    tokens: Sequence[str],
+    value_flags: frozenset[str],
+    *,
+    skip_words: frozenset[str] = frozenset(),
+) -> list[str]:
+    """Extract positional arguments while consuming known option-value pairs."""
+    out: list[str] = []
+    idx = 0
+    end_of_opts = False
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if end_of_opts:
+            out.append(tok)
+            idx += 1
+            continue
+        if tok == "--":
+            end_of_opts = True
+            idx += 1
+            continue
+        if tok in value_flags:
+            idx += 2
+            continue
+        if tok.startswith("-") or tok in skip_words:
+            idx += 1
+            continue
+        out.append(tok)
+        idx += 1
+    return out
+
+
+def _parse_pytest_contract(tokens: Sequence[str]) -> _RunnerContract:
+    pos = _positional_tokens(tokens, _PYTEST_VALUE_FLAGS)
+    return _RunnerContract(kind="pytest", path_targets=tuple(tok.split("::", 1)[0] for tok in pos if tok))
+
+
+def _parse_unittest_contract(tokens: Sequence[str]) -> _RunnerContract:
+    pos = _positional_tokens(tokens, _UNITTEST_VALUE_FLAGS, skip_words=frozenset({"discover"}))
+    paths = [tok for tok in pos if tok.endswith(".py") or "/" in tok or "\\" in tok]
+    modules = [tok for tok in pos if tok not in paths]
+    return _RunnerContract(kind="unittest", path_targets=tuple(paths), module_targets=tuple(modules))
+
+
+def _parse_python_module_contract(mod: str, rest: Sequence[str]) -> _RunnerContract:
+    if mod == "pytest":
+        return _parse_pytest_contract(rest)
+    if mod == "unittest":
+        return _parse_unittest_contract(rest)
+    return _RunnerContract(kind="python-module", module_targets=(mod,) if mod else ())
+
+
+def _parse_python_contract(tokens: Sequence[str]) -> _RunnerContract:
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "-c":
+            return _RunnerContract(kind="python-inline")
+        if tok == "-m":
+            mod = tokens[idx + 1] if idx + 1 < len(tokens) else ""
+            return _parse_python_module_contract(mod, tokens[idx + 2:])
+        if tok in _PYTHON_VALUE_FLAGS:
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        return _RunnerContract(kind="python-script", path_targets=(tok,))
+    return _RunnerContract(kind="python-script")
+
+
+def _parse_node_contract(tokens: Sequence[str]) -> _RunnerContract:
+    is_test_mode = "--test" in tokens
+    pos: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok in _NODE_EVAL_FLAGS:
+            return _RunnerContract(kind="node")
+        if tok in _NODE_VALUE_FLAGS:
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        pos.append(tok)
+        if not is_test_mode:
+            break
+        idx += 1
+    return _RunnerContract(kind="node", path_targets=tuple(pos))
+
+
+def _parse_shell_contract(tokens: Sequence[str]) -> _RunnerContract:
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok.lower() in _SHELL_CMD_FLAGS:
+            nxt = tokens[idx + 1] if idx + 1 < len(tokens) else ""
+            first = nxt.strip().split()[0] if nxt.strip() else ""
+            return _RunnerContract(kind="shell", path_targets=(first,) if first else ())
+        if tok.startswith(("-", "/")):
+            idx += 1
+            continue
+        return _RunnerContract(kind="shell", path_targets=(tok,))
+    return _RunnerContract(kind="shell")
+
+
+def _parse_runner_contract(test_cmd: str) -> _RunnerContract:
+    """Classify test_cmd into an explicit runner contract."""
+    from riglock.tasks.state import parse_command_argv
+
+    try:
+        argv = parse_command_argv(test_cmd)
+    except ValueError:
+        return _RunnerContract(kind="generic")
+    if not argv:
+        return _RunnerContract(kind="generic")
+    stem = Path(argv[0]).stem.lower()
+    if stem.startswith("python") or stem in {"py", "pypy", "pypy3"}:
+        return _parse_python_contract(argv[1:])
+    if stem in {"pytest", "py.test"}:
+        return _parse_pytest_contract(argv[1:])
+    if stem in {"node", "nodejs"}:
+        return _parse_node_contract(argv[1:])
+    if stem in _SHELL_NAMES:
+        return _parse_shell_contract(argv[1:])
+    return _RunnerContract(kind="generic", path_targets=(argv[0],))
+
+
+def _is_head_only_path(base_wt: Path, head_wt: Path, cand: str) -> bool:
+    if not cand or Path(cand).is_absolute():
+        return False
+    return (head_wt / cand).exists() and not (base_wt / cand).exists()
+
+
+def _module_exists(wt: Path, dotted: str) -> bool:
+    """Return True if any dotted prefix resolves to a .py or package __init__.py inside wt."""
+    parts = [p for p in dotted.split(".") if p]
+    for end in range(len(parts), 0, -1):
+        rel = Path(*parts[:end])
+        if (wt / f"{rel}.py").is_file() or (wt / rel / "__init__.py").is_file():
+            return True
+    return False
+
+
+def _find_missing_base_reason(base_wt: Path, head_wt: Path, contract: _RunnerContract) -> str | None:
+    """Check whether any target file or module declared by the runner contract is HEAD-only."""
+    for cand in contract.path_targets:
+        if _is_head_only_path(base_wt, head_wt, cand):
+            return f"Test target '{cand}' does not exist on base_sha (no test executed)."
+    for mod in contract.module_targets:
+        if _module_exists(head_wt, mod) and not _module_exists(base_wt, mod):
+            return f"Python module '{mod}' does not exist on base_sha (no test executed)."
+    return None
+
+
+def _unittest_failed_counts(base_out: str) -> tuple[int, int]:
+    """Return (failures, errors) parsed from unittest FAILED (...) summary lines."""
+    failures = 0
+    errors = 0
+    for body in _UNITTEST_SUMMARY_RE.findall(base_out):
+        f_match = re.search(r"failures=(\d+)", body)
+        e_match = re.search(r"errors=(\d+)", body)
+        if f_match:
+            failures += int(f_match.group(1))
+        if e_match:
+            errors += int(e_match.group(1))
+    return failures, errors
+
+
+def _unittest_base_error(base_rc: int, base_out: str) -> str | None:
+    if base_rc == 5:
+        return "unittest ran 0 tests on base_sha (exit_code=5)."
+    ran_count = sum(int(m) for m in _UNITTEST_RAN_RE.findall(base_out))
+    if ran_count == 0:
+        return "unittest ran 0 tests on base_sha (loader/import/syntax failure before test execution)."
+    loader_failures = len(_UNITTEST_FAILED_TEST_RE.findall(base_out))
+    if loader_failures > 0:
+        failures, errors = _unittest_failed_counts(base_out)
+        if failures == 0 and errors <= loader_failures:
+            return "unittest only failed during test loading on base_sha (no executed test failed)."
+    return None
+
+
+def _startup_base_error(kind: str, base_out: str) -> str | None:
+    """Match runner-specific startup errors without scanning assertion bodies."""
+    if base_out.startswith(("invalid command syntax:", "empty test command")):
+        return f"Test command failed before execution on base_sha ({base_out.splitlines()[0]})."
+    if kind == "node" and _NODE_CANNOT_FIND_RE.search(base_out):
+        return "Node could not find the target module on base_sha (no test executed)."
+    if "Traceback (most recent call last):" in base_out:
+        return None
+    checks: dict[str, tuple[re.Pattern[str], str]] = {
+        "python-script": (_PYTHON_CANNOT_OPEN_RE, "Python could not open the target script on base_sha (no test executed)."),
+        "python-module": (_PYTHON_NO_MODULE_RE, "Python could not find the target module on base_sha (no test executed)."),
+        "shell": (_SHELL_NOT_FOUND_RE, "Shell could not execute the target command on base_sha (no test executed)."),
+        "generic": (_SHELL_NOT_FOUND_RE, "Shell could not execute the target command on base_sha (no test executed)."),
+    }
+    entry = checks.get(kind)
+    if entry is not None and entry[0].search(base_out):
+        return entry[1]
+    return None
+
+
+def _contract_base_error(
+    contract: _RunnerContract,
+    base_rc: int,
+    base_out: str,
+    missing_reason: str | None,
+) -> str | None:
+    """Validate base_sha execution against the explicit runner contract."""
+    if base_rc in _INFRA_FAILURE_EXIT_CODES:
+        return f"Test command hit infrastructure failure on base_sha (exit_code={base_rc})."
+    if missing_reason is not None:
+        return missing_reason
+    if _ZERO_TESTS_RE.search(base_out):
+        return "Test runner executed 0 tests on base_sha (no test failure reproduced)."
+    if contract.kind == "pytest" and base_rc != 1:
+        return f"pytest requires exit_code=1 for a reproduced test failure on base_sha (got exit_code={base_rc})."
+    if contract.kind == "unittest":
+        return _unittest_base_error(base_rc, base_out)
+    return _startup_base_error(contract.kind, base_out)
+
+
+def _classify_red_to_green_result(
+    base_rc: int,
+    head_rc: int,
+    *,
+    base_out: str = "",
+    contract: _RunnerContract | None = None,
+    missing_reason: str | None = None,
+) -> tuple[bool, str]:
+    """Classify Red->Green exit codes using the explicit runner contract."""
+    if base_rc == 0:
+        return False, "Test command already passed on base_sha (no red failure reproduced)."
+    active_contract = contract or _RunnerContract(kind="generic")
+    base_err = _contract_base_error(active_contract, base_rc, base_out, missing_reason)
+    if base_err is not None:
+        return False, base_err
+    if head_rc != 0:
+        return False, f"Test command failed on head_sha (exit_code={head_rc})."
+    return True, "Red->Green differential proof verified."
+
+
 def run_red_to_green_proof(
     repo: str | Path,
     base_sha: str,
@@ -398,9 +683,12 @@ def run_red_to_green_proof(
     from riglock.tasks.state import compute_failure_fingerprint
 
     root = Path(repo).expanduser().resolve()
+    contract = _parse_runner_contract(test_cmd)
     base_rc = 0
+    base_out = ""
     head_rc = 1
     fingerprint = ""
+    missing_reason: str | None = None
     with tempfile.TemporaryDirectory(prefix="riglock_r2g_") as tmp_dir:
         base_wt = Path(tmp_dir) / "base"
         head_wt = Path(tmp_dir) / "head"
@@ -413,18 +701,19 @@ def run_red_to_green_proof(
                     [{"name": "red_to_green", "exit_code": base_rc, "tail": tail}]
                 )
             _run_git(root, "worktree", "add", "--detach", str(head_wt), head_sha)
+            missing_reason = _find_missing_base_reason(base_wt, head_wt, contract)
             head_rc, _head_out = _run_test_cmd(head_wt, test_cmd, timeout=timeout, allow_env=allow_env)
         finally:
             _run_git(root, "worktree", "remove", "--force", str(base_wt), check=False)
             _run_git(root, "worktree", "remove", "--force", str(head_wt), check=False)
 
-    verified = (base_rc != 0) and (head_rc == 0)
-    if base_rc == 0:
-        reason = "Test command already passed on base_sha (no red failure reproduced)."
-    elif head_rc != 0:
-        reason = f"Test command failed on head_sha (exit_code={head_rc})."
-    else:
-        reason = "Red->Green differential proof verified."
+    verified, reason = _classify_red_to_green_result(
+        base_rc,
+        head_rc,
+        base_out=base_out,
+        contract=contract,
+        missing_reason=missing_reason,
+    )
     return {
         "verified": verified,
         "base_exit_code": base_rc,

@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from riglock.harnesses import git_gate
 from riglock.stats import collect_stats, render_terminal
@@ -19,13 +20,14 @@ from riglock.tasks.bootstrap import bootstrap_repo
 from riglock.tasks.calibrate import calibrate_from_ledger
 from riglock.tasks.demo import run_offline_demo
 from riglock.tasks.mcp_server import RigLockMCPServer, serve_stdio
+from riglock.tasks.proof import run_red_to_green_proof
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _git(cwd: Path, *args: str) -> None:
     proc = subprocess.run(
-        ["git", *args],
+        ["git", "-c", "commit.gpgsign=false", *args],
         cwd=str(cwd),
         capture_output=True,
         text=True,
@@ -58,7 +60,7 @@ def _init_sample_repo(base: Path) -> Path:
         encoding="utf-8",
     )
     _git(repo, "add", ".")
-    _git(repo, "commit", "-m", "chore: initial commit")
+    _git(repo, "commit", "--no-gpg-sign", "-m", "chore: initial commit")
 
     # Add churn + revert commit touching src/core.py
     (repo / "src" / "core.py").write_text(
@@ -66,7 +68,7 @@ def _init_sample_repo(base: Path) -> Path:
         encoding="utf-8",
     )
     _git(repo, "add", "src/core.py")
-    _git(repo, "commit", "-m", "revert: rollback core change")
+    _git(repo, "commit", "--no-gpg-sign", "-m", "revert: rollback core change")
     return repo
 
 
@@ -329,6 +331,795 @@ class TestPhase5MCPServer(unittest.TestCase):
         self.assertEqual(len(first["result"]["tools"]), 4)
         self.assertEqual(second["error"]["code"], -32700)
         self.assertIn("parse error", err_buf.getvalue().lower())
+
+    def _prepare_mcp_task_with_mul(self, task_id: str) -> RigLockMCPServer:
+        server = RigLockMCPServer(
+            self.repo,
+            state_root=self.state_root,
+            hmac_key_file=self.key_file,
+        )
+        acq = server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "acquire_scope",
+                "arguments": {
+                    "task_id": task_id,
+                    "paths": ["src/core.py"],
+                    "risk": "fast",
+                    "provider": "openai",
+                    "author_dispatch_id": "d-author",
+                    "offline": True,
+                },
+            },
+        })
+        assert acq is not None
+        self.assertFalse(acq["result"]["isError"], acq["result"]["content"][0]["text"])
+        worktree = Path(json.loads(acq["result"]["content"][0]["text"])["worktree"])
+        (worktree / "src" / "core.py").write_text(
+            "def add(a: int, b: int) -> int:\n    return a + b\n\ndef mul(a: int, b: int) -> int:\n    return a * b\n",
+            encoding="utf-8",
+        )
+        _git(worktree, "add", "src/core.py")
+        _git(worktree, "commit", "--no-gpg-sign", "-m", "feat: add mul")
+        return server
+
+    def test_verify_change_fails_closed_when_regression_proof_fails_on_head(self) -> None:
+        server = self._prepare_mcp_task_with_mul("mcp-proof-fail")
+        test_cmd = f'"{sys.executable}" -B -c "from src.core import mul; assert mul(2, 3) == 999"'
+        ver = server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "verify_change",
+                "arguments": {"task_id": "mcp-proof-fail", "test_cmd": test_cmd, "timeout": 60},
+            },
+        })
+        assert ver is not None
+        ver_data = json.loads(ver["result"]["content"][0]["text"])
+        self.assertTrue(ver["result"]["isError"], ver_data)
+        self.assertEqual(ver_data["status"], "fail")
+        self.assertEqual(ver_data["gate"]["status"], "ok")
+        self.assertEqual(ver_data["proof"]["schema"], "riglock-proof-v1")
+        r2g = ver_data["proof"]["red_to_green"]
+        self.assertFalse(r2g["verified"])
+        self.assertNotEqual(r2g["head_exit_code"], 0)
+        self.assertEqual(ver_data["proof_error"], r2g["reason"])
+
+    def test_verify_change_succeeds_when_regression_proof_passes(self) -> None:
+        server = self._prepare_mcp_task_with_mul("mcp-proof-pass")
+        test_cmd = f'"{sys.executable}" -B -c "from src.core import mul; assert mul(2, 3) == 6"'
+        ver = server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "verify_change",
+                "arguments": {"task_id": "mcp-proof-pass", "test_cmd": test_cmd, "timeout": 60},
+            },
+        })
+        assert ver is not None
+        ver_data = json.loads(ver["result"]["content"][0]["text"])
+        self.assertFalse(ver["result"]["isError"], ver_data)
+        self.assertEqual(ver_data["status"], "ok")
+        self.assertEqual(ver_data["gate"]["status"], "ok")
+        r2g = ver_data["proof"]["red_to_green"]
+        self.assertTrue(r2g["verified"])
+        self.assertEqual(r2g["head_exit_code"], 0)
+        self.assertNotIn("proof_error", ver_data)
+
+    def test_verify_change_succeeds_without_regression_proof(self) -> None:
+        server = self._prepare_mcp_task_with_mul("mcp-no-proof")
+        ver = server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "verify_change",
+                "arguments": {"task_id": "mcp-no-proof", "timeout": 60},
+            },
+        })
+        assert ver is not None
+        ver_data = json.loads(ver["result"]["content"][0]["text"])
+        self.assertFalse(ver["result"]["isError"], ver_data)
+        self.assertEqual(ver_data["status"], "ok")
+        self.assertEqual(ver_data["gate"]["status"], "ok")
+        self.assertEqual(ver_data["proof"]["schema"], "riglock-proof-v1")
+        self.assertFalse(ver_data["proof"]["red_to_green"]["verified"])
+        self.assertNotIn("proof_error", ver_data)
+
+    def test_verify_change_rejects_malformed_test_cmd(self) -> None:
+        server = RigLockMCPServer(
+            self.repo,
+            state_root=self.state_root,
+            hmac_key_file=self.key_file,
+        )
+        for bad_cmd in (None, False, 123, "", "   "):
+            ver = server.handle_request({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "verify_change",
+                    "arguments": {"task_id": "mcp-bad-cmd", "test_cmd": bad_cmd},
+                },
+            })
+            assert ver is not None
+            ver_data = json.loads(ver["result"]["content"][0]["text"])
+            self.assertTrue(ver["result"]["isError"], (bad_cmd, ver_data))
+            self.assertEqual(ver_data["status"], "fail")
+            self.assertEqual(ver_data["code"], "INVALID_TEST_CMD")
+            self.assertTrue(ver_data["error"])
+
+    def test_verify_change_populates_proof_error_on_empty_exception(self) -> None:
+        server = self._prepare_mcp_task_with_mul("mcp-empty-exc")
+        with mock.patch("riglock.tasks.mcp_server.proof_mod.prove_task", side_effect=RuntimeError()):
+            ver = server.handle_request({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "verify_change",
+                    "arguments": {"task_id": "mcp-empty-exc", "timeout": 60},
+                },
+            })
+        assert ver is not None
+        ver_data = json.loads(ver["result"]["content"][0]["text"])
+        self.assertTrue(ver["result"]["isError"], ver_data)
+        self.assertEqual(ver_data["status"], "fail")
+        self.assertEqual(ver_data["gate"]["status"], "ok")
+        self.assertIsNone(ver_data["proof"])
+        self.assertEqual(ver_data["proof_error"], "RuntimeError")
+
+    def test_red_to_green_rejects_base_infra_exit_codes(self) -> None:
+        for infra_rc in (124, 127):
+            with mock.patch(
+                "riglock.tasks.proof._run_test_cmd",
+                side_effect=[(infra_rc, "infra error"), (0, "ok")],
+            ):
+                r2g = run_red_to_green_proof(self.repo, "HEAD~1", "HEAD", "pytest")
+            self.assertFalse(r2g["verified"], (infra_rc, r2g))
+            self.assertEqual(r2g["base_exit_code"], infra_rc)
+            self.assertEqual(r2g["head_exit_code"], 0)
+            self.assertIn("infrastructure failure", r2g["reason"])
+
+    def test_verify_change_fails_closed_on_base_infra_exit_codes(self) -> None:
+        server = self._prepare_mcp_task_with_mul("mcp-infra-proof")
+        test_cmd = f'"{sys.executable}" -B -c "pass"'
+        for infra_rc in (124, 127):
+            with mock.patch(
+                "riglock.tasks.proof._run_test_cmd",
+                side_effect=[(infra_rc, "infra error"), (0, "ok")],
+            ):
+                ver = server.handle_request({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "verify_change",
+                        "arguments": {"task_id": "mcp-infra-proof", "test_cmd": test_cmd, "timeout": 60},
+                    },
+                })
+            assert ver is not None
+            ver_data = json.loads(ver["result"]["content"][0]["text"])
+            self.assertTrue(ver["result"]["isError"], (infra_rc, ver_data))
+            self.assertEqual(ver_data["status"], "fail", (infra_rc, ver_data))
+            self.assertIn("gate", ver_data, (infra_rc, ver_data))
+            self.assertEqual(ver_data["gate"]["status"], "ok")
+            r2g = ver_data["proof"]["red_to_green"]
+            self.assertFalse(r2g["verified"])
+            self.assertEqual(r2g["base_exit_code"], infra_rc)
+            self.assertEqual(r2g["head_exit_code"], 0)
+            self.assertEqual(ver_data["proof_error"], r2g["reason"])
+
+    def test_verify_change_rejects_head_only_runner_script(self) -> None:
+        server = RigLockMCPServer(
+            self.repo,
+            state_root=self.state_root,
+            hmac_key_file=self.key_file,
+        )
+        acq = server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "acquire_scope",
+                "arguments": {
+                    "task_id": "mcp-head-only-runner",
+                    "paths": ["runner.py"],
+                    "risk": "fast",
+                    "provider": "openai",
+                    "author_dispatch_id": "d-author",
+                    "offline": True,
+                },
+            },
+        })
+        assert acq is not None
+        self.assertFalse(acq["result"]["isError"], acq["result"]["content"][0]["text"])
+        worktree = Path(json.loads(acq["result"]["content"][0]["text"])["worktree"])
+        (worktree / "runner.py").write_text("pass\n", encoding="utf-8")
+        _git(worktree, "add", "runner.py")
+        _git(worktree, "commit", "--no-gpg-sign", "-m", "chore: add head-only runner")
+
+        test_cmd = f'"{sys.executable}" -B runner.py'
+        ver = server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "verify_change",
+                "arguments": {"task_id": "mcp-head-only-runner", "test_cmd": test_cmd, "timeout": 60},
+            },
+        })
+        assert ver is not None
+        ver_data = json.loads(ver["result"]["content"][0]["text"])
+        self.assertTrue(ver["result"]["isError"], ver_data)
+        self.assertEqual(ver_data["status"], "fail")
+        self.assertEqual(ver_data["gate"]["status"], "ok")
+        r2g = ver_data["proof"]["red_to_green"]
+        self.assertFalse(r2g["verified"])
+        self.assertEqual(r2g["head_exit_code"], 0)
+        self.assertEqual(ver_data["proof_error"], r2g["reason"])
+
+    def test_verify_change_rejects_windows_missing_command_exit_one(self) -> None:
+        server = self._prepare_mcp_task_with_mul("mcp-win-missing-cmd")
+        with mock.patch(
+            "riglock.tasks.proof._run_test_cmd",
+            side_effect=[(1, "'run_check.cmd' is not recognized as an internal or external command"), (0, "ok")],
+        ):
+            ver = server.handle_request({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "verify_change",
+                    "arguments": {"task_id": "mcp-win-missing-cmd", "test_cmd": "cmd.exe /c run_check.cmd", "timeout": 60},
+                },
+            })
+        assert ver is not None
+        ver_data = json.loads(ver["result"]["content"][0]["text"])
+        self.assertTrue(ver["result"]["isError"], ver_data)
+        self.assertEqual(ver_data["status"], "fail")
+        self.assertEqual(ver_data["gate"]["status"], "ok")
+        r2g = ver_data["proof"]["red_to_green"]
+        self.assertFalse(r2g["verified"])
+        self.assertEqual(r2g["base_exit_code"], 1)
+        self.assertEqual(r2g["head_exit_code"], 0)
+        self.assertEqual(ver_data["proof_error"], r2g["reason"])
+
+    def test_verify_change_genuine_red_to_green_control(self) -> None:
+        (self.repo / "src" / "buggy.py").write_text("def double(x: int) -> int:\n    return x + 1\n", encoding="utf-8")
+        (self.repo / "runner.py").write_text("from src.buggy import double\nassert double(3) == 6\n", encoding="utf-8")
+        _git(self.repo, "add", "src/buggy.py", "runner.py")
+        _git(self.repo, "commit", "--no-gpg-sign", "-m", "chore: add buggy module and runner")
+
+        server = RigLockMCPServer(
+            self.repo,
+            state_root=self.state_root,
+            hmac_key_file=self.key_file,
+        )
+        acq = server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "acquire_scope",
+                "arguments": {
+                    "task_id": "mcp-genuine-r2g",
+                    "paths": ["src/buggy.py"],
+                    "risk": "fast",
+                    "provider": "openai",
+                    "author_dispatch_id": "d-author",
+                    "offline": True,
+                },
+            },
+        })
+        assert acq is not None
+        self.assertFalse(acq["result"]["isError"], acq["result"]["content"][0]["text"])
+        worktree = Path(json.loads(acq["result"]["content"][0]["text"])["worktree"])
+        (worktree / "src" / "buggy.py").write_text("def double(x: int) -> int:\n    return x * 2\n", encoding="utf-8")
+        _git(worktree, "add", "src/buggy.py")
+        _git(worktree, "commit", "--no-gpg-sign", "-m", "fix: double returns x * 2")
+
+        test_cmd = f'"{sys.executable}" -B runner.py'
+        ver = server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "verify_change",
+                "arguments": {"task_id": "mcp-genuine-r2g", "test_cmd": test_cmd, "timeout": 60},
+            },
+        })
+        assert ver is not None
+        ver_data = json.loads(ver["result"]["content"][0]["text"])
+        self.assertFalse(ver["result"]["isError"], ver_data)
+        self.assertEqual(ver_data["status"], "ok")
+        self.assertEqual(ver_data["gate"]["status"], "ok")
+        r2g = ver_data["proof"]["red_to_green"]
+        self.assertTrue(r2g["verified"])
+        self.assertEqual(r2g["base_exit_code"], 1)
+        self.assertEqual(r2g["head_exit_code"], 0)
+        self.assertNotIn("proof_error", ver_data)
+
+    def test_verify_change_allows_assertion_containing_file_not_found(self) -> None:
+        (self.repo / "src" / "cfg.py").write_text("def load_cfg() -> str:\n    return 'missing'\n", encoding="utf-8")
+        (self.repo / "test_cfg_runner.py").write_text(
+            "from src.cfg import load_cfg\nassert load_cfg() == 'ok', 'file not found: config/settings.json'\n",
+            encoding="utf-8",
+        )
+        _git(self.repo, "add", "src/cfg.py", "test_cfg_runner.py")
+        _git(self.repo, "commit", "--no-gpg-sign", "-m", "chore: add cfg and runner")
+
+        server = RigLockMCPServer(
+            self.repo,
+            state_root=self.state_root,
+            hmac_key_file=self.key_file,
+        )
+        acq = server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "acquire_scope",
+                "arguments": {
+                    "task_id": "mcp-assert-fnf",
+                    "paths": ["src/cfg.py"],
+                    "risk": "fast",
+                    "provider": "openai",
+                    "author_dispatch_id": "d-author",
+                    "offline": True,
+                },
+            },
+        })
+        assert acq is not None
+        self.assertFalse(acq["result"]["isError"], acq["result"]["content"][0]["text"])
+        worktree = Path(json.loads(acq["result"]["content"][0]["text"])["worktree"])
+        (worktree / "src" / "cfg.py").write_text("def load_cfg() -> str:\n    return 'ok'\n", encoding="utf-8")
+        _git(worktree, "add", "src/cfg.py")
+        _git(worktree, "commit", "--no-gpg-sign", "-m", "fix: load_cfg returns ok")
+
+        test_cmd = f'"{sys.executable}" -B test_cfg_runner.py'
+        ver = server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "verify_change",
+                "arguments": {"task_id": "mcp-assert-fnf", "test_cmd": test_cmd, "timeout": 60},
+            },
+        })
+        assert ver is not None
+        ver_data = json.loads(ver["result"]["content"][0]["text"])
+        self.assertFalse(ver["result"]["isError"], ver_data)
+        self.assertEqual(ver_data["status"], "ok")
+        r2g = ver_data["proof"]["red_to_green"]
+        self.assertTrue(r2g["verified"])
+        self.assertEqual(r2g["base_exit_code"], 1)
+        self.assertEqual(r2g["head_exit_code"], 0)
+        self.assertNotIn("proof_error", ver_data)
+
+    def test_verify_change_allows_existing_runner_with_head_only_arg(self) -> None:
+        (self.repo / "plain.py").write_text(
+            "import pathlib, sys\nassert pathlib.Path(sys.argv[1]).is_file(), 'expected target module'\n",
+            encoding="utf-8",
+        )
+        _git(self.repo, "add", "plain.py")
+        _git(self.repo, "commit", "--no-gpg-sign", "-m", "chore: add plain runner")
+
+        server = RigLockMCPServer(
+            self.repo,
+            state_root=self.state_root,
+            hmac_key_file=self.key_file,
+        )
+        acq = server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "acquire_scope",
+                "arguments": {
+                    "task_id": "mcp-plain-arg",
+                    "paths": ["src/new_module.py"],
+                    "risk": "fast",
+                    "provider": "openai",
+                    "author_dispatch_id": "d-author",
+                    "offline": True,
+                },
+            },
+        })
+        assert acq is not None
+        self.assertFalse(acq["result"]["isError"], acq["result"]["content"][0]["text"])
+        worktree = Path(json.loads(acq["result"]["content"][0]["text"])["worktree"])
+        (worktree / "src" / "new_module.py").write_text("VALUE = 42\n", encoding="utf-8")
+        _git(worktree, "add", "src/new_module.py")
+        _git(worktree, "commit", "--no-gpg-sign", "-m", "feat: add new_module")
+
+        test_cmd = f'"{sys.executable}" -B plain.py src/new_module.py'
+        ver = server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "verify_change",
+                "arguments": {"task_id": "mcp-plain-arg", "test_cmd": test_cmd, "timeout": 60},
+            },
+        })
+        assert ver is not None
+        ver_data = json.loads(ver["result"]["content"][0]["text"])
+        self.assertFalse(ver["result"]["isError"], ver_data)
+        self.assertEqual(ver_data["status"], "ok")
+        r2g = ver_data["proof"]["red_to_green"]
+        self.assertTrue(r2g["verified"])
+        self.assertEqual(r2g["base_exit_code"], 1)
+        self.assertEqual(r2g["head_exit_code"], 0)
+        self.assertNotIn("proof_error", ver_data)
+
+    def _acquire_and_commit(
+        self,
+        task_id: str,
+        paths: list[str],
+        files: dict[str, str],
+        commit_msg: str,
+    ) -> RigLockMCPServer:
+        server = RigLockMCPServer(
+            self.repo,
+            state_root=self.state_root,
+            hmac_key_file=self.key_file,
+        )
+        acq = server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "acquire_scope",
+                "arguments": {
+                    "task_id": task_id,
+                    "paths": paths,
+                    "risk": "fast",
+                    "provider": "openai",
+                    "author_dispatch_id": "d-author",
+                    "offline": True,
+                },
+            },
+        })
+        assert acq is not None
+        self.assertFalse(acq["result"]["isError"], acq["result"]["content"][0]["text"])
+        worktree = Path(json.loads(acq["result"]["content"][0]["text"])["worktree"])
+        for rel, content in files.items():
+            dest = worktree / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(content, encoding="utf-8")
+            _git(worktree, "add", rel)
+        _git(worktree, "commit", "--no-gpg-sign", "-m", commit_msg)
+        return server
+
+    def _call_verify_change(self, server: RigLockMCPServer, task_id: str, test_cmd: str) -> tuple[dict[str, object], dict[str, object]]:
+        ver = server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "verify_change",
+                "arguments": {"task_id": task_id, "test_cmd": test_cmd, "timeout": 60},
+            },
+        })
+        assert ver is not None
+        result = ver["result"]
+        assert isinstance(result, dict)
+        payload = json.loads(result["content"][0]["text"])
+        assert isinstance(payload, dict)
+        return result, payload
+
+    def test_verify_change_rejects_head_only_node_script(self) -> None:
+        node = shutil.which("node")
+        server = self._acquire_and_commit(
+            "mcp-head-only-node",
+            ["missing.js"],
+            {"missing.js": "process.exit(0);\n"},
+            "chore: add head-only node script",
+        )
+        if node:
+            result, ver_data = self._call_verify_change(server, "mcp-head-only-node", f'"{node}" missing.js')
+        else:
+            with mock.patch(
+                "riglock.tasks.proof._run_test_cmd",
+                side_effect=[(1, "Error: Cannot find module 'missing.js'"), (0, "")],
+            ):
+                result, ver_data = self._call_verify_change(server, "mcp-head-only-node", "node missing.js")
+        self.assertTrue(result["isError"], ver_data)
+        self.assertEqual(ver_data["status"], "fail")
+        proof = ver_data["proof"]
+        assert isinstance(proof, dict)
+        self.assertFalse(proof["red_to_green"]["verified"])
+        self.assertEqual(proof["red_to_green"]["head_exit_code"], 0)
+
+    def test_verify_change_rejects_head_only_python_module(self) -> None:
+        server = self._acquire_and_commit(
+            "mcp-head-only-mod",
+            ["runner.py"],
+            {"runner.py": "pass\n"},
+            "chore: add head-only module",
+        )
+        result, ver_data = self._call_verify_change(server, "mcp-head-only-mod", f'"{sys.executable}" -B -m runner')
+        self.assertTrue(result["isError"], ver_data)
+        self.assertEqual(ver_data["status"], "fail")
+        proof = ver_data["proof"]
+        assert isinstance(proof, dict)
+        self.assertFalse(proof["red_to_green"]["verified"])
+        self.assertEqual(proof["red_to_green"]["head_exit_code"], 0)
+
+    def test_verify_change_rejects_head_only_unittest_dotted_module(self) -> None:
+        (self.repo / "tests" / "__init__.py").write_text("", encoding="utf-8")
+        _git(self.repo, "add", "tests/__init__.py")
+        _git(self.repo, "commit", "--no-gpg-sign", "-m", "test: make tests a package")
+        test_src = (
+            "import unittest\nfrom src.core import add\n\nclass TestNew(unittest.TestCase):\n"
+            "    def test_ok(self) -> None:\n        self.assertEqual(add(1, 2), 3)\n"
+        )
+        server = self._acquire_and_commit(
+            "mcp-head-only-ut-mod",
+            ["tests/new_test.py"],
+            {"tests/new_test.py": test_src},
+            "test: add head-only unittest module",
+        )
+        result, ver_data = self._call_verify_change(
+            server, "mcp-head-only-ut-mod", f'"{sys.executable}" -B -m unittest tests.new_test'
+        )
+        self.assertTrue(result["isError"], ver_data)
+        self.assertEqual(ver_data["status"], "fail")
+        gate = ver_data["gate"]
+        assert isinstance(gate, dict)
+        self.assertEqual(gate["status"], "ok")
+        proof = ver_data["proof"]
+        assert isinstance(proof, dict)
+        self.assertFalse(proof["red_to_green"]["verified"])
+        self.assertEqual(proof["red_to_green"]["head_exit_code"], 0)
+
+    def test_verify_change_rejects_head_only_unittest_method_selector(self) -> None:
+        base_src = (
+            "import unittest\nfrom src.core import add\n\nclass TestExisting(unittest.TestCase):\n"
+            "    def test_ok(self) -> None:\n        self.assertEqual(add(1, 2), 3)\n"
+        )
+        head_src = base_src + "    def test_head_only(self) -> None:\n        self.assertEqual(add(2, 3), 5)\n"
+        (self.repo / "tests" / "__init__.py").write_text("", encoding="utf-8")
+        (self.repo / "tests" / "test_existing.py").write_text(base_src, encoding="utf-8")
+        _git(self.repo, "add", "tests/__init__.py", "tests/test_existing.py")
+        _git(self.repo, "commit", "--no-gpg-sign", "-m", "test: add existing unittest")
+
+        server = self._acquire_and_commit(
+            "mcp-head-only-ut-method",
+            ["tests/test_existing.py"],
+            {"tests/test_existing.py": head_src},
+            "test: add head-only method",
+        )
+        cmd = f'"{sys.executable}" -B -m unittest tests.test_existing.TestExisting.test_head_only'
+        result, ver_data = self._call_verify_change(server, "mcp-head-only-ut-method", cmd)
+        self.assertTrue(result["isError"], ver_data)
+        self.assertEqual(ver_data["status"], "fail")
+        gate = ver_data["gate"]
+        assert isinstance(gate, dict)
+        self.assertEqual(gate["status"], "ok")
+        proof = ver_data["proof"]
+        assert isinstance(proof, dict)
+        self.assertFalse(proof["red_to_green"]["verified"])
+        self.assertEqual(proof["red_to_green"]["head_exit_code"], 0)
+
+    def test_verify_change_rejects_unittest_syntax_error_on_base(self) -> None:
+        (self.repo / "tests" / "__init__.py").write_text("", encoding="utf-8")
+        (self.repo / "tests" / "test_syntax.py").write_text("def broken(:\n", encoding="utf-8")
+        _git(self.repo, "add", "tests/__init__.py", "tests/test_syntax.py")
+        _git(self.repo, "commit", "--no-gpg-sign", "-m", "test: broken syntax on base")
+
+        fixed_src = (
+            "import unittest\nfrom src.core import add\n\nclass TestFixed(unittest.TestCase):\n"
+            "    def test_ok(self) -> None:\n        self.assertEqual(add(1, 2), 3)\n"
+        )
+        server = self._acquire_and_commit(
+            "mcp-ut-syntax",
+            ["tests/test_syntax.py"],
+            {"tests/test_syntax.py": fixed_src},
+            "test: fix syntax error",
+        )
+        cmd = f'"{sys.executable}" -B -m unittest tests.test_syntax'
+        result, ver_data = self._call_verify_change(server, "mcp-ut-syntax", cmd)
+        self.assertTrue(result["isError"], ver_data)
+        self.assertEqual(ver_data["status"], "fail")
+        gate = ver_data["gate"]
+        assert isinstance(gate, dict)
+        self.assertEqual(gate["status"], "ok")
+        proof = ver_data["proof"]
+        assert isinstance(proof, dict)
+        self.assertFalse(proof["red_to_green"]["verified"])
+        self.assertEqual(proof["red_to_green"]["head_exit_code"], 0)
+
+    def test_verify_change_pytest_contract_rejects_exit_two_and_allows_option_values(self) -> None:
+        server = self._acquire_and_commit(
+            "mcp-pytest-contract",
+            ["test_cfg.py"],
+            {"test_cfg.py": "CFG = 1\n"},
+            "chore: add head-only pytest cfg",
+        )
+        with mock.patch(
+            "riglock.tasks.proof._run_test_cmd",
+            side_effect=[(2, "ERROR collecting tests/test_core.py\nSyntaxError: invalid syntax"), (0, "1 passed")],
+        ):
+            result_err, data_err = self._call_verify_change(
+                server, "mcp-pytest-contract", "pytest -c test_cfg.py --rootdir=other tests/test_core.py"
+            )
+        self.assertTrue(result_err["isError"], data_err)
+        self.assertEqual(data_err["status"], "fail")
+        proof_err = data_err["proof"]
+        assert isinstance(proof_err, dict)
+        self.assertFalse(proof_err["red_to_green"]["verified"])
+
+        with mock.patch(
+            "riglock.tasks.proof._run_test_cmd",
+            side_effect=[(1, "1 failed in 0.05s"), (0, "1 passed in 0.05s")],
+        ):
+            result_ok, data_ok = self._call_verify_change(
+                server, "mcp-pytest-contract", "pytest -c test_cfg.py --rootdir=other tests/test_core.py"
+            )
+        self.assertFalse(result_ok["isError"], data_ok)
+        self.assertEqual(data_ok["status"], "ok")
+        proof_ok = data_ok["proof"]
+        assert isinstance(proof_ok, dict)
+        self.assertTrue(proof_ok["red_to_green"]["verified"])
+
+    def test_verify_change_allows_assertion_containing_command_not_found(self) -> None:
+        (self.repo / "src" / "val.py").write_text("X = 0\n", encoding="utf-8")
+        (self.repo / "check_val.py").write_text(
+            "from src.val import X\nassert X == 1, 'command not found'\n",
+            encoding="utf-8",
+        )
+        _git(self.repo, "add", "src/val.py", "check_val.py")
+        _git(self.repo, "commit", "--no-gpg-sign", "-m", "chore: add val and check")
+
+        server = self._acquire_and_commit(
+            "mcp-assert-cnf",
+            ["src/val.py"],
+            {"src/val.py": "X = 1\n"},
+            "fix: set X = 1",
+        )
+        result, ver_data = self._call_verify_change(server, "mcp-assert-cnf", f'"{sys.executable}" -B check_val.py')
+        self.assertFalse(result["isError"], ver_data)
+        self.assertEqual(ver_data["status"], "ok")
+        proof = ver_data["proof"]
+        assert isinstance(proof, dict)
+        self.assertTrue(proof["red_to_green"]["verified"])
+        self.assertEqual(proof["red_to_green"]["base_exit_code"], 1)
+        self.assertEqual(proof["red_to_green"]["head_exit_code"], 0)
+        self.assertNotIn("proof_error", ver_data)
+
+    def test_unittest_rejects_passing_test_plus_loader_failed_test(self) -> None:
+        base_out = (
+            ".E\n"
+            "======================================================================\n"
+            "ERROR: test_broken (unittest.loader._FailedTest.test_broken)\n"
+            "----------------------------------------------------------------------\n"
+            "ImportError: Failed to import test module: test_broken\n"
+            "----------------------------------------------------------------------\n"
+            "Ran 2 tests in 0.001s\n\n"
+            "FAILED (errors=1)\n"
+        )
+        with mock.patch(
+            "riglock.tasks.proof._run_test_cmd",
+            side_effect=[(1, base_out), (0, "Ran 2 tests in 0.001s\n\nOK\n")],
+        ):
+            r2g = run_red_to_green_proof(
+                self.repo, "HEAD~1", "HEAD", f'"{sys.executable}" -B -m unittest discover -s tests'
+            )
+        self.assertFalse(r2g["verified"], r2g)
+        self.assertIn("test loading", r2g["reason"])
+
+    def test_unittest_verbose_allows_real_failure_alongside_loader_error(self) -> None:
+        base_out = (
+            "test_add (tests.test_core.T.test_add) ... FAIL\n"
+            "test_broken (unittest.loader._FailedTest.test_broken) ... ERROR\n"
+            "======================================================================\n"
+            "ERROR: test_broken (unittest.loader._FailedTest.test_broken)\n"
+            "----------------------------------------------------------------------\n"
+            "ImportError: Failed to import test module: test_broken\n"
+            "======================================================================\n"
+            "FAIL: test_add (tests.test_core.T.test_add)\n"
+            "----------------------------------------------------------------------\n"
+            "AssertionError: 3 != 4\n"
+            "----------------------------------------------------------------------\n"
+            "Ran 2 tests in 0.001s\n\n"
+            "FAILED (failures=1, errors=1)\n"
+        )
+        with mock.patch(
+            "riglock.tasks.proof._run_test_cmd",
+            side_effect=[(1, base_out), (0, "Ran 2 tests in 0.001s\n\nOK\n")],
+        ):
+            r2g = run_red_to_green_proof(
+                self.repo, "HEAD~1", "HEAD", f'"{sys.executable}" -B -m unittest discover -s tests -v'
+            )
+        self.assertTrue(r2g["verified"], r2g)
+
+    def test_pytest_capture_option_value_not_treated_as_missing_target(self) -> None:
+        server = self._acquire_and_commit(
+            "mcp-pytest-capture",
+            ["sys"],
+            {"sys": "placeholder\n"},
+            "chore: add head-only file named sys",
+        )
+        with mock.patch(
+            "riglock.tasks.proof._run_test_cmd",
+            side_effect=[(1, "1 failed in 0.05s"), (0, "1 passed in 0.05s")],
+        ):
+            result, ver_data = self._call_verify_change(
+                server, "mcp-pytest-capture", "pytest --capture sys tests/test_core.py"
+            )
+        self.assertFalse(result["isError"], ver_data)
+        self.assertEqual(ver_data["status"], "ok")
+        proof = ver_data["proof"]
+        assert isinstance(proof, dict)
+        self.assertTrue(proof["red_to_green"]["verified"])
+
+    def test_verify_change_rejects_wrapped_python_script_emitting_ran_zero_tests(self) -> None:
+        (self.repo / "src" / "flag.py").write_text("READY = False\n", encoding="utf-8")
+        (self.repo / "wrap_runner.py").write_text(
+            "import sys\nfrom src.flag import READY\n"
+            "if not READY:\n    print('Ran 0 tests in 0.000s')\n    sys.exit(1)\n"
+            "print('Ran 1 test in 0.000s\\nOK')\n",
+            encoding="utf-8",
+        )
+        _git(self.repo, "add", "src/flag.py", "wrap_runner.py")
+        _git(self.repo, "commit", "--no-gpg-sign", "-m", "chore: add wrapped zero-test runner")
+
+        server = self._acquire_and_commit(
+            "mcp-wrap-zero",
+            ["src/flag.py"],
+            {"src/flag.py": "READY = True\n"},
+            "fix: set READY = True",
+        )
+        result, ver_data = self._call_verify_change(server, "mcp-wrap-zero", f'"{sys.executable}" -B wrap_runner.py')
+        self.assertTrue(result["isError"], ver_data)
+        self.assertEqual(ver_data["status"], "fail")
+        gate = ver_data["gate"]
+        assert isinstance(gate, dict)
+        self.assertEqual(gate["status"], "ok")
+        proof = ver_data["proof"]
+        assert isinstance(proof, dict)
+        self.assertFalse(proof["red_to_green"]["verified"])
+        self.assertEqual(proof["red_to_green"]["base_exit_code"], 1)
+        self.assertEqual(proof["red_to_green"]["head_exit_code"], 0)
+
+    def test_verify_change_allows_inherited_unittest_method_selector(self) -> None:
+        (self.repo / "tests" / "__init__.py").write_text("", encoding="utf-8")
+        (self.repo / "src" / "calc.py").write_text("def triple(x: int) -> int:\n    return x * 2\n", encoding="utf-8")
+        test_src = (
+            "import unittest\nfrom src.calc import triple\n\n"
+            "class BaseTest(unittest.TestCase):\n"
+            "    def test_inherited(self) -> None:\n        self.assertEqual(triple(3), 9)\n\n"
+            "class ChildTest(BaseTest):\n    pass\n"
+        )
+        (self.repo / "tests" / "test_inherited.py").write_text(test_src, encoding="utf-8")
+        _git(self.repo, "add", "tests/__init__.py", "src/calc.py", "tests/test_inherited.py")
+        _git(self.repo, "commit", "--no-gpg-sign", "-m", "test: add inherited unittest method")
+
+        server = self._acquire_and_commit(
+            "mcp-ut-inherited",
+            ["src/calc.py"],
+            {"src/calc.py": "def triple(x: int) -> int:\n    return x * 3\n"},
+            "fix: triple returns x * 3",
+        )
+        cmd = f'"{sys.executable}" -B -m unittest tests.test_inherited.ChildTest.test_inherited'
+        result, ver_data = self._call_verify_change(server, "mcp-ut-inherited", cmd)
+        self.assertFalse(result["isError"], ver_data)
+        self.assertEqual(ver_data["status"], "ok")
+        gate = ver_data["gate"]
+        assert isinstance(gate, dict)
+        self.assertEqual(gate["status"], "ok")
+        proof = ver_data["proof"]
+        assert isinstance(proof, dict)
+        self.assertTrue(proof["red_to_green"]["verified"])
+        self.assertEqual(proof["red_to_green"]["base_exit_code"], 1)
+        self.assertEqual(proof["red_to_green"]["head_exit_code"], 0)
+        self.assertNotIn("proof_error", ver_data)
 
     def test_python_cli_mcp_handles_non_ascii_utf8_stdin(self) -> None:
         goal_text = "中文目标：添加辅助函数 🚀"
