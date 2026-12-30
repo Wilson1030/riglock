@@ -17,6 +17,8 @@ const SAFE_ENV_KEYS = new Set([
   "PATH",
   "HOME",
   "USERPROFILE",
+  "HOMEDRIVE",
+  "HOMEPATH",
   "SYSTEMROOT",
   "SYSTEMDRIVE",
   "WINDIR",
@@ -158,11 +160,20 @@ function resolveCanonicalPath(target: string): string {
 
 // CHANGED Match Path.expanduser().resolve() in the CLI's repository cwd.
 export function resolveStateRoot(env: NodeJS.ProcessEnv = process.env, cwd = process.cwd()): string {
-  const home = (process.platform === "win32" ? env.USERPROFILE : env.HOME) || homedir();
   const root = env.RIGLOCK_TASK_STATE_ROOT || env.PED_TASK_STATE_ROOT || "~/.riglock_tasks";
-  const expanded = root === "~" || root.startsWith("~/") || (process.platform === "win32" && root.startsWith("~\\"))
-    ? join(home, root.slice(1))
-    : root;
+  let expanded = root;
+  if (process.platform === "win32" && root.startsWith("~")) {
+    // CHANGED Match ntpath.expanduser's guard for nonstandard profile names.
+    const home = env.USERPROFILE ?? (env.HOMEPATH ? (env.HOMEDRIVE ?? "") + env.HOMEPATH : undefined);
+    const user = root.slice(1).split(/[\\/]/, 1)[0] ?? "";
+    const other = user !== "" && user !== env.USERNAME;
+    if (!home || (other && basename(home) !== env.USERNAME)) {
+      throw new Error("Could not determine home directory.");
+    }
+    expanded = (other ? join(dirname(home), user) : home) + root.slice(1 + user.length);
+  } else if (root === "~" || root.startsWith("~/")) {
+    expanded = join(env.HOME || homedir(), root.slice(1));
+  }
   const path = process.platform === "win32" ? expanded.replace(/ +(?=[\\/]|$)/g, "") : expanded;
   return resolveCanonicalPath(resolve(cwd, path));
 }

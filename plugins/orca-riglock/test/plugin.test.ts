@@ -767,3 +767,50 @@ it("expands home and preserves repository-relative custom state roots", async ()
     await rm(root, { recursive: true, force: true });
   }
 });
+
+// CHANGED A passing first row must never supply an absent focus.
+it("keeps panel and command neutral before focus and after a null focus event", async (t) => {
+  const handlers = new Map<string, (input: unknown) => unknown>();
+  const register = (key: string, fn: (input: unknown) => unknown) => {
+    handlers.set(key, fn);
+    return { dispose() {} };
+  };
+  const calls: string[] = [];
+  const posts: string[] = [];
+  startWorker({
+    host: {
+      has: () => true,
+      call: async (method, params) => {
+        calls.push(method);
+        if (method === "statusBar.update") posts.push((params as { text: string }).text);
+        return method === "workspace.list" ? { workspaces: [{ id: "0", path: tmpdir() }] } : null;
+      },
+    },
+    panels: { handle: register, post: (_, value) => posts.push((value as WorkerViewPayload).chip.text) },
+    events: { on: register },
+    commands: { register },
+    log() {},
+  });
+  t.after(stopWorker);
+  const manual = await handlers.get("riglock.refresh")!(null) as WorkerViewPayload;
+  assert.equal(manual.chip.status, "UNMEASURED");
+  handlers.get("workspace.changed")!({ context: null });
+  assert.match(String(await handlers.get("refresh")!(null)), /UNMEASURED/);
+  assert.ok(!calls.includes("workspace.list"));
+  assert.ok(posts.length > 0 && posts.every((text) => text.includes("UNMEASURED")));
+});
+
+if (process.platform === "win32") {
+  it("matches Windows named-home expansion and rejects ambiguous sibling profiles", () => {
+    const repo = tmpdir();
+    const profile = join(repo, "FixtureUser");
+    const env = { USERNAME: "FixtureUser", USERPROFILE: profile };
+    const root = (value: string, home = profile) => dirname(dirname(resolveChecksDir(repo, {
+      ...env, USERPROFILE: home, RIGLOCK_TASK_STATE_ROOT: value,
+    })));
+    assert.equal(root("~FixtureUser/state"), join(profile, "state"));
+    assert.equal(root("~FixtureUser\\state", repo), join(repo, "state"));
+    assert.equal(root("~Sibling/state"), join(repo, "Sibling", "state"));
+    assert.throws(() => root("~Sibling/state", join(repo, "CustomProfile")), /home directory/);
+  });
+}

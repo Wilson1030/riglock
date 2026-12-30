@@ -124,17 +124,18 @@ function ensureHook(orca: OrcaWorkerLike, repoPath: string): SilentRefreshHook {
   return hook;
 }
 
-async function resolveWorkspacePath(orca: OrcaWorkerLike, manual: boolean): Promise<string | null> {
+async function resolveWorkspacePath(orca: OrcaWorkerLike): Promise<string | null> {
   let id = focusedId;
   if (id === undefined && orca.host.has("workspace.readContext")) {
     const context = await orca.host.call("workspace.readContext") as { workspaceId?: string } | null;
     id = context?.workspaceId;
   }
-  if (id === null || (id === undefined && !manual) || !orca.host.has("workspace.list")) return null;
+  // CHANGED Both manual and silent refresh require an explicit focus.
+  if (!id || !orca.host.has("workspace.list")) return null;
   const result = await orca.host.call("workspace.list") as {
     workspaces?: Array<{ id: string; path: string; hostId?: string | null }>;
   };
-  const row = result?.workspaces?.find((w) => id === undefined || w.id === id);
+  const row = result?.workspaces?.find((w) => w.id === id);
   return row && (!row.hostId || row.hostId === "local") ? row.path : null;
 }
 
@@ -154,9 +155,9 @@ function clearView(orca: OrcaWorkerLike): WorkerViewPayload {
 }
 
 export default function activate(orca: OrcaWorkerLike): void {
-  const triggerRefresh = async (manual = false): Promise<WorkerViewPayload> => {
+  const triggerRefresh = async (): Promise<WorkerViewPayload> => {
     const current = generation;
-    const repoPath = await resolveWorkspacePath(orca, manual).catch(() => null);
+    const repoPath = await resolveWorkspacePath(orca).catch(() => null);
     if (current !== generation) return lastPayload ?? emptyView();
     if (!repoPath) return clearView(orca);
     const hook = ensureHook(orca, repoPath);
@@ -165,13 +166,11 @@ export default function activate(orca: OrcaWorkerLike): void {
   };
 
   orca.panels.handle("riglock.getState", () => lastPayload ?? triggerRefresh());
-  orca.panels.handle("riglock.refresh", () => triggerRefresh(true));
-  orca.commands.register("refresh", async () => (await triggerRefresh(true)).chip.text);
+  orca.panels.handle("riglock.refresh", () => triggerRefresh());
+  orca.commands.register("refresh", async () => (await triggerRefresh()).chip.text);
 
   orca.events.on("workspace.changed", (event) => {
     const context = (event as { context?: { workspaceId?: string } } | null)?.context;
-    // Orca sends an initial null context before focus is established.
-    if (context === null && focusedId === undefined && !activeHook) return;
     focusedId = context?.workspaceId ?? null;
     generation++;
     clearView(orca);
