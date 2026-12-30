@@ -145,7 +145,10 @@ function resolveCanonicalPath(target: string): string {
   let current = initial;
   while (true) {
     try {
-      const real = realpathSync(current);
+      // CHANGED Win32 canonicalizes existing names, including case and final spaces.
+      const real = process.platform === "win32"
+        ? realpathSync.native(current === initial ? current.replace(/ +$/, "") : current)
+        : realpathSync(current);
       return missing.length > 0 ? join(real, ...missing.reverse()) : real;
     } catch {
       const parent = dirname(current);
@@ -158,24 +161,42 @@ function resolveCanonicalPath(target: string): string {
   }
 }
 
-// CHANGED Match Path.expanduser().resolve() in the CLI's repository cwd.
-export function resolveStateRoot(env: NodeJS.ProcessEnv = process.env, cwd = process.cwd()): string {
-  const root = env.RIGLOCK_TASK_STATE_ROOT || env.PED_TASK_STATE_ROOT || "~/.riglock_tasks";
-  let expanded = root;
-  if (process.platform === "win32" && root.startsWith("~")) {
-    // CHANGED Match ntpath.expanduser's guard for nonstandard profile names.
-    const home = env.USERPROFILE ?? (env.HOMEPATH ? (env.HOMEDRIVE ?? "") + env.HOMEPATH : undefined);
-    const user = root.slice(1).split(/[\\/]/, 1)[0] ?? "";
-    const other = user !== "" && user !== env.USERNAME;
-    if (!home || (other && basename(home) !== env.USERNAME)) {
-      throw new Error("Could not determine home directory.");
-    }
-    expanded = (other ? join(dirname(home), user) : home) + root.slice(1 + user.length);
-  } else if (root === "~" || root.startsWith("~/")) {
-    expanded = join(env.HOME || homedir(), root.slice(1));
+// CHANGED Path strips leading dot components before expanding only the first part.
+function windowsStateRoot(env: NodeJS.ProcessEnv): string {
+  const vars: NodeJS.ProcessEnv = {};
+  // Windows child_process passes the first sorted spelling of each variable.
+  for (const key of Object.keys(env).sort()) {
+    const upper = key.toUpperCase();
+    if (SAFE_ENV_KEYS.has(upper)) vars[upper] ??= env[key];
   }
-  const path = process.platform === "win32" ? expanded.replace(/ +(?=[\\/]|$)/g, "") : expanded;
-  return resolveCanonicalPath(resolve(cwd, path));
+  const root = vars.RIGLOCK_TASK_STATE_ROOT || vars.PED_TASK_STATE_ROOT || "~/.riglock_tasks";
+  const path = root.replace(/^(?:\.[\\/]+)+/, "");
+  if (!path.startsWith("~")) return path;
+
+  let home = vars.USERPROFILE;
+  if (home === undefined && vars.HOMEPATH !== undefined) {
+    const part = vars.HOMEPATH;
+    home = /^(?:[a-z]:|[\\/]{2})/i.test(part) ? part : (vars.HOMEDRIVE ?? "") + part;
+  }
+  const user = path.slice(1).split(/[\\/]/, 1)[0] ?? "";
+  const other = user !== "" && user !== vars.USERNAME;
+  // ntpath.basename preserves an empty last component after a separator.
+  if (home === undefined || (other && home.split(/[\\/]/).pop() !== vars.USERNAME)) {
+    throw new Error("Could not determine home directory.");
+  }
+  if (other) home = join(dirname(home), user);
+  if (home.startsWith("~")) throw new Error("Could not determine home directory.");
+  const rest = path.slice(1 + user.length).replace(/^[\\/]+/, "");
+  return home ? join(home, rest) : rest;
+}
+
+export function resolveStateRoot(env: NodeJS.ProcessEnv = process.env, cwd = process.cwd()): string {
+  if (process.platform === "win32") {
+    return resolveCanonicalPath(resolve(cwd, windowsStateRoot(env)));
+  }
+  const root = env.RIGLOCK_TASK_STATE_ROOT || env.PED_TASK_STATE_ROOT || "~/.riglock_tasks";
+  const expanded = root === "~" || root.startsWith("~/") ? join(env.HOME || homedir(), root.slice(1)) : root;
+  return resolveCanonicalPath(resolve(cwd, expanded));
 }
 
 export function resolveChecksDir(

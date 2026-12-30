@@ -1,6 +1,6 @@
 import startWorker, { deactivate as stopWorker, type WorkerViewPayload } from "../src/worker.js";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { describe, it } from "node:test";
@@ -812,5 +812,58 @@ if (process.platform === "win32") {
     assert.equal(root("~FixtureUser\\state", repo), join(repo, "state"));
     assert.equal(root("~Sibling/state"), join(repo, "Sibling", "state"));
     assert.throws(() => root("~Sibling/state", join(repo, "CustomProfile")), /home directory/);
+  });
+
+  // CHANGED Exercise plain scrubbed objects, where Windows key lookup is not automatic.
+  it("resolves profile variables and drive-qualified fallback like ntpath", () => {
+    const repo = tmpdir();
+    const home = join(repo, "FixtureUser");
+    const custom = join(repo, "CustomProfile");
+    const current = "~FixtureUser/state";
+    const root = (env: NodeJS.ProcessEnv, value = current) => dirname(dirname(resolveChecksDir(repo,
+      buildScrubbedEnv({ RIGLOCK_TASK_STATE_ROOT: value, ...env }))));
+    const profile = { USERPROFILE: home, USERNAME: "FixtureUser" };
+    assert.equal(root(profile, "~"), home);
+    assert.equal(root({ ...profile, RIGLOCK_TASK_STATE_ROOT: undefined }), join(home, ".riglock_tasks"));
+    assert.equal(root({ userprofile: home, USERNAME: "FixtureUser" }), join(home, "state"));
+    assert.equal(root({ USERPROFILE: custom, username: "FixtureUser" }), join(custom, "state"));
+    for (const HOMEPATH of [home.slice(2), home]) {
+      assert.equal(root({ HOMEDRIVE: home.slice(0, 2), HOMEPATH, USERNAME: "FixtureUser" }), join(home, "state"));
+    }
+    assert.throws(() => root({ USERNAME: "FixtureUser" }), /Could not determine home directory/);
+    for (const sep of ["/", "\\"]) {
+      assert.throws(() => root({ ...profile, USERPROFILE: home + sep }, "~Sibling/state"), /home directory/);
+    }
+  });
+
+  it("reads the core event through dot-prefixed home roots and keeps relative roots local", async () => {
+    const base = await realpath(await mkdtemp(join(tmpdir(), "root-parity-")));
+    try {
+      const repo = join(base, "café-repo");
+      const home = join(base, "FixtureUser");
+      const state = join(home, "state");
+      await mkdir(repo);
+      const checks = resolveChecksDir(repo, { RIGLOCK_TASK_STATE_ROOT: state });
+      await mkdir(checks, { recursive: true });
+      await writeFile(join(checks, "events.jsonl"), '{"passed":true,"elapsed_ms":12,"timestamp":1}\n');
+      const profile = { USERPROFILE: home, USERNAME: "FixtureUser" };
+      for (const value of ["~fixtureuser/state", "./~FixtureUser/state", ".\\.\\~FixtureUser\\state", "~FixtureUser/state "]) {
+        const env = buildScrubbedEnv({ ...profile, RIGLOCK_TASK_STATE_ROOT: value });
+        assert.equal(resolveChecksDir(repo, env), checks);
+        const tail = await readCheckTails(repo, { env });
+        assert.equal(tail.events.path, join(checks, "events.jsonl"));
+        assert.equal(tail.events.entries.length, 1);
+      }
+      assert.equal(resolveChecksDir(repo, { ...profile, ped_task_state_root: "./~/state" }), checks);
+      await symlink(state, join(repo, "alias"), "junction");
+      for (const [input, expected] of [
+        ["alias/../state", "state"], ["x/../~FixtureUser/state", "~FixtureUser/state"], ["missing ", "missing "],
+      ] as const) {
+        const actual = resolveChecksDir(repo, { ...profile, RIGLOCK_TASK_STATE_ROOT: input });
+        assert.equal(dirname(dirname(actual)), join(repo, expected));
+      }
+    } finally {
+      await rm(base, { recursive: true, force: true });
+    }
   });
 }
