@@ -46,10 +46,20 @@ def _list_commits(repo: Path, max_commits: int) -> list[str]:
 
 
 def _commit_files(repo: Path, commit_sha: str) -> list[str]:
-    proc = _run_git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "--diff-filter=AM", commit_sha)
+    proc = _run_git(
+        repo,
+        "diff-tree",
+        "--no-commit-id",
+        "--name-only",
+        "-r",
+        "--root",
+        "-z",
+        "--diff-filter=AM",
+        commit_sha,
+    )
     if proc.returncode != 0:
         return []
-    files = [line.strip().replace("\\", "/") for line in proc.stdout.splitlines() if line.strip()]
+    files = [entry.replace("\\", "/") for entry in proc.stdout.split("\x00") if entry]
     return sorted(set(files))
 
 
