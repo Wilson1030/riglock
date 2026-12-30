@@ -80,6 +80,7 @@ class StateStore:
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
+        conn = None  # // CHANGED
         try:
             conn = sqlite3.connect(
                 str(self.db_path),
@@ -88,10 +89,21 @@ class StateStore:
             )
             conn.row_factory = sqlite3.Row
             conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
-            conn.execute("PRAGMA journal_mode=WAL")
+            # // CHANGED Concurrent first opens can bypass SQLite's busy handler on WAL promotion.
+            deadline = time.monotonic() + BUSY_TIMEOUT_MS / 1000.0
+            while True:
+                try:
+                    conn.execute("PRAGMA journal_mode=WAL")
+                    break
+                except sqlite3.OperationalError as exc:
+                    if "locked" not in str(exc).lower() or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.01)
             conn.execute("PRAGMA foreign_keys=ON")
             return conn
         except sqlite3.OperationalError as exc:
+            if conn is not None:
+                conn.close()
             raise LeaseContentionError(
                 str(self.db_path),
                 owner_id="sqlite-busy",

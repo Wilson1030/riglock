@@ -14,7 +14,6 @@ from __future__ import annotations
 import http.client  # // CHANGED
 import json
 import os
-import re
 import subprocess
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
@@ -22,6 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from riglock.adapters import file_lock  # // CHANGED
 from riglock.detect import PROVIDER_BY_KEY, detect_api_keys
 from riglock.dispatch_policy import (
     CooldownCircuitBreaker,
@@ -623,7 +623,12 @@ def load_host_profile(store: StateStore, host_name: str) -> dict[str, Any] | Non
 def _reconcile_profile(profile: dict[str, Any]) -> dict[str, Any]:
     # // CHANGED Older rows could contain unsupported overrides for fixed hosts.
     if (profile.get("capabilities") or {}).get("can_select_model") is not True:
-        profile.update(score_models_to_tiers(profile.get("models") or [], can_select_model=False))
+        fixed = score_models_to_tiers(profile.get("models") or [], can_select_model=False)
+        for tier, entry in fixed["tiers"].items():  # // CHANGED Preserve valid fixed-host preferences.
+            old = (profile.get("tiers") or {}).get(tier) or {}
+            if old.get("model") == entry["model"] and old.get("effort") in VALID_EFFORTS:
+                entry["effort"] = old["effort"]
+        profile.update(fixed)
     return profile
 
 
@@ -995,6 +1000,34 @@ def _git(repo: Path, *args: str, check: bool = False, timeout: float = 30.0) -> 
     return proc
 
 
+def _initializing(target: Path) -> bool:
+    admin = _git(target, "rev-parse", "--absolute-git-dir", check=True).stdout.strip()
+    lock = Path(admin) / "locked"
+    return lock.is_file() and lock.read_bytes().strip() == b"initializing"
+
+
+def _add_dispatch_worktree(repo: Path, target: Path, branch: str) -> None:
+    # // CHANGED Never remove a pre-existing path, branch or worker's edits.
+    ref = f"refs/heads/{branch}"
+    exists = _git(repo, "show-ref", "--verify", ref).returncode == 0
+    base = _git(repo, "rev-parse", "--verify", ref if exists else "HEAD", check=True).stdout.strip()
+    new_path = not target.exists()
+    args = (str(target), branch) if exists else ("-b", branch, str(target), base)
+    try:
+        _git(repo, "worktree", "add", *args, check=True)
+    except subprocess.TimeoutExpired as exc:
+        if (new_path and (target / ".git").is_file()
+                and _git(target, "symbolic-ref", "HEAD").stdout.strip() == ref
+                and _git(target, "rev-parse", "HEAD").stdout.strip() == base):
+            if _initializing(target):
+                _git(repo, "worktree", "remove", "--force", "--force", str(target), check=True)
+            else:
+                _git(repo, "worktree", "remove", str(target))
+        if not exists and not target.exists():
+            _git(repo, "update-ref", "-d", ref, base)
+        raise BridgeError("WORKTREE_TIMEOUT", "Dispatch worktree creation timed out.") from exc
+
+
 def _resolve_or_create_worktree(
     repo: Path,
     task_id: str,
@@ -1006,8 +1039,17 @@ def _resolve_or_create_worktree(
 
     Rejects reusing the source repository checkout itself.
     """
-    repo_resolved = repo.resolve()
-    safe_id = re.sub(r"[^A-Za-z0-9._-]+", "-", str(task_id).strip()).strip("-") or "task"
+    # // CHANGED Serialize checks, creation and timeout cleanup across linked checkouts.
+    common = _git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir", check=True)
+    git_dir = Path(common.stdout.strip()).resolve()
+    with file_lock(git_dir / "riglock-dispatch.lock"):
+        return _resolve_locked_worktree(repo.resolve(), task_id, worktree_dir, create_worktree, git_dir)
+
+
+def _resolve_locked_worktree(
+    repo_resolved: Path, task_id: str, worktree_dir: Path | None, create_worktree: bool, git_dir: Path,
+) -> Path:
+    safe_id = task_id  # // CHANGED Already validated, preserve trailing hyphens.
     target = (
         worktree_dir.expanduser().resolve()
         if worktree_dir is not None
@@ -1021,27 +1063,22 @@ def _resolve_or_create_worktree(
     if target.exists() and (target / ".git").exists():
         # Confirm target is a linked worktree (its .git entry is a file, not a main checkout dir).
         # // CHANGED Compare Git identities before any packet or spec write.
-        common = ("rev-parse", "--path-format=absolute", "--git-common-dir")
-        source = _git(repo_resolved, *common)
-        linked = _git(target, *common)
-        if (not (target / ".git").is_file() or source.returncode or linked.returncode
-                or Path(source.stdout.strip()).resolve() != Path(linked.stdout.strip()).resolve()):
+        linked = _git(target, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        if (not (target / ".git").is_file() or linked.returncode
+                or git_dir != Path(linked.stdout.strip()).resolve()):
             raise BridgeError(
                 "UNISOLATED_WORKTREE",
                 f"Existing directory {target.as_posix()} is not a linked worktree of this repository.",
             )
+        if _initializing(target):  # // CHANGED A registered checkout may be incomplete.
+            raise BridgeError("WORKTREE_INITIALIZING", "Dispatch worktree is still initializing.")
         return target
     if not create_worktree:
         raise BridgeError(
             "WORKTREE_REQUIRED",
             f"Isolated worktree {target.as_posix()} does not exist and create_worktree=False.",
         )
-    branch = f"riglock/{safe_id}"
-    branch_exists = _git(repo_resolved, "show-ref", "--verify", f"refs/heads/{branch}").returncode == 0
-    if branch_exists:
-        _git(repo_resolved, "worktree", "add", str(target), branch, check=True)
-    else:
-        _git(repo_resolved, "worktree", "add", "-b", branch, str(target), "HEAD", check=True)
+    _add_dispatch_worktree(repo_resolved, target, f"riglock/{safe_id}")
     return target
 
 
@@ -1068,9 +1105,12 @@ def build_dispatch_packet(
     repo_path = Path(repo).expanduser().resolve()
     canonical_tier = normalize_tier(tier)
     short_tier = logical_tier_name(canonical_tier)
-    clean_task_id = str(task_id or "").strip()
-    if not clean_task_id:
-        raise BridgeError("MISSING_TASK_ID", "task_id is required.")
+    from riglock.dispatch import DispatchError, validate_task_id
+
+    try:  # // CHANGED Validate before deriving any paths.
+        clean_task_id = validate_task_id(task_id)
+    except DispatchError as exc:
+        raise BridgeError(exc.code, str(exc)) from exc
 
     norm_paths = sorted(str(p).replace("\\", "/") for p in allowed_paths)
     if check_claims and norm_paths:
@@ -1097,7 +1137,10 @@ def build_dispatch_packet(
         mapped_model = str(entry.get("model") or "default")
         effort = str(entry.get("effort") or TIER_EFFORT[canonical_tier])
         tier_mode = str(profile.get("tier_mode") or "collapsed")
-        audit_orthogonality = str(profile.get("audit_orthogonality") or "same_family")
+        selected = model_family(mapped_model)  # // CHANGED Compare the dispatched tier.
+        auditor = model_family((tiers_map.get("TIER_AUDIT") or {}).get("model", ""))
+        distinct = selected != auditor and "unknown" not in (selected, auditor)
+        audit_orthogonality = "orthogonal" if distinct else "same_family"
     else:
         mapped_model = "default"
         effort = TIER_EFFORT[canonical_tier]
@@ -1153,7 +1196,7 @@ def build_dispatch_packet(
         f"## Verification Commands\n{cmd_lines}\n\n"
         f"## Completion\n"
         f"Execute inside the isolated worktree above, stay strictly inside Locked Scope, "
-        f"and return changes to `riglock gate` for deterministic verification.\n"
+        f"and run `riglock check` for deterministic verification.\n"
     )
     spec_path.write_text(spec_content, encoding="utf-8", newline="\n")
     write_handoff_capsule(capsule_path, capsule)

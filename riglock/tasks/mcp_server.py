@@ -324,6 +324,7 @@ class RigLockMCPServer:
         self.manifest = manifest
         self._progress_sink = progress_sink
         self._current = threading.local()  # // CHANGED
+        self._committed: set[threading.Event] = set()  # // CHANGED
         self._in_flight_lock = threading.Lock()
         self._in_flight: dict[str | int, threading.Event] = {}
         self.client_info: dict[str, Any] = {}
@@ -372,9 +373,17 @@ class RigLockMCPServer:
         if key is None:
             return
         with self._in_flight_lock:
-            event = self._in_flight.pop(key, None)
+            event = self._in_flight.get(key)
             if event is not None and event.is_set():
                 raise InterruptedError("Cancelled before write")
+            if event is not None:
+                self._committed.add(event)
+
+    def _finish_request(self, key: str | int, event: threading.Event) -> None:
+        with self._in_flight_lock:
+            if self._in_flight.get(key) is event:
+                del self._in_flight[key]
+                self._committed.discard(event)
 
     def _call_acquire_scope(self, args: dict[str, Any]) -> dict[str, Any]:
         task_id = str(args.get("task_id") or "").strip()
@@ -552,7 +561,7 @@ class RigLockMCPServer:
                 return None
             with self._in_flight_lock:
                 event = self._in_flight.get(target_id)
-                if event is not None:
+                if event is not None and event not in self._committed:
                     event.set()
             return None
 
@@ -606,6 +615,8 @@ class RigLockMCPServer:
                 cancel_key = req_id
                 cancel_event = pending or threading.Event()  # // CHANGED
                 with self._in_flight_lock:
+                    if cancel_key in self._in_flight and self._in_flight[cancel_key] is not cancel_event:
+                        return _jsonrpc_error(req_id, -32600, "Duplicate request id")
                     self._in_flight[cancel_key] = cancel_event
 
             try:
@@ -634,9 +645,8 @@ class RigLockMCPServer:
                 return None if is_notification else {"jsonrpc": "2.0", "id": req_id, "result": tool_res}
             finally:
                 self._current.key = None
-                if cancel_key is not None:
-                    with self._in_flight_lock:
-                        self._in_flight.pop(cancel_key, None)
+                if pending is None and cancel_key is not None and cancel_event is not None:
+                    self._finish_request(cancel_key, cancel_event)
 
         if is_notification:
             return None
@@ -686,9 +696,14 @@ def serve_stdio(
     workers = ThreadPoolExecutor(max_workers=1)
 
     def _run_tool_async(message: dict[str, Any], pending: threading.Event) -> None:
-        resp = server.handle_request(message, pending=pending)
-        if resp is not None:
-            _write_json(resp)
+        try:  # // CHANGED Reserve through response flush.
+            resp = server.handle_request(message, pending=pending)
+            if resp is not None:
+                _write_json(resp)
+        finally:
+            key = message.get("id")
+            if _is_valid_req_id(key):
+                server._finish_request(key, pending)
 
     for raw_line in raw_lines:
         line = raw_line.strip()
