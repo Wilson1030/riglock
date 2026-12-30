@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { open, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve, toNamespacedPath } from "node:path";
 import type {
   EventLogEntry,
   EventsTailSnapshot,
@@ -145,11 +145,17 @@ function resolveCanonicalPath(target: string): string {
   let current = initial;
   while (true) {
     try {
-      // CHANGED Win32 canonicalizes existing names, including case and final spaces.
+      // CHANGED Normalize each Win32 lookup, keeping unresolved suffixes verbatim.
       const real = process.platform === "win32"
-        ? realpathSync.native(current === initial ? current.replace(/ +$/, "") : current)
+        ? realpathSync.native(current.replace(/[ .]+$/, ""))
         : realpathSync(current);
-      return missing.length > 0 ? join(real, ...missing.reverse()) : real;
+      if (!missing.length) return real;
+      const result = join(real, ...missing.reverse());
+      // ntpath retains the prefix when a missing directory becomes only a missing leaf.
+      if (process.platform === "win32" && current.endsWith(" ") && existsSync(dirname(result)) && !existsSync(result)) {
+        return toNamespacedPath(result);
+      }
+      return result;
     } catch {
       const parent = dirname(current);
       if (parent === current) {

@@ -2,7 +2,7 @@ import startWorker, { deactivate as stopWorker, type WorkerViewPayload } from ".
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { delimiter, dirname, join, toNamespacedPath } from "node:path";
 import { describe, it } from "node:test";
 import {
   CMD_OPEN_PANEL,
@@ -861,6 +861,37 @@ if (process.platform === "win32") {
       ] as const) {
         const actual = resolveChecksDir(repo, { ...profile, RIGLOCK_TASK_STATE_ROOT: input });
         assert.equal(dirname(dirname(actual)), join(repo, expected));
+      }
+    } finally {
+      await rm(base, { recursive: true, force: true });
+    }
+  });
+
+  // CHANGED Resolve Win32 aliases on existing ancestors without rewriting missing names.
+  it("reads events through space and dot aliases of a directory or junction", async () => {
+    const base = await realpath(await mkdtemp(join(tmpdir(), "state-alias-")));
+    try {
+      const repo = join(base, "repo");
+      const ordinary = join(repo, "Existing");
+      const target = join(base, "Target");
+      await mkdir(ordinary, { recursive: true });
+      await mkdir(target);
+      await symlink(target, join(repo, "Link"), "junction");
+      for (const [alias, directory] of [["Existing", ordinary], ["Link", target]] as const) {
+        const checks = resolveChecksDir(repo, { RIGLOCK_TASK_STATE_ROOT: join(directory, "Child") });
+        const before = resolveChecksDir(repo, { RIGLOCK_TASK_STATE_ROOT: alias + " /Child" });
+        assert.equal(before, toNamespacedPath(checks));
+        await mkdir(checks, { recursive: true });
+        await writeFile(join(checks, "events.jsonl"), '{"passed":true,"elapsed_ms":71,"timestamp":19}\n');
+        for (const suffix of [" ", "."]) {
+          const env = { RIGLOCK_TASK_STATE_ROOT: alias + suffix + "/Child" };
+          assert.equal(resolveChecksDir(repo, env), checks);
+          const tail = await readCheckTails(repo, { env });
+          assert.equal(tail.events.path, join(checks, "events.jsonl"));
+          assert.equal(tail.events.entries.length, 1);
+          const missing = resolveChecksDir(repo, { RIGLOCK_TASK_STATE_ROOT: "Missing" + suffix + "/Child" });
+          assert.equal(dirname(dirname(missing)), join(repo, "Missing" + suffix, "Child"));
+        }
       }
     } finally {
       await rm(base, { recursive: true, force: true });
