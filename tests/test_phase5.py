@@ -1059,6 +1059,68 @@ class TestPhase5MCPServer(unittest.TestCase):
         assert isinstance(proof, dict)
         self.assertTrue(proof["red_to_green"]["verified"])
 
+    def test_verify_change_rejects_wrapped_python_script_emitting_ran_zero_tests(self) -> None:
+        (self.repo / "src" / "flag.py").write_text("READY = False\n", encoding="utf-8")
+        (self.repo / "wrap_runner.py").write_text(
+            "import sys\nfrom src.flag import READY\n"
+            "if not READY:\n    print('Ran 0 tests in 0.000s')\n    sys.exit(1)\n"
+            "print('Ran 1 test in 0.000s\\nOK')\n",
+            encoding="utf-8",
+        )
+        _git(self.repo, "add", "src/flag.py", "wrap_runner.py")
+        _git(self.repo, "commit", "--no-gpg-sign", "-m", "chore: add wrapped zero-test runner")
+
+        server = self._acquire_and_commit(
+            "mcp-wrap-zero",
+            ["src/flag.py"],
+            {"src/flag.py": "READY = True\n"},
+            "fix: set READY = True",
+        )
+        result, ver_data = self._call_verify_change(server, "mcp-wrap-zero", f'"{sys.executable}" -B wrap_runner.py')
+        self.assertTrue(result["isError"], ver_data)
+        self.assertEqual(ver_data["status"], "fail")
+        gate = ver_data["gate"]
+        assert isinstance(gate, dict)
+        self.assertEqual(gate["status"], "ok")
+        proof = ver_data["proof"]
+        assert isinstance(proof, dict)
+        self.assertFalse(proof["red_to_green"]["verified"])
+        self.assertEqual(proof["red_to_green"]["base_exit_code"], 1)
+        self.assertEqual(proof["red_to_green"]["head_exit_code"], 0)
+
+    def test_verify_change_allows_inherited_unittest_method_selector(self) -> None:
+        (self.repo / "tests" / "__init__.py").write_text("", encoding="utf-8")
+        (self.repo / "src" / "calc.py").write_text("def triple(x: int) -> int:\n    return x * 2\n", encoding="utf-8")
+        test_src = (
+            "import unittest\nfrom src.calc import triple\n\n"
+            "class BaseTest(unittest.TestCase):\n"
+            "    def test_inherited(self) -> None:\n        self.assertEqual(triple(3), 9)\n\n"
+            "class ChildTest(BaseTest):\n    pass\n"
+        )
+        (self.repo / "tests" / "test_inherited.py").write_text(test_src, encoding="utf-8")
+        _git(self.repo, "add", "tests/__init__.py", "src/calc.py", "tests/test_inherited.py")
+        _git(self.repo, "commit", "--no-gpg-sign", "-m", "test: add inherited unittest method")
+
+        server = self._acquire_and_commit(
+            "mcp-ut-inherited",
+            ["src/calc.py"],
+            {"src/calc.py": "def triple(x: int) -> int:\n    return x * 3\n"},
+            "fix: triple returns x * 3",
+        )
+        cmd = f'"{sys.executable}" -B -m unittest tests.test_inherited.ChildTest.test_inherited'
+        result, ver_data = self._call_verify_change(server, "mcp-ut-inherited", cmd)
+        self.assertFalse(result["isError"], ver_data)
+        self.assertEqual(ver_data["status"], "ok")
+        gate = ver_data["gate"]
+        assert isinstance(gate, dict)
+        self.assertEqual(gate["status"], "ok")
+        proof = ver_data["proof"]
+        assert isinstance(proof, dict)
+        self.assertTrue(proof["red_to_green"]["verified"])
+        self.assertEqual(proof["red_to_green"]["base_exit_code"], 1)
+        self.assertEqual(proof["red_to_green"]["head_exit_code"], 0)
+        self.assertNotIn("proof_error", ver_data)
+
     def test_python_cli_mcp_handles_non_ascii_utf8_stdin(self) -> None:
         goal_text = "中文目标：添加辅助函数 🚀"
         payload = (

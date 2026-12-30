@@ -390,13 +390,10 @@ _INFRA_FAILURE_EXIT_CODES: frozenset[int] = frozenset({124, 127})
 _PYTHON_VALUE_FLAGS: frozenset[str] = frozenset({"-W", "-X", "--check-hash-based-pycs"})
 _PYTEST_VALUE_FLAGS: frozenset[str] = frozenset({
     "-k", "-m", "-c", "-o", "-p", "-W", "-n",
-    "--capture", "--import-mode", "--assert", "--pythonwarnings", "--doctest-glob",
-    "--maxfail", "--rootdir", "--confcutdir", "--basetemp", "--junitxml", "--junit-prefix",
-    "--log-level", "--log-format", "--log-date-format", "--log-cli-level", "--log-cli-format",
-    "--log-cli-date-format", "--log-file", "--log-file-level", "--log-file-format",
-    "--log-file-date-format", "--ignore", "--ignore-glob", "--deselect", "--override-ini",
-    "--tb", "--show-capture", "--color", "--durations", "--durations-min", "--dist", "--tx",
-    "--cov", "--cov-report", "--cov-config", "--html", "--timeout", "--verbosity",
+    "--capture", "--import-mode", "--maxfail", "--rootdir", "--confcutdir", "--basetemp",
+    "--junitxml", "--log-level", "--log-cli-level", "--log-file", "--ignore", "--ignore-glob",
+    "--deselect", "--override-ini", "--tb", "--show-capture", "--color", "--durations",
+    "--cov", "--cov-report", "--cov-config", "--timeout",
 })
 _UNITTEST_VALUE_FLAGS: frozenset[str] = frozenset({
     "-k", "-s", "--start-directory", "-t", "--top-level-directory", "-p", "--pattern",
@@ -404,15 +401,14 @@ _UNITTEST_VALUE_FLAGS: frozenset[str] = frozenset({
 _NODE_VALUE_FLAGS: frozenset[str] = frozenset({
     "-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions",
     "--env-file", "--test-name-pattern", "--test-reporter", "--test-reporter-destination",
-    "--redirect-warnings", "--title", "--max-old-space-size",
 })
 _NODE_EVAL_FLAGS: frozenset[str] = frozenset({"-e", "--eval", "-p", "--print"})
 _SHELL_NAMES: frozenset[str] = frozenset({"cmd", "sh", "bash", "zsh", "dash", "pwsh", "powershell"})
 _SHELL_CMD_FLAGS: frozenset[str] = frozenset({"/c", "/k", "-c", "-f", "-file"})
+_ZERO_TESTS_RE = re.compile(r"(?im)^(?:Ran\s+0\s+tests\b|=+\s*(?:no tests ran|.*collected 0 items)|collected 0 items\b)")
 _UNITTEST_RAN_RE = re.compile(r"(?m)^Ran\s+(\d+)\s+tests?\s+in\b")
 _UNITTEST_FAILED_TEST_RE = re.compile(r"(?m)^ERROR:\s+.*\(unittest\.loader\._FailedTest(?:\.[^)]+)?\)")
 _UNITTEST_SUMMARY_RE = re.compile(r"(?m)^FAILED\s*\(([^)]+)\)")
-_PYTEST_EMPTY_RE = re.compile(r"(?im)^(?:=+\s*(?:no tests ran|.*collected 0 items)|collected 0 items\b)")
 _PYTHON_CANNOT_OPEN_RE = re.compile(r"(?im)^[^\n]*:\s*can't open file\s+'")
 _PYTHON_NO_MODULE_RE = re.compile(r"(?im)^[^\n]*:\s*No module named\s+")
 _NODE_CANNOT_FIND_RE = re.compile(r"(?m)^Error:\s+Cannot find module\s+'")
@@ -429,7 +425,6 @@ class _RunnerContract:
     kind: str
     path_targets: tuple[str, ...] = ()
     module_targets: tuple[str, ...] = ()
-    unittest_selectors: tuple[str, ...] = ()
 
 
 def _positional_tokens(
@@ -465,27 +460,14 @@ def _positional_tokens(
 
 def _parse_pytest_contract(tokens: Sequence[str]) -> _RunnerContract:
     pos = _positional_tokens(tokens, _PYTEST_VALUE_FLAGS)
-    paths = tuple(tok.split("::", 1)[0] for tok in pos if tok)
-    return _RunnerContract(kind="pytest", path_targets=paths)
+    return _RunnerContract(kind="pytest", path_targets=tuple(tok.split("::", 1)[0] for tok in pos if tok))
 
 
 def _parse_unittest_contract(tokens: Sequence[str]) -> _RunnerContract:
     pos = _positional_tokens(tokens, _UNITTEST_VALUE_FLAGS, skip_words=frozenset({"discover"}))
-    paths: list[str] = []
-    modules: list[str] = []
-    selectors: list[str] = []
-    for tok in pos:
-        if tok.endswith(".py") or "/" in tok or "\\" in tok:
-            paths.append(tok)
-        else:
-            modules.append(tok)
-            selectors.append(tok)
-    return _RunnerContract(
-        kind="unittest",
-        path_targets=tuple(paths),
-        module_targets=tuple(modules),
-        unittest_selectors=tuple(selectors),
-    )
+    paths = [tok for tok in pos if tok.endswith(".py") or "/" in tok or "\\" in tok]
+    modules = [tok for tok in pos if tok not in paths]
+    return _RunnerContract(kind="unittest", path_targets=tuple(paths), module_targets=tuple(modules))
 
 
 def _parse_python_module_contract(mod: str, rest: Sequence[str]) -> _RunnerContract:
@@ -579,84 +561,24 @@ def _is_head_only_path(base_wt: Path, head_wt: Path, cand: str) -> bool:
     return (head_wt / cand).exists() and not (base_wt / cand).exists()
 
 
-def _resolve_module_file(wt: Path, dotted: str) -> tuple[Path, tuple[str, ...]] | None:
-    """Resolve longest dotted prefix of a module/selector to a .py file inside wt."""
+def _module_exists(wt: Path, dotted: str) -> bool:
+    """Return True if any dotted prefix resolves to a .py or package __init__.py inside wt."""
     parts = [p for p in dotted.split(".") if p]
     for end in range(len(parts), 0, -1):
         rel = Path(*parts[:end])
-        py_file = wt / f"{rel}.py"
-        if py_file.is_file():
-            return py_file, tuple(parts[end:])
-        init_file = wt / rel / "__init__.py"
-        if init_file.is_file():
-            return init_file, tuple(parts[end:])
-    return None
-
-
-def _find_ast_member(body: Sequence[ast.stmt], name: str) -> ast.stmt | None:
-    for node in body:
-        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
-            return node
-    return None
-
-
-def _ast_has_attr_chain(file_path: Path, chain: Sequence[str]) -> bool | None:
-    """Return True if nested class/function chain exists, False if missing, None on SyntaxError."""
-    try:
-        tree = ast.parse(file_path.read_text(encoding="utf-8", errors="replace"), filename=str(file_path))
-    except (OSError, SyntaxError):
-        return None
-    body: Sequence[ast.stmt] = tree.body
-    for name in chain:
-        member = _find_ast_member(body, name)
-        if member is None:
-            return False
-        body = getattr(member, "body", ())
-    return True
-
-
-def _check_unittest_selector_on_base(base_wt: Path, head_wt: Path, selector: str) -> str | None:
-    """Verify a dotted unittest selector resolves to an existing class/method on base_wt."""
-    head_res = _resolve_module_file(head_wt, selector)
-    if head_res is None:
-        return None
-    head_file, head_chain = head_res
-    base_res = _resolve_module_file(base_wt, selector)
-    if base_res is None:
-        return f"Unittest target '{selector}' does not exist on base_sha (no test executed)."
-    base_file, _base_chain = base_res
-    if not head_chain:
-        return None
-    if _ast_has_attr_chain(head_file, head_chain) is not True:
-        return None
-    base_has = _ast_has_attr_chain(base_file, head_chain)
-    if base_has is None:
-        return f"Unittest target module '{selector}' failed to parse on base_sha."
-    if not base_has:
-        return f"Unittest selector '{selector}' does not exist on base_sha (no test executed)."
-    return None
+        if (wt / f"{rel}.py").is_file() or (wt / rel / "__init__.py").is_file():
+            return True
+    return False
 
 
 def _find_missing_base_reason(base_wt: Path, head_wt: Path, contract: _RunnerContract) -> str | None:
-    """Check whether any target declared by the runner contract is HEAD-only."""
+    """Check whether any target file or module declared by the runner contract is HEAD-only."""
     for cand in contract.path_targets:
         if _is_head_only_path(base_wt, head_wt, cand):
             return f"Test target '{cand}' does not exist on base_sha (no test executed)."
     for mod in contract.module_targets:
-        if _resolve_module_file(head_wt, mod) is not None and _resolve_module_file(base_wt, mod) is None:
+        if _module_exists(head_wt, mod) and not _module_exists(base_wt, mod):
             return f"Python module '{mod}' does not exist on base_sha (no test executed)."
-    for sel in contract.unittest_selectors:
-        err = _check_unittest_selector_on_base(base_wt, head_wt, sel)
-        if err is not None:
-            return err
-    return None
-
-
-def _pytest_base_error(base_rc: int, base_out: str) -> str | None:
-    if base_rc != 1:
-        return f"pytest requires exit_code=1 for a reproduced test failure on base_sha (got exit_code={base_rc})."
-    if _PYTEST_EMPTY_RE.search(base_out):
-        return "pytest collected 0 tests on base_sha (no test executed)."
     return None
 
 
@@ -674,9 +596,10 @@ def _unittest_failed_counts(base_out: str) -> tuple[int, int]:
     return failures, errors
 
 
-def _unittest_base_error(base_out: str) -> str | None:
-    ran_matches = _UNITTEST_RAN_RE.findall(base_out)
-    ran_count = sum(int(m) for m in ran_matches)
+def _unittest_base_error(base_rc: int, base_out: str) -> str | None:
+    if base_rc == 5:
+        return "unittest ran 0 tests on base_sha (exit_code=5)."
+    ran_count = sum(int(m) for m in _UNITTEST_RAN_RE.findall(base_out))
     if ran_count == 0:
         return "unittest ran 0 tests on base_sha (loader/import/syntax failure before test execution)."
     loader_failures = len(_UNITTEST_FAILED_TEST_RE.findall(base_out))
@@ -687,17 +610,13 @@ def _unittest_base_error(base_out: str) -> str | None:
     return None
 
 
-def _has_python_traceback(output: str) -> bool:
-    return "Traceback (most recent call last):" in output
-
-
 def _startup_base_error(kind: str, base_out: str) -> str | None:
     """Match runner-specific startup errors without scanning assertion bodies."""
     if base_out.startswith(("invalid command syntax:", "empty test command")):
         return f"Test command failed before execution on base_sha ({base_out.splitlines()[0]})."
     if kind == "node" and _NODE_CANNOT_FIND_RE.search(base_out):
         return "Node could not find the target module on base_sha (no test executed)."
-    if _has_python_traceback(base_out):
+    if "Traceback (most recent call last):" in base_out:
         return None
     checks: dict[str, tuple[re.Pattern[str], str]] = {
         "python-script": (_PYTHON_CANNOT_OPEN_RE, "Python could not open the target script on base_sha (no test executed)."),
@@ -722,10 +641,12 @@ def _contract_base_error(
         return f"Test command hit infrastructure failure on base_sha (exit_code={base_rc})."
     if missing_reason is not None:
         return missing_reason
-    if contract.kind == "pytest":
-        return _pytest_base_error(base_rc, base_out)
+    if _ZERO_TESTS_RE.search(base_out):
+        return "Test runner executed 0 tests on base_sha (no test failure reproduced)."
+    if contract.kind == "pytest" and base_rc != 1:
+        return f"pytest requires exit_code=1 for a reproduced test failure on base_sha (got exit_code={base_rc})."
     if contract.kind == "unittest":
-        return _unittest_base_error(base_out)
+        return _unittest_base_error(base_rc, base_out)
     return _startup_base_error(contract.kind, base_out)
 
 
