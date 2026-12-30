@@ -52,6 +52,7 @@ from riglock.gate.engine import (
 from riglock.gate.envelope import EXIT_FAIL, build_envelope, exit_code_for_status
 from riglock.policy.authorization import verify_authorization_ticket
 from riglock.policy.env import scrubbed_env
+from riglock.policy import failure_packs
 from riglock.policy.risk import (
     DEFAULT_POLICY as DEFAULT_POLICY,
     DEFAULT_VERIFY as DEFAULT_VERIFY,
@@ -2141,6 +2142,30 @@ def _pinned_boundary_rules(repo: Path, main_sha: str) -> list[dict[str, Any]]:
     return [r for r in raw if isinstance(r, dict)] if isinstance(raw, list) else []
 
 
+def _apply_task_pack_checks(
+    worktree: Path,
+    changed_files: Sequence[str],
+    sq_violations: list[dict[str, Any]],
+    status: dict[str, Any],
+    *,
+    scans_sources: bool,
+    tool_status: str,
+    local_root: Path | None = None,
+) -> None:
+    """Apply enabled Failure Pack checks to task-level static quality status."""
+    pack_violations, pack_scanned = _worktree_failure_pack_violations(
+        worktree, changed_files, local_root=local_root,
+    )
+    sq_violations.extend(pack_violations)
+    if pack_violations:
+        status["status"] = "FAIL"
+    if not status.get("files_scanned"):
+        status["files_scanned"] = pack_scanned
+    if not scans_sources and not pack_scanned and tool_status == "SKIP":
+        status["status"] = "SKIP"
+        status["reason"] = "no Python files changed and no toolchain probe configured"
+
+
 def _run_static_quality_check(
     worktree: Path, policy: dict[str, Any], changed_files: list[str], *,
     main_rules: list[dict[str, Any]] | None = None, typecheck: bool = False,
@@ -2221,9 +2246,10 @@ def _run_static_quality_check(
             "tools": [{k: tc[k] for k in ("tool", "status", "required")} for tc in tool_checks],
         },
     }
-    if not scans_sources and tool_status == "SKIP":
-        status["status"] = "SKIP"
-        status["reason"] = "no Python files changed and no toolchain probe configured"
+    _apply_task_pack_checks(
+        worktree, sorted(changed_any), sq_violations, status,
+        scans_sources=scans_sources, tool_status=tool_status, local_root=local_root,
+    )
     return sq_violations, status
 
 
@@ -3189,6 +3215,70 @@ def _snapshot_blobs(repo: Path, raw: str, patch: str) -> dict[str, str]:
     return blobs
 
 
+def _format_pack_gate_violation(hit: dict[str, Any]) -> dict[str, Any]:
+    pack_id = str(hit.get("pack_id", ""))
+    rule_id = str(hit.get("rule_id", "PACK_RULE"))
+    message = str(hit.get("message", "Failure pack rule violated."))
+    entry = make_violation(
+        rule_id,
+        str(hit["path"]),
+        int(hit["line"]),
+        f"[{pack_id}] {message}",
+        f"Fix {pack_id} ({rule_id}): {message}",
+    )
+    entry["pack_id"] = pack_id
+    return entry
+
+
+def _worktree_failure_pack_violations(
+    worktree: Path,
+    changed_files: Sequence[str],
+    *,
+    local_root: Path | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Evaluate enforced Failure Packs against changed worktree files."""
+    pack_ids = failure_packs.enforced_pack_ids(worktree)
+    if not pack_ids and local_root is not None:
+        pack_ids = failure_packs.enforced_pack_ids(local_root)
+    if not pack_ids:
+        return [], 0
+    violations: list[dict[str, Any]] = []
+    scanned = 0
+    for rel in changed_files:
+        if not failure_packs.pack_matches_path(pack_ids, rel):
+            continue
+        try:
+            text = failure_packs.decode_pack_bytes((worktree / rel).read_bytes())
+        except OSError:
+            continue
+        if text is None:
+            continue
+        scanned += 1
+        for hit in failure_packs.evaluate_enabled_packs_on_text(pack_ids, rel, text):
+            violations.append(_format_pack_gate_violation(hit))
+    return violations, scanned
+
+
+def _staged_failure_pack_violations(
+    staged_files: list[str],
+    source_loader: Callable[[str], str],
+    pack_ids: Sequence[str],
+) -> list[dict[str, Any]]:
+    """Evaluate enforced Failure Packs against staged git index blob contents."""
+    if not pack_ids:
+        return []
+    violations: list[dict[str, Any]] = []
+    for rel in staged_files:
+        if not failure_packs.pack_matches_path(pack_ids, rel):
+            continue
+        text = source_loader(rel).replace("\r\n", "\n")
+        if not failure_packs.is_scannable_text(text):
+            continue
+        for hit in failure_packs.evaluate_enabled_packs_on_text(pack_ids, rel, text):
+            violations.append(_format_pack_gate_violation(hit))
+    return violations
+
+
 def _staged_syntax_errors(staged_files: list[str], _staged_loader: Callable[[str], str]) -> list[dict[str, Any]]:
     violations: list[dict[str, Any]] = []
     for f in staged_files:
@@ -3331,6 +3421,8 @@ def cmd_pre_commit_check(a: argparse.Namespace) -> int:
             repo, ("--cached",), diff_text=cached_diff, source_loader=_staged_loader,
         ))
     violations.extend(check_custom_diff_rules(repo, policy, ("--cached",), diff_text=cached_diff))
+    enforced_packs, pack_digest = failure_packs.snapshot_pack_state(repo)
+    violations.extend(_staged_failure_pack_violations(staged_files, _staged_loader, enforced_packs))
     violations.extend(_staged_toolchain_violations(
         repo, staged_files, policy,
         typecheck=bool(getattr(a, "typecheck", False)),
@@ -3339,7 +3431,7 @@ def cmd_pre_commit_check(a: argparse.Namespace) -> int:
     if not hasattr(a, "snapshot") and generation != tree_index.index_generation(repo):
         violations.append(make_violation("INDEX_CHANGED", ".", 0, "Index changed during validation.",
                                          "Retry the check against a stable index."))
-    _record_staged(repo, a, snapshot, change, staged_files, policy, violations, _staged_loader, started, authorized)
+    _record_staged(repo, a, snapshot, change, staged_files, policy, violations, _staged_loader, started, authorized, pack_digest)
     if violations and getattr(a, "fix", False) and all(v["rule_id"] == "COMMENT_NOISE" for v in violations):
         changed = _fix_noise(repo, violations, a.dry_run, blobs)
         if changed:
@@ -3355,7 +3447,7 @@ def cmd_pre_commit_check(a: argparse.Namespace) -> int:
 
 def _record_staged(repo: Path, a: argparse.Namespace, raw: str, change: str, staged_files: list[str],
                    policy: dict[str, Any], violations: list[dict[str, Any]], _staged_loader: Callable[[str], str],
-                   started: float, authorized: list[dict[str, Any]]) -> None:
+                   started: float, authorized: list[dict[str, Any]], pack_digest: str | None = None) -> None:
     from riglock.events import record
     entries = raw.partition("\0\0")[0].split("\0")
     failures = []
@@ -3369,7 +3461,8 @@ def _record_staged(repo: Path, a: argparse.Namespace, raw: str, change: str, sta
                     and all(re.fullmatch(r"[\w./-]+\.py", f) and not is_anti_gaming_test_file(f)
                             and not f.endswith("conftest.py") for f in staged_files))
         record(repo, change, not violations, (time.perf_counter()-started)*1000, failures + authorized,
-               override=bool(authorized), preview=getattr(a, "dry_run", False), receipt=tree_index.receipt(raw.encode()) if reusable else "")
+               override=bool(authorized), preview=getattr(a, "dry_run", False),
+               receipt=tree_index._receipt_for_repo(repo, raw.encode(), pack_digest=pack_digest) if reusable else "")
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise GateError(f"Event ledger unavailable: {exc}", []) from exc
 

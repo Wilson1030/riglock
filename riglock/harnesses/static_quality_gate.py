@@ -30,12 +30,18 @@ import posixpath
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import time
 import tokenize
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from riglock.policy import failure_packs
 
 IGNORED_DIRS = {
     ".git",
@@ -1964,6 +1970,63 @@ def policy_errors_violations(errors: list[str], label: str) -> list[dict[str, An
     ]
 
 
+def _discover_repo_files(repo: Path) -> list[Path]:
+    """List all non-ignored repo files for enabled Failure Pack scanning."""
+    git_files = _git_visible_files(repo)
+    if git_files is not None:
+        return sorted(git_files)
+    files: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(repo):
+        rel_dir = Path(dirpath).relative_to(repo)
+        rel_parts = () if rel_dir == Path(".") else rel_dir.parts
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in IGNORED_DIRS and not (rel_parts == (".project",) and d == "03_EVIDENCE")
+        )
+        for name in sorted(filenames):
+            path = Path(dirpath) / name
+            if path.is_file():
+                files.append(path)
+    files.sort()
+    return files
+
+
+def _format_pack_violation(hit: dict[str, Any]) -> dict[str, Any]:
+    pack_id = str(hit.get("pack_id", ""))
+    rule_id = str(hit.get("rule_id", "PACK_RULE"))
+    message = str(hit.get("message", "Failure pack rule violated."))
+    return {
+        "rule_id": rule_id,
+        "pack_id": pack_id,
+        "file": str(hit["path"]),
+        "line": int(hit["line"]),
+        "detail": f"[{pack_id}] {message}",
+        "fix_hint": f"Fix {pack_id} ({rule_id}): {message}",
+    }
+
+
+def _check_enabled_failure_packs(repo: Path) -> list[dict[str, Any]]:
+    """Evaluate enforced Failure Packs against scanned files in *repo*."""
+    pack_ids = failure_packs.enforced_pack_ids(repo)
+    if not pack_ids:
+        return []
+    violations: list[dict[str, Any]] = []
+    for path in _discover_repo_files(repo):
+        rel = path.relative_to(repo).as_posix()
+        if not failure_packs.pack_matches_path(pack_ids, rel):
+            continue
+        try:
+            text = failure_packs.decode_pack_bytes(path.read_bytes())
+        except OSError:
+            continue
+        if text is None:
+            continue
+        for hit in failure_packs.evaluate_enabled_packs_on_text(pack_ids, rel, text):
+            violations.append(_format_pack_violation(hit))
+    return violations
+
+
 def evaluate_repo(
     repo: Path,
     policy_path: Path | None = None,
@@ -1989,7 +2052,11 @@ def evaluate_repo(
     else:
         effective_policy, policy_errors = load_policy_strict(policy_source)
         policy_label = policy_source.name
-    violations = [*ast_report["violations"], *policy_errors_violations(policy_errors, policy_label)]
+    violations = [
+        *ast_report["violations"],
+        *policy_errors_violations(policy_errors, policy_label),
+        *_check_enabled_failure_packs(repo),
+    ]
     tool_checks: list[dict[str, Any]] = []
     if not policy_errors:
         settings = toolchain_settings(effective_policy)
