@@ -324,6 +324,12 @@ def _restore_incomplete_merge(repo: Path, main: str, head: str) -> None:
     # // CHANGED Restore only staged task deltas whose index content matches the gated head.
     if _out(repo, "rev-parse", "HEAD") != main or _git(repo, "merge-base", "--is-ancestor", main, head, check=False).returncode:
         return
+    # // CHANGED Never disturb a different merge, including a multi-head merge.
+    marker = Path(_out(repo, "rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD"))
+    expected = [_out(repo, "rev-parse", "--verify", head).encode()]
+    merging = marker.exists()
+    if merging and marker.read_bytes().splitlines() != expected:
+        return
     changes = _git(repo, "diff", "--no-renames", "--name-only", "-z", main, head, "--").stdout
     for name in changes.split("\0"):
         if not name or "\ufffd" in name:
@@ -332,10 +338,15 @@ def _restore_incomplete_merge(repo: Path, main: str, head: str) -> None:
         if _git(repo, "diff", "--cached", "--quiet", head, "--", path, check=False).returncode:
             continue
         flags = ["--staged"]
+        # // CHANGED Include ignored files under directories replacing tracked files.
         recreated = (repo / name).exists() and not _git(repo, "ls-files", "-z", "--", path).stdout
-        if not recreated and _git(repo, "diff", "--quiet", "--", path, check=False).returncode == 0:
+        untracked = _git(repo, "ls-files", "--others", "-z", "--", path).stdout
+        if (not recreated and not untracked
+                and _git(repo, "diff", "--quiet", "--", path, check=False).returncode == 0):
             flags.append("--worktree")
         _git(repo, "restore", "--source", main, *flags, "--", path)
+    if merging and marker.exists() and marker.read_bytes().splitlines() == expected:
+        _git(repo, "merge", "--quit")  # // CHANGED Leave unrelated edits intact.
 
 
 def _clean(repo: Path) -> bool:

@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from riglock.adapters import file_lock  # // CHANGED
 from riglock.detect import PROVIDER_BY_KEY, detect_api_keys
 from riglock.dispatch_policy import (
     CooldownCircuitBreaker,
@@ -1038,7 +1039,16 @@ def _resolve_or_create_worktree(
 
     Rejects reusing the source repository checkout itself.
     """
-    repo_resolved = repo.resolve()
+    # // CHANGED Serialize checks, creation and timeout cleanup across linked checkouts.
+    common = _git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir", check=True)
+    git_dir = Path(common.stdout.strip()).resolve()
+    with file_lock(git_dir / "riglock-dispatch.lock"):
+        return _resolve_locked_worktree(repo.resolve(), task_id, worktree_dir, create_worktree, git_dir)
+
+
+def _resolve_locked_worktree(
+    repo_resolved: Path, task_id: str, worktree_dir: Path | None, create_worktree: bool, git_dir: Path,
+) -> Path:
     safe_id = task_id  # // CHANGED Already validated, preserve trailing hyphens.
     target = (
         worktree_dir.expanduser().resolve()
@@ -1053,11 +1063,9 @@ def _resolve_or_create_worktree(
     if target.exists() and (target / ".git").exists():
         # Confirm target is a linked worktree (its .git entry is a file, not a main checkout dir).
         # // CHANGED Compare Git identities before any packet or spec write.
-        common = ("rev-parse", "--path-format=absolute", "--git-common-dir")
-        source = _git(repo_resolved, *common)
-        linked = _git(target, *common)
-        if (not (target / ".git").is_file() or source.returncode or linked.returncode
-                or Path(source.stdout.strip()).resolve() != Path(linked.stdout.strip()).resolve()):
+        linked = _git(target, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        if (not (target / ".git").is_file() or linked.returncode
+                or git_dir != Path(linked.stdout.strip()).resolve()):
             raise BridgeError(
                 "UNISOLATED_WORKTREE",
                 f"Existing directory {target.as_posix()} is not a linked worktree of this repository.",

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -400,3 +401,116 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(_git(repo, "diff", "--cached", "--name-only"), "extra.txt")
         self.assertEqual((repo / "src/core.py").read_bytes(), b"user edit\n")
         self.assertFalse((repo / "notes.md").exists())
+
+    # // CHANGED Reproduce timeout recovery with real Git metadata and worktrees.
+    def test_commit_msg_timeout_quits_only_matching_merge(self) -> None:
+        repo = self.repo
+        main = _git(repo, "rev-parse", "main")
+        init = self.manager.init("example", paths=["notes.md"], author_dispatch_id="auth")
+        wt = Path(init["worktree"])
+        self.commit("notes.md", "task\n", wt)
+        head = _git(wt, "rev-parse", "HEAD")
+        self.assertEqual(self.manager.gate("example", dispatch_id="auth")["state"], "ready_to_merge")
+        hook = repo / ".git/hooks/commit-msg"
+        hook.parent.mkdir(exist_ok=True)
+        _git(repo, "config", "core.hooksPath", hook.parent.as_posix())
+        hook.write_bytes(
+            b"#!/bin/sh\ntouch .git/entered\n"
+            b"for i in 1 2 3 4 5 6 7 8 9 10; do\n"
+            b"  test -f .git/release && break\n  sleep 1\ndone\nexit 1\n"
+        )
+        hook.chmod(0o755)
+        marker = repo / ".git/MERGE_HEAD"
+        original = state._git
+
+        def timeout(path: Path, *args: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if args[:2] != ("merge", "--no-ff"):
+                return original(path, *args, **kwargs)
+            with subprocess.Popen(["git", *args], cwd=path, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                try:
+                    for _ in range(200):
+                        if (repo / ".git/entered").exists():
+                            break
+                        time.sleep(0.05)
+                    self.assertTrue((repo / ".git/entered").exists())
+                    self.assertEqual(marker.read_text().strip(), head)
+                    state._restore_incomplete_merge(repo, main, main)
+                    self.assertTrue(marker.exists())
+                    proc.wait(timeout=0.1)
+                    self.fail("merge exited before the blocked hook timed out")
+                finally:
+                    proc.kill()
+                    (repo / ".git/release").touch()
+                    proc.communicate(timeout=15)
+
+        with patch.object(state, "_git", timeout), self.assertRaises(state.TaskError) as caught:
+            self.manager.merge("example")
+        self.assertEqual(caught.exception.code, "MERGE_FAILED")
+        self.assertFalse(marker.exists())
+        self.assertFalse((repo / "notes.md").exists())
+        hook.unlink()
+        self.commit("later.txt", "ordinary")
+        self.assertEqual(_git(repo, "show", "-s", "--format=%P"), main)
+
+    def test_restore_preserves_untracked_descendants(self) -> None:
+        repo = self.repo
+        self.commit("a", "original")
+        main = _git(repo, "rev-parse", "main")
+        _git(repo, "switch", "-c", "feature")
+        _git(repo, "rm", "a")
+        (repo / "a").mkdir()
+        self.commit("a/child", "task")
+        _git(repo, "switch", "main")
+        exclude = repo / ".git/info/exclude"
+        exclude.parent.mkdir(exist_ok=True)
+        exclude.write_bytes(b"a/ignored\n")
+        for name in ("user", "ignored"):
+            with self.subTest(name=name):
+                _git(repo, "read-tree", "--reset", "-u", "feature")
+                user = repo / "a" / name
+                user.write_bytes(b"user")
+                state._restore_incomplete_merge(repo, main, "feature")
+                self.assertEqual(user.read_bytes(), b"user")
+                self.assertEqual(_git(repo, "diff", "--cached", "--name-only"), "")
+                user.unlink()
+
+    def test_dispatch_timeout_serializes_checkout_reuse(self) -> None:
+        target = self.root / "worker"
+        original = bridge._git
+        lock = self.repo / ".git/riglock-dispatch.lock"
+        probe = """
+import sys
+with open(sys.argv[1], 'a+b') as handle:
+    try:
+        if sys.platform == 'win32':
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.exit(42)
+"""
+
+        def probe_lock() -> int:
+            return subprocess.run([sys.executable, "-c", probe, str(lock)], timeout=10,
+                                  stdin=subprocess.DEVNULL, check=False).returncode
+
+        observed: list[int] = []
+
+        def timeout(path: Path, *args: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if args[0] in ("show-ref", "update-ref") or args[:2] == ("worktree", "add"):
+                observed.append(probe_lock())
+            if args[:2] == ("worktree", "add"):
+                raise subprocess.TimeoutExpired(args, 30)
+            return original(path, *args, **kwargs)
+
+        with patch.object(bridge, "_git", timeout), self.assertRaises(bridge.BridgeError) as caught:
+            bridge._resolve_or_create_worktree(self.repo, "worker", worktree_dir=target)
+        self.assertEqual(caught.exception.code, "WORKTREE_TIMEOUT")
+        self.assertEqual(observed, [42, 42, 42])
+        self.assertEqual(probe_lock(), 0)
+        bridge._resolve_or_create_worktree(self.repo, "worker", worktree_dir=target)
+        self.assertEqual(_git(target, "branch", "--show-current"), "riglock/worker")
