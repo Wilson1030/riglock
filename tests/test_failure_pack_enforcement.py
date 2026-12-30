@@ -253,6 +253,72 @@ class TestFailurePackEnforcement(unittest.TestCase):
                 payload_second,
             )
 
+    def test_leading_dot_paths_preserved_and_real_tests_dir_still_excluded(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp) / "repo", {"README.md": "ok\n"})
+            failure_packs.save_pack_state(repo, {"rust-cli": "enforce", "windows-git": "enforce"})
+
+            _write_and_stage(repo, ".tests/app.rs", "fn run() { todo!(); }\n")
+            _write_and_stage(repo, ".github/x.sh", "HOOKS='.git/hooks'\n")
+
+            rc_check, payload_check = _run_cli_json(["check", "--repo", str(repo), "--format", "json"])
+            self.assertNotEqual(rc_check, 0, payload_check)
+            by_file = {(v["file"], v["rule_id"]) for v in payload_check["violations"]}
+            self.assertIn((".tests/app.rs", "RS_TODO_UNIMPLEMENTED"), by_file)
+            self.assertIn((".github/x.sh", "WIN_HARDCODED_GIT_HOOKS"), by_file)
+
+            sqg_report = sqg.evaluate_repo(repo, typecheck=False)
+            self.assertFalse(sqg_report["passed"])
+            sqg_by_file = {(v["file"], v["rule_id"]) for v in sqg_report["violations"]}
+            self.assertIn((".tests/app.rs", "RS_TODO_UNIMPLEMENTED"), sqg_by_file)
+            self.assertIn((".github/x.sh", "WIN_HARDCODED_GIT_HOOKS"), sqg_by_file)
+
+            # Normal tests/app.rs remains excluded under rust-cli.
+            repo_excl = _init_repo(Path(tmp) / "repo_excl", {"README.md": "ok\n"})
+            failure_packs.save_pack_state(repo_excl, {"rust-cli": "enforce"})
+            _write_and_stage(repo_excl, "tests/app.rs", "fn run() { todo!(); }\n")
+            rc_excl, payload_excl = _run_cli_json(["check", "--repo", str(repo_excl), "--format", "json"])
+            self.assertEqual(rc_excl, 0, payload_excl)
+
+    def test_task_level_run_static_quality_check_enforces_python_and_non_python_packs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp) / "repo", {"app.py": "def bad(items=[]):\n    return items\n"})
+            failure_packs.save_pack_state(repo, {"python-pytest": "enforce", "rust-cli": "enforce"})
+            (repo / "src").mkdir(parents=True, exist_ok=True)
+            (repo / "src" / "lib.rs").write_text("pub fn run() { todo!(); }\n", encoding="utf-8", newline="\n")
+
+            py_v, py_status = git_gate._run_static_quality_check(repo, {}, ["app.py"])
+            self.assertEqual(py_status["status"], "FAIL")
+            self.assertTrue(
+                any(v["rule_id"] == "PY_MUTABLE_DEFAULT_ARG" and v.get("pack_id") == "python-pytest" for v in py_v),
+                py_v,
+            )
+
+            rs_v, rs_status = git_gate._run_static_quality_check(repo, {}, ["src/lib.rs"])
+            self.assertEqual(rs_status["status"], "FAIL")
+            self.assertTrue(
+                any(v["rule_id"] == "RS_TODO_UNIMPLEMENTED" and v.get("pack_id") == "rust-cli" for v in rs_v),
+                rs_v,
+            )
+
+    def test_mutable_default_arg_reports_exact_def_line_after_blank_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp) / "repo", {"app.py": "VALUE = 1\n"})
+            failure_packs.save_pack_state(repo, {"python-pytest": "enforce"})
+            _write_and_stage(repo, "app.py", "VALUE = 1\n\n\ndef bad(items=[]):\n    return items\n")
+
+            rc_check, payload_check = _run_cli_json(["check", "--repo", str(repo), "--format", "json"])
+            self.assertNotEqual(rc_check, 0, payload_check)
+            matches = [v for v in payload_check["violations"] if v["rule_id"] == "PY_MUTABLE_DEFAULT_ARG"]
+            self.assertEqual(len(matches), 1, payload_check)
+            self.assertEqual(matches[0]["line"], 4)
+
+    def test_falsy_custom_rule_pattern_is_skipped_and_binary_blobs_ignored(self) -> None:
+        self.assertEqual(failure_packs.evaluate_rules_on_text([{"rule_id": "R1", "pattern": None}], "a.py", "None\n"), [])
+        self.assertEqual(failure_packs.evaluate_rules_on_text([{"rule_id": "R2", "pattern": ""}], "a.py", "x\n"), [])
+        self.assertIsNone(failure_packs.decode_pack_bytes(b"def bad(x=[]):\x00\n"))
+        self.assertFalse(failure_packs.is_scannable_text("def bad(x=[]):\x00\n"))
+
 
 if __name__ == "__main__":
     unittest.main()

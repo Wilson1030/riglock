@@ -1969,9 +1969,6 @@ def policy_errors_violations(errors: list[str], label: str) -> list[dict[str, An
     ]
 
 
-_PACK_MAX_BYTES = 512 * 1024
-
-
 def _discover_repo_files(repo: Path) -> list[Path]:
     """List all non-ignored repo files for enabled Failure Pack scanning."""
     git_files = _git_visible_files(repo)
@@ -2019,12 +2016,11 @@ def _check_enabled_failure_packs(repo: Path) -> list[dict[str, Any]]:
         if not failure_packs.pack_matches_path(pack_ids, rel):
             continue
         try:
-            raw = path.read_bytes()
+            text = failure_packs.decode_pack_bytes(path.read_bytes())
         except OSError:
             continue
-        if len(raw) > _PACK_MAX_BYTES or b"\x00" in raw:
+        if text is None:
             continue
-        text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
         for hit in failure_packs.evaluate_enabled_packs_on_text(pack_ids, rel, text):
             violations.append(_format_pack_violation(hit))
     return violations

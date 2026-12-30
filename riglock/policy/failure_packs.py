@@ -93,7 +93,7 @@ BUILTIN_PACKS: dict[str, FailurePack] = {
             ),
             PackRule(
                 rule_id="PY_MUTABLE_DEFAULT_ARG",
-                pattern=r"^\s*def\s+[A-Za-z_]\w*\s*\([^)]*=\s*(?:\[\]|\{\})\s*[,)]",
+                pattern=r"^[ \t]*def\s+[A-Za-z_]\w*\s*\([^)]*=\s*(?:\[\]|\{\})\s*[,)]",
                 message="Mutable default argument (`[]` or `{}`) leaks state across calls.",
                 file_globs=("*.py",),
                 multiline=True,
@@ -187,10 +187,26 @@ BUILTIN_PACKS: dict[str, FailurePack] = {
 }
 
 PACK_STATE_REL = ".riglock/packs.json"
+MAX_PACK_SCAN_BYTES = 512 * 1024
+
+
+def decode_pack_bytes(raw: bytes) -> str | None:
+    """Decode *raw* bytes for Failure Pack scanning, skipping oversized or binary (NUL) blobs."""
+    if len(raw) > MAX_PACK_SCAN_BYTES or b"\x00" in raw:
+        return None
+    return raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
+
+
+def is_scannable_text(text: str) -> bool:
+    """Return True if *text* is within the size cutoff and contains no NUL bytes."""
+    return "\x00" not in text and len(text.encode("utf-8", errors="replace")) <= MAX_PACK_SCAN_BYTES
 
 
 def _normalize_posix(rel_path: str) -> str:
-    return rel_path.replace("\\", "/").lstrip("./")
+    norm = rel_path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/")
 
 
 def _matches_any_glob(rel_path: str, globs: Sequence[str]) -> bool:
@@ -231,13 +247,14 @@ def _evaluate_single_rule(
 ) -> list[dict[str, Any]]:
     if not _rule_matches_path(rule, norm):
         return []
-    pattern = str(rule.get("pattern", ""))
-    if not pattern:
+    raw_pattern = rule.get("pattern")
+    if not raw_pattern:
         return []
+    pattern = str(raw_pattern)
     flags = re.MULTILINE if bool(rule.get("multiline")) else 0
-    rule_id = str(rule.get("rule_id", "RULE"))
-    severity = str(rule.get("severity", "error"))
-    message = str(rule.get("message", ""))
+    rule_id = str(rule.get("rule_id") if rule.get("rule_id") else "RULE")
+    severity = str(rule.get("severity") if rule.get("severity") else "error")
+    message = str(rule.get("message") if rule.get("message") else "")
     return [
         {
             "path": norm,
@@ -277,7 +294,7 @@ def _parse_pack_modes(raw: bytes) -> dict[str, str]:
     state = {pid: BUILTIN_PACKS[pid].default_mode for pid in sorted(BUILTIN_PACKS)}
     try:
         decoded = json.loads(raw.decode("utf-8"))
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError):
         return state
     if isinstance(decoded, Mapping):
         inner = decoded.get("packs")
@@ -323,9 +340,9 @@ def snapshot_pack_state(repo: str | Path) -> tuple[tuple[str, ...], str]:
         return (), "absent"
     try:
         raw = state_path.read_bytes()
-    except OSError:
+        state = _parse_pack_modes(raw)
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError):
         return (), "unreadable"
-    state = _parse_pack_modes(raw)
     enforced = tuple(pid for pid, mode in sorted(state.items()) if mode == "enforce")
     return enforced, hashlib.sha256(raw).hexdigest()
 

@@ -2210,19 +2210,23 @@ def _run_static_quality_check(
         sq_violations.append(make_violation(
             str(v["rule_id"]), ".", int(v.get("line", 0)), str(v["detail"]), str(v["fix_hint"]),
         ))
+    pack_violations, pack_scanned = _worktree_failure_pack_violations(
+        worktree, sorted(changed_any), local_root=local_root,
+    )
+    sq_violations.extend(pack_violations)
     tool_status = (
         "SKIP" if not tool_checks or all(tc["status"] == "SKIP" for tc in tool_checks)
         else ("FAIL" if any(tc["status"] == "FAIL" for tc in tool_checks) else "PASS")
     )
     status: dict[str, Any] = {
         "status": "FAIL" if sq_violations else "PASS",
-        "files_scanned": ast_rep.get("files_scanned", 0),
+        "files_scanned": int(ast_rep.get("files_scanned", 0)) or pack_scanned,
         "toolchain": {
             "status": tool_status,
             "tools": [{k: tc[k] for k in ("tool", "status", "required")} for tc in tool_checks],
         },
     }
-    if not scans_sources and tool_status == "SKIP":
+    if not scans_sources and not pack_scanned and tool_status == "SKIP":
         status["status"] = "SKIP"
         status["reason"] = "no Python files changed and no toolchain probe configured"
     return sq_violations, status
@@ -3190,6 +3194,50 @@ def _snapshot_blobs(repo: Path, raw: str, patch: str) -> dict[str, str]:
     return blobs
 
 
+def _format_pack_gate_violation(hit: dict[str, Any]) -> dict[str, Any]:
+    pack_id = str(hit.get("pack_id", ""))
+    rule_id = str(hit.get("rule_id", "PACK_RULE"))
+    message = str(hit.get("message", "Failure pack rule violated."))
+    entry = make_violation(
+        rule_id,
+        str(hit["path"]),
+        int(hit["line"]),
+        f"[{pack_id}] {message}",
+        f"Fix {pack_id} ({rule_id}): {message}",
+    )
+    entry["pack_id"] = pack_id
+    return entry
+
+
+def _worktree_failure_pack_violations(
+    worktree: Path,
+    changed_files: Sequence[str],
+    *,
+    local_root: Path | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Evaluate enforced Failure Packs against changed worktree files."""
+    pack_ids = failure_packs.enforced_pack_ids(worktree)
+    if not pack_ids and local_root is not None:
+        pack_ids = failure_packs.enforced_pack_ids(local_root)
+    if not pack_ids:
+        return [], 0
+    violations: list[dict[str, Any]] = []
+    scanned = 0
+    for rel in changed_files:
+        if not failure_packs.pack_matches_path(pack_ids, rel):
+            continue
+        try:
+            text = failure_packs.decode_pack_bytes((worktree / rel).read_bytes())
+        except OSError:
+            continue
+        if text is None:
+            continue
+        scanned += 1
+        for hit in failure_packs.evaluate_enabled_packs_on_text(pack_ids, rel, text):
+            violations.append(_format_pack_gate_violation(hit))
+    return violations, scanned
+
+
 def _staged_failure_pack_violations(
     staged_files: list[str],
     source_loader: Callable[[str], str],
@@ -3203,19 +3251,10 @@ def _staged_failure_pack_violations(
         if not failure_packs.pack_matches_path(pack_ids, rel):
             continue
         text = source_loader(rel).replace("\r\n", "\n")
+        if not failure_packs.is_scannable_text(text):
+            continue
         for hit in failure_packs.evaluate_enabled_packs_on_text(pack_ids, rel, text):
-            pack_id = str(hit.get("pack_id", ""))
-            rule_id = str(hit.get("rule_id", "PACK_RULE"))
-            message = str(hit.get("message", "Failure pack rule violated."))
-            entry = make_violation(
-                rule_id,
-                str(hit["path"]),
-                int(hit["line"]),
-                f"[{pack_id}] {message}",
-                f"Fix {pack_id} ({rule_id}): {message}",
-            )
-            entry["pack_id"] = pack_id
-            violations.append(entry)
+            violations.append(_format_pack_gate_violation(hit))
     return violations
 
 
