@@ -2142,6 +2142,30 @@ def _pinned_boundary_rules(repo: Path, main_sha: str) -> list[dict[str, Any]]:
     return [r for r in raw if isinstance(r, dict)] if isinstance(raw, list) else []
 
 
+def _apply_task_pack_checks(
+    worktree: Path,
+    changed_files: Sequence[str],
+    sq_violations: list[dict[str, Any]],
+    status: dict[str, Any],
+    *,
+    scans_sources: bool,
+    tool_status: str,
+    local_root: Path | None = None,
+) -> None:
+    """Apply enabled Failure Pack checks to task-level static quality status."""
+    pack_violations, pack_scanned = _worktree_failure_pack_violations(
+        worktree, changed_files, local_root=local_root,
+    )
+    sq_violations.extend(pack_violations)
+    if pack_violations:
+        status["status"] = "FAIL"
+    if not status.get("files_scanned"):
+        status["files_scanned"] = pack_scanned
+    if not scans_sources and not pack_scanned and tool_status == "SKIP":
+        status["status"] = "SKIP"
+        status["reason"] = "no Python files changed and no toolchain probe configured"
+
+
 def _run_static_quality_check(
     worktree: Path, policy: dict[str, Any], changed_files: list[str], *,
     main_rules: list[dict[str, Any]] | None = None, typecheck: bool = False,
@@ -2210,25 +2234,22 @@ def _run_static_quality_check(
         sq_violations.append(make_violation(
             str(v["rule_id"]), ".", int(v.get("line", 0)), str(v["detail"]), str(v["fix_hint"]),
         ))
-    pack_violations, pack_scanned = _worktree_failure_pack_violations(
-        worktree, sorted(changed_any), local_root=local_root,
-    )
-    sq_violations.extend(pack_violations)
     tool_status = (
         "SKIP" if not tool_checks or all(tc["status"] == "SKIP" for tc in tool_checks)
         else ("FAIL" if any(tc["status"] == "FAIL" for tc in tool_checks) else "PASS")
     )
     status: dict[str, Any] = {
         "status": "FAIL" if sq_violations else "PASS",
-        "files_scanned": int(ast_rep.get("files_scanned", 0)) or pack_scanned,
+        "files_scanned": ast_rep.get("files_scanned", 0),
         "toolchain": {
             "status": tool_status,
             "tools": [{k: tc[k] for k in ("tool", "status", "required")} for tc in tool_checks],
         },
     }
-    if not scans_sources and not pack_scanned and tool_status == "SKIP":
-        status["status"] = "SKIP"
-        status["reason"] = "no Python files changed and no toolchain probe configured"
+    _apply_task_pack_checks(
+        worktree, sorted(changed_any), sq_violations, status,
+        scans_sources=scans_sources, tool_status=tool_status, local_root=local_root,
+    )
     return sq_violations, status
 
 
