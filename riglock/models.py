@@ -252,6 +252,11 @@ def _configured_tiers(manifest: dict[str, Any]) -> list[tuple[str, dict[str, Any
     for tier, spec in tiers.items():
         if not TIER_ID.fullmatch(tier) or not isinstance(spec, dict) or not spec.get("enabled", True):
             continue
+        # Bot-owned tiers (TIER_ORCHESTRATE) resolve from the bot's own
+        # Orca-selected model/effort, not from a provider catalog: skip
+        # them deliberately rather than by the null-model check below.
+        if spec.get("source") == "bot":
+            continue
         model, provider = spec.get("model"), spec.get("provider")
         if not isinstance(model, str) or not MODEL_ID.fullmatch(model) or not isinstance(provider, str):
             continue

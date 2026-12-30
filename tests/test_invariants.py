@@ -84,7 +84,11 @@ class TestRigLockInvariants(unittest.TestCase):
             if not r1["providers"]:
                 self.assertEqual(r1["mode"], "gate-only")
                 self.assertFalse(contract["cross_vendor_verification"])
-                self.assertTrue(all(not t["enabled"] for t in r1["tiers"].values()))
+                # Bot-owned orchestrate stays enabled (resolved from the bot);
+                # every catalog tier is disabled in gate-only mode.
+                self.assertTrue(all(not t["enabled"] for name, t in r1["tiers"].items()
+                                    if name != "TIER_ORCHESTRATE"))
+                self.assertEqual(r1["tiers"]["TIER_ORCHESTRATE"].get("source"), "bot")
             elif len(eng) <= 1:
                 self.assertEqual(r1["mode"], "single-vendor")
                 self.assertFalse(contract["cross_vendor_verification"])

@@ -50,6 +50,15 @@ def _validate_manifest(manifest_path: Path) -> tuple[str, str, str | None]:
     missing = [t for t in TIERS if t not in data["model_tiers"]]
     if missing:
         return ("warn", f"Manifest missing tiers: {', '.join(missing)}", "Run `riglock solve` to preview tier assignments, then update the manifest.")
+    orch = data["model_tiers"].get("TIER_ORCHESTRATE")
+    if isinstance(orch, dict):
+        if orch.get("source") == "bot":
+            if any(orch.get(k) is not None for k in ("agent", "model", "effort", "provider")):
+                return ("fail", "TIER_ORCHESTRATE is bot-owned (source: \"bot\") but carries a hardcoded agent/model/effort/provider",
+                        "Regenerate with `riglock init`/`riglock solve`; the orchestrate tier must use null agent/model/effort/provider.")
+        elif orch.get("model") is not None or orch.get("provider") is not None:
+            return ("fail", "TIER_ORCHESTRATE carries a hardcoded model/provider; it must be bot-owned (source: \"bot\", null agent/model/effort/provider)",
+                    "Regenerate with `riglock init`/`riglock solve`; the orchestrate tier follows the bot's Orca-selected model/effort.")
     return ("ok", f"Valid manifest schema at {manifest_path}", None)
 
 

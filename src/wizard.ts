@@ -50,6 +50,7 @@ interface DefaultsOutput {
 }
 
 interface TierSpec {
+  source?: string | null;
   agent: string | null;
   model: string | null;
   effort: string | null;
@@ -121,7 +122,10 @@ function formatRoutingLines(solved: SolvedOutput, pal: Palette): string[] {
   lines.push(pal.gray(`${"TIER".padEnd(24)} ${"AGENT".padEnd(10)} ${"MODEL".padEnd(26)} ${"EFFORT"}`));
   lines.push(pal.gray("─".repeat(68)));
   for (const [tier, spec] of Object.entries(solved.tiers)) {
-    if (!spec.enabled) {
+    if (spec.source === "bot") {
+      // Bot-owned orchestrate tier: resolve from the bot's Orca-selected model/effort.
+      lines.push(`${tier.padEnd(24)} ${"bot".padEnd(10)} ${"<bot model/effort>".padEnd(26)} —`);
+    } else if (!spec.enabled) {
       lines.push(pal.gray(`${tier.padEnd(24)} ${"—".padEnd(10)} ${"0-token gate only".padEnd(26)} —`));
     } else {
       lines.push(

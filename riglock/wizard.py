@@ -456,7 +456,7 @@ def resolve_wizard_defaults(
         found_existing = {
             spec.get("provider")
             for spec in existing["model_tiers"].values()
-            if isinstance(spec, dict) and spec.get("enabled") and spec.get("provider")
+            if isinstance(spec, dict) and spec.get("source") != "bot" and spec.get("enabled") and spec.get("provider")
         }
         existing_providers = sorted([p for p in found_existing if p in rank], key=lambda p: rank[p])
         if preset == "auto":
@@ -518,6 +518,10 @@ def _render_routing_table(ui: WizardUI, solved: dict[str, Any]) -> None:
 
     for tier in TIERS:
         spec = solved.get("tiers", {}).get(tier, {})
+        if spec.get("source") == "bot":
+            row = f"{tier:<24} {'bot':<10} {'<bot model/effort>':<28} {'—':<8}"
+            ui.info(row)
+            continue
         if not spec.get("enabled"):
             row = f"{tier:<24} {'—':<10} {'0-token gate only':<28} {'—':<8}"
             ui.info(p.paint(row, p.gray))
@@ -544,7 +548,8 @@ def _customize_tiers(ui: WizardUI, solved: dict[str, Any], providers: list[str])
 
     for tier in TIERS:
         spec = solved["tiers"].get(tier, {})
-        if not spec.get("enabled"):
+        # Bot-owned orchestrate tier has no catalog model to customize.
+        if not spec.get("enabled") or spec.get("source") == "bot" or not spec.get("model"):
             continue
         alts = [spec["model"], *spec.get("alternatives", [])]
         if len(alts) <= 1:

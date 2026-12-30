@@ -9,12 +9,13 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 from riglock.adapters import chain_pre_commit_hook, install_host_adapter
 from riglock.dispatch import ensure_hmac_key
 from riglock.harnesses import git_gate, spine_adapter
-from riglock.lifecycle import run_demo, run_doctor, run_uninstall, run_upgrade
+from riglock.lifecycle import _validate_manifest, run_demo, run_doctor, run_uninstall, run_upgrade
 from riglock.solver import solve_tiers
 
 
@@ -34,6 +35,24 @@ class TestLifecycle(unittest.TestCase):
         )
         env.start()
         self.addCleanup(env.stop)
+
+    def test_validate_manifest_rejects_hardcoded_orchestrate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest_path = Path(tmp) / "manifest.json"
+
+            def write(orchestrate: dict[str, Any]) -> tuple[str, str, str | None]:
+                manifest: dict[str, Any] = {"model_tiers": solve_tiers(["openai"])["tiers"]}
+                manifest["model_tiers"]["TIER_ORCHESTRATE"] = orchestrate
+                manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+                return _validate_manifest(manifest_path)
+
+            bot_owned = solve_tiers(["openai"])["tiers"]["TIER_ORCHESTRATE"]
+            self.assertEqual(write(bot_owned)[0], "ok")
+            hardcoded = {**bot_owned, "source": None, "agent": "codex", "model": "gpt-6.2-sol",
+                         "effort": "medium", "provider": "openai"}
+            self.assertEqual(write(hardcoded)[0], "fail")
+            bot_with_model = {**bot_owned, "model": "gpt-6.2-sol"}
+            self.assertEqual(write(bot_with_model)[0], "fail")
 
     def test_doctor_and_upgrade_preserve_custom_manifest(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

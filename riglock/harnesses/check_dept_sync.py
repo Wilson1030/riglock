@@ -236,6 +236,10 @@ def check_model_tiers(tiers: object, findings: Findings) -> None:
         if not isinstance(entry, dict):
             findings.add("f", f"model_tiers.{name}: must be an object")
             continue
+        if entry.get("source") == "bot":
+            # Bot-owned tier (TIER_ORCHESTRATE): null agent/model/effort by
+            # design; its model/effort come from the bot's Orca selection.
+            continue
         for field in ("agent", "model", "effort"):
             value = entry.get(field)
             if not isinstance(value, str) or not value.strip():

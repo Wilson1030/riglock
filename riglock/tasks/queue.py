@@ -57,6 +57,10 @@ def resolve_manifest_tiers(manifest: str | Path | None) -> dict[str, dict[str, s
         spec = tiers[key]
         if not isinstance(spec, Mapping) or spec.get("enabled") is not True:
             continue
+        # Bot-owned tiers (TIER_ORCHESTRATE) are the resident bot itself,
+        # not a dispatchable worker executor tier: exclude deliberately.
+        if spec.get("source") == "bot":
+            continue
         out[str(key)] = {
             "agent": str(spec.get("agent") or ""),
             "model": str(spec.get("model") or ""),

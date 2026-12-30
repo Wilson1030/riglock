@@ -943,7 +943,10 @@ def _load_repo_providers(repo: Path) -> list[str]:
         if isinstance(data.get("providers"), list):
             raw = list(data["providers"])
         elif isinstance(data.get("model_tiers"), dict):
-            raw = [t.get("provider") for t in data["model_tiers"].values() if isinstance(t, dict)]
+            # Bot-owned tiers (TIER_ORCHESTRATE) have provider None by design:
+            # exclude them so null/"none" is never reported as a provider.
+            raw = [t.get("provider") for t in data["model_tiers"].values()
+                   if isinstance(t, dict) and t.get("source") != "bot"]
         out: list[str] = []
         for item in raw:
             if isinstance(item, str) and item.strip().lower() not in {"", "none"}:
