@@ -390,7 +390,7 @@ _INFRA_FAILURE_EXIT_CODES: frozenset[int] = frozenset({124, 127})
 _PYTHON_VALUE_FLAGS: frozenset[str] = frozenset({"-W", "-X", "--check-hash-based-pycs"})
 _PYTEST_VALUE_FLAGS: frozenset[str] = frozenset({
     "-k", "-m", "-c", "-o", "-p", "-W", "-n",
-    "--capture", "--import-mode", "--maxfail", "--rootdir", "--confcutdir", "--basetemp",
+    "--assert", "--capture", "--import-mode", "--maxfail", "--rootdir", "--confcutdir", "--basetemp",
     "--junitxml", "--log-level", "--log-cli-level", "--log-file", "--ignore", "--ignore-glob",
     "--deselect", "--override-ini", "--tb", "--show-capture", "--color", "--durations",
     "--cov", "--cov-report", "--cov-config", "--timeout",
