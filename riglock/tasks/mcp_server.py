@@ -1,4 +1,4 @@
-"""Minimal zero-dependency stdio MCP server exposing 4 atomic RigLock tools.
+"""Zero-dependency async-capable stdio MCP server exposing RigLock tools.
 
 Speaks newline-delimited JSON-RPC 2.0 over stdin/stdout. Stdout is reserved
 strictly for JSON-RPC messages; diagnostics go to stderr only.
@@ -8,18 +8,33 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Callable, Iterable
 from pathlib import Path
-from collections.abc import Iterable
 from typing import Any, TextIO
 
 from riglock import __version__
+from riglock.bridge import (
+    BridgeError,
+    discover_host_level1,
+    register_host,
+    set_host_tier,
+)
 from riglock.dispatch import DispatchError
+from riglock.storage.store import StateStore
 from riglock.tasks import TaskError, TaskManager
+import riglock.tasks.claims as claims_mod
 import riglock.tasks.invariants as invariants
+import riglock.tasks.lander as lander_mod
 import riglock.tasks.prompt as prompt_mod
 import riglock.tasks.proof as proof_mod
 
 PROTOCOL_VERSION = "2024-11-05"
+SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = (
+    "2024-11-05",
+    "2025-03-26",
+    "2025-06-18",
+)
+REQUEST_CANCELLED_CODE = -32800
 
 TOOLS: tuple[dict[str, Any], ...] = (
     {
@@ -130,7 +145,84 @@ TOOLS: tuple[dict[str, Any], ...] = (
             "required": ["id", "description", "rule_type", "pattern", "path_globs", "red_example", "green_example"],
         },
     },
+    {
+        "name": "riglock_register_host",
+        "description": (
+            "Level-2 self-registration for unknown Bot/Agent hosts: accepts available model/"
+            "subagent descriptors and capabilities, scores them into the 8 logical tiers "
+            "with 0 tokens, and persists the profile to .riglock/state.db."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "host_name": {"type": "string", "description": "Host platform identifier."},
+                "models": {"type": "array", "description": "Available model names or descriptor objects."},
+                "capabilities": {"type": "object", "description": "Host capabilities (can_select_model, can_resume, native_worktree)."},
+                "mode": {"type": "string", "enum": ["mode_a", "mode_b"], "description": "Preferred bridge dispatch mode."},
+            },
+            "required": ["host_name"],
+        },
+    },
+    {
+        "name": "riglock_set_tier",
+        "description": "Override one logical tier mapping for a registered host profile in .riglock/state.db.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "host_name": {"type": "string", "description": "Registered host identifier."},
+                "tier": {"type": "string", "description": "Logical tier name (e.g. BUILD or TIER_AUDIT)."},
+                "model": {"type": "string", "description": "Target model or subagent name."},
+                "effort": {"type": "string", "description": "Optional effort level (low, medium, high)."},
+            },
+            "required": ["host_name", "tier", "model"],
+        },
+    },
+    {
+        "name": "riglock_claim_scope",
+        "description": (
+            "Acquire a repo/issue-level Scope Claim before editing. Detects glob/prefix "
+            "and symbol-graph impact_closure conflicts and fails closed on collision."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "owner": {"type": "string", "description": "Human or agent owner identifier."},
+                "issue_or_pr": {"type": "string", "description": "Linked issue or PR identifier."},
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Paths or globs to claim."},
+                "ttl_sec": {"type": "number", "description": "Claim TTL in seconds (default: 3600)."},
+                "check_semantic": {"type": "boolean", "description": "Enable symbol-graph conflict check."},
+            },
+            "required": ["owner", "issue_or_pr", "paths"],
+        },
+    },
+    {
+        "name": "riglock_land_check",
+        "description": (
+            "Run a read-only 0-token speculative merge check (claims + symbol-graph + "
+            "git merge-tree --write-tree) against the target branch without mutating refs."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "candidate_ref": {"type": "string", "description": "Candidate branch or commit SHA."},
+                "target_branch": {"type": "string", "description": "Target branch (default: main)."},
+                "owner": {"type": "string", "description": "Optional candidate owner."},
+                "issue_or_pr": {"type": "string", "description": "Optional linked issue or PR."},
+                "check_claims": {"type": "boolean", "description": "Check active scope claims (default: true)."},
+                "check_semantic": {"type": "boolean", "description": "Check symbol-graph conflicts (default: true)."},
+            },
+            "required": ["candidate_ref"],
+        },
+    },
 )
+
+
+def _negotiate_protocol_version(requested: Any) -> str:
+    if isinstance(requested, str) and requested.strip() in SUPPORTED_PROTOCOL_VERSIONS:
+        return requested.strip()
+    if isinstance(requested, str) and requested.strip():
+        return SUPPORTED_PROTOCOL_VERSIONS[-1]
+    return PROTOCOL_VERSION
 
 
 def _tool_result(payload: dict[str, Any], *, is_error: bool = False) -> dict[str, Any]:
@@ -217,11 +309,44 @@ class RigLockMCPServer:
         state_root: str | Path | None = None,
         hmac_key_file: str | Path | None = None,
         manifest: str | Path | None = None,
+        progress_sink: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.repo = Path(repo).expanduser().resolve()
         self.state_root = state_root
         self.hmac_key_file = hmac_key_file
         self.manifest = manifest
+        self._progress_sink = progress_sink
+        self.cancelled_ids: set[Any] = set()
+        self.client_info: dict[str, Any] = {}
+        self.negotiated_protocol_version: str = PROTOCOL_VERSION
+
+    def _state_store(self) -> StateStore:
+        return StateStore(self.repo / ".riglock" / "state.db")
+
+    def _emit_progress(
+        self,
+        token: Any,
+        progress: float,
+        *,
+        total: float = 100.0,
+        message: str = "",
+    ) -> None:
+        if token is None or self._progress_sink is None:
+            return
+        params: dict[str, Any] = {
+            "progressToken": token,
+            "progress": float(progress),
+            "total": float(total),
+        }
+        if message:
+            params["message"] = message
+        self._progress_sink(
+            {
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": params,
+            }
+        )
 
     def _manager(self, pid: int | None = None) -> TaskManager:
         return TaskManager(
@@ -312,6 +437,76 @@ class RigLockMCPServer:
         out = invariants.add_invariant(self.repo, spec)
         return _tool_result(out, is_error=(out.get("status") != "pass"))
 
+    def _call_register_host(self, args: dict[str, Any]) -> dict[str, Any]:
+        host_name = _str_arg(args, "host_name").strip()
+        raw_models = args.get("models")
+        models: list[Any] = raw_models if isinstance(raw_models, list) else []
+        capabilities = args.get("capabilities") if isinstance(args.get("capabilities"), dict) else None
+        mode = _str_arg(args, "mode", "mode_b")
+        out = register_host(self._state_store(), host_name, models, capabilities=capabilities, mode=mode)
+        return _tool_result(out, is_error=False)
+
+    def _call_set_tier(self, args: dict[str, Any]) -> dict[str, Any]:
+        host_name = _str_arg(args, "host_name").strip()
+        tier = _str_arg(args, "tier").strip()
+        model = _str_arg(args, "model").strip()
+        effort = _str_arg(args, "effort").strip()
+        out = set_host_tier(self._state_store(), host_name, tier, model, effort=effort)
+        return _tool_result(out, is_error=False)
+
+    def _call_claim_scope(self, args: dict[str, Any]) -> dict[str, Any]:
+        owner = _str_arg(args, "owner").strip()
+        issue_or_pr = _str_arg(args, "issue_or_pr").strip()
+        raw_paths = args.get("paths")
+        paths = [str(p) for p in raw_paths] if isinstance(raw_paths, list) else []
+        ttl_raw = args.get("ttl_sec", claims_mod.DEFAULT_CLAIM_TTL_SEC)
+        ttl_sec = (
+            float(ttl_raw)
+            if isinstance(ttl_raw, (int, float)) and not isinstance(ttl_raw, bool)
+            else claims_mod.DEFAULT_CLAIM_TTL_SEC
+        )
+        check_semantic = bool(args.get("check_semantic", True))
+        out = claims_mod.acquire_claim(
+            self.repo,
+            owner=owner,
+            issue_or_pr=issue_or_pr,
+            paths=paths,
+            ttl_sec=ttl_sec,
+            check_semantic=check_semantic,
+        )
+        return _tool_result(out, is_error=(out.get("status") != "ok"))
+
+    def _call_land_check(self, args: dict[str, Any]) -> dict[str, Any]:
+        candidate_ref = _str_arg(args, "candidate_ref").strip()
+        target_branch = _str_arg(args, "target_branch", "main").strip()
+        owner = _str_arg(args, "owner").strip()
+        issue_or_pr = _str_arg(args, "issue_or_pr").strip()
+        check_claims = bool(args.get("check_claims", True))
+        check_semantic = bool(args.get("check_semantic", True))
+        out = lander_mod.check_candidate(
+            self.repo,
+            candidate_ref,
+            target_branch=target_branch,
+            owner=owner,
+            issue_or_pr=issue_or_pr,
+            check_claims=check_claims,
+            check_semantic=check_semantic,
+        )
+        return _tool_result(out, is_error=(out.get("status") != "ready"))
+
+    def _resolve_tool_handler(self, name: Any) -> Callable[[dict[str, Any]], dict[str, Any]] | None:
+        handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
+            "acquire_scope": self._call_acquire_scope,
+            "get_sliced_context": self._call_get_sliced_context,
+            "verify_change": self._call_verify_change,
+            "record_invariant": self._call_record_invariant,
+            "riglock_register_host": self._call_register_host,
+            "riglock_set_tier": self._call_set_tier,
+            "riglock_claim_scope": self._call_claim_scope,
+            "riglock_land_check": self._call_land_check,
+        }
+        return handlers.get(name) if isinstance(name, str) else None
+
     def handle_request(self, message: dict[str, Any]) -> dict[str, Any] | None:
         """Process one JSON-RPC 2.0 message. Returns None for notifications."""
         if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
@@ -326,18 +521,40 @@ class RigLockMCPServer:
         if method == "notifications/initialized":
             return None
 
+        if method == "notifications/cancelled":
+            target_id = params.get("requestId")
+            if target_id is not None:
+                self.cancelled_ids.add(target_id)
+            return None
+
         if method == "ping":
             return None if is_notification else {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
         if method == "initialize":
-            client_proto = params.get("protocolVersion")
-            proto = client_proto if isinstance(client_proto, str) and client_proto.strip() else PROTOCOL_VERSION
+            proto = _negotiate_protocol_version(params.get("protocolVersion"))
+            self.negotiated_protocol_version = proto
+            client_info = params.get("clientInfo")
+            self.client_info = dict(client_info) if isinstance(client_info, dict) else {}
+            client_name = str(self.client_info.get("name") or "")
+            discovery = discover_host_level1(
+                client_name,
+                store=self._state_store() if (self.repo / ".riglock").is_dir() else None,
+            )
             result = {
                 "protocolVersion": proto,
-                "capabilities": {"tools": {}},
+                "capabilities": {
+                    "tools": {"listChanged": False},
+                    "progress": True,
+                    "cancellation": True,
+                },
                 "serverInfo": {"name": "riglock", "version": __version__},
+                "riglockDiscovery": discovery,
             }
             return None if is_notification else {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+        if not is_notification and req_id in self.cancelled_ids:
+            self.cancelled_ids.discard(req_id)
+            return _jsonrpc_error(req_id, REQUEST_CANCELLED_CODE, "Request cancelled by client.")
 
         if method == "tools/list":
             return None if is_notification else {"jsonrpc": "2.0", "id": req_id, "result": {"tools": list(TOOLS)}}
@@ -347,24 +564,30 @@ class RigLockMCPServer:
             arguments = params.get("arguments")
             if not isinstance(arguments, dict):
                 arguments = {}
-            if name == "acquire_scope":
-                handler = self._call_acquire_scope
-            elif name == "get_sliced_context":
-                handler = self._call_get_sliced_context
-            elif name == "verify_change":
-                handler = self._call_verify_change
-            elif name == "record_invariant":
-                handler = self._call_record_invariant
-            else:
+            raw_meta = params.get("_meta")
+            meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+            progress_token = meta.get("progressToken")
+
+            handler = self._resolve_tool_handler(name)
+            if handler is None:
                 return None if is_notification else _jsonrpc_error(req_id, -32601, f"Unknown tool: {name}")
+
+            self._emit_progress(progress_token, 0.0, message=f"starting {name}")
             try:
                 tool_res = handler(arguments)
-            except TaskError as exc:
-                tool_res = _tool_result({"status": "fail", "code": exc.code, "error": str(exc), **exc.extra}, is_error=True)
+            except (TaskError, BridgeError, claims_mod.ClaimError, lander_mod.LandError) as exc:
+                extra = getattr(exc, "extra", {})
+                tool_res = _tool_result({"status": "fail", "code": exc.code, "error": str(exc), **extra}, is_error=True)
             except DispatchError as exc:
                 tool_res = _tool_result({"status": "fail", "code": exc.code, "error": str(exc)}, is_error=True)
             except Exception as exc:
                 tool_res = _tool_result({"status": "fail", "code": "TOOL_ERROR", "error": str(exc)}, is_error=True)
+            self._emit_progress(progress_token, 100.0, message=f"completed {name}")
+
+            if not is_notification and req_id in self.cancelled_ids:
+                self.cancelled_ids.discard(req_id)
+                return _jsonrpc_error(req_id, REQUEST_CANCELLED_CODE, "Request cancelled by client.")
+
             return None if is_notification else {"jsonrpc": "2.0", "id": req_id, "result": tool_res}
 
         if is_notification:
@@ -385,11 +608,17 @@ def serve_stdio(
     """Run the newline-delimited JSON-RPC 2.0 MCP server loop on stdin/stdout."""
     out_stream = stdout if stdout is not None else sys.stdout
     err_stream = stderr if stderr is not None else sys.stderr
+
+    def _write_json(payload: dict[str, Any]) -> None:
+        out_stream.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
+        out_stream.flush()
+
     server = RigLockMCPServer(
         repo,
         state_root=state_root,
         hmac_key_file=hmac_key_file,
         manifest=manifest,
+        progress_sink=_write_json,
     )
 
     raw_lines: Iterable[str]
@@ -412,12 +641,10 @@ def serve_stdio(
             err_stream.write(f"riglock mcp: parse error: {exc}\n")
             err_stream.flush()
             error_resp = _jsonrpc_error(None, -32700, f"Parse error: {exc}")
-            out_stream.write(json.dumps(error_resp, ensure_ascii=False, separators=(",", ":")) + "\n")
-            out_stream.flush()
+            _write_json(error_resp)
             continue
 
         resp = server.handle_request(msg)
         if resp is not None:
-            out_stream.write(json.dumps(resp, ensure_ascii=False, separators=(",", ":")) + "\n")
-            out_stream.flush()
+            _write_json(resp)
     return 0

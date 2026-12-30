@@ -199,6 +199,54 @@ def build_parser() -> argparse.ArgumentParser:
     p_hotspots.add_argument("--max-commits", type=int, default=50, help="Number of recent commits to analyze")
     p_hotspots.add_argument("--json", action="store_true", help="Emit JSON output")
 
+    p_claim = sub.add_parser("claim", help="Manage repo/issue-level Scope Claims")
+    claim_sub = p_claim.add_subparsers(dest="claim_command", required=True)
+    p_claim_add = claim_sub.add_parser("acquire", help="Acquire a scope claim (fails closed on conflict)")
+    p_claim_add.add_argument("--repo", default=".", help="Target git repository root")
+    p_claim_add.add_argument("--owner", required=True, help="Human or agent owner identifier")
+    p_claim_add.add_argument("--issue", required=True, help="Linked issue or PR identifier")
+    p_claim_add.add_argument("--paths", nargs="+", required=True, help="Repo-relative paths or globs")
+    p_claim_add.add_argument("--ttl", type=float, default=3600.0, help="Claim TTL in seconds")
+    p_claim_add.add_argument("--no-semantic", action="store_true", help="Skip symbol-graph impact check")
+    p_claim_add.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_claim_rel = claim_sub.add_parser("release", help="Release an active scope claim")
+    p_claim_rel.add_argument("claim_id", help="Claim identifier to release")
+    p_claim_rel.add_argument("--repo", default=".", help="Target git repository root")
+    p_claim_rel.add_argument("--owner", default="", help="Optional owner verification")
+    p_claim_rel.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_claim_list = claim_sub.add_parser("list", help="List active scope claims")
+    p_claim_list.add_argument("--repo", default=".", help="Target git repository root")
+    p_claim_list.add_argument("--all", action="store_true", help="Include expired claims")
+    p_claim_list.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_land = sub.add_parser("land", help="0-token single-writer merge queue with speculative merge-tree check")
+    land_sub = p_land.add_subparsers(dest="land_command", required=True)
+    p_land_chk = land_sub.add_parser("check", help="Run read-only speculative merge check")
+    p_land_chk.add_argument("candidate_ref", help="Candidate branch or commit SHA")
+    p_land_chk.add_argument("--repo", default=".", help="Target git repository root")
+    p_land_chk.add_argument("--target", default="main", help="Target branch (default: main)")
+    p_land_chk.add_argument("--owner", default="", help="Optional candidate owner")
+    p_land_chk.add_argument("--issue", default="", help="Optional linked issue or PR")
+    p_land_chk.add_argument("--no-claims", action="store_true", help="Skip scope claim check")
+    p_land_chk.add_argument("--no-semantic", action="store_true", help="Skip symbol-graph conflict check")
+    p_land_chk.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_land_enq = land_sub.add_parser("enqueue", help="Enqueue a candidate branch/commit")
+    p_land_enq.add_argument("candidate_ref", help="Candidate branch or commit SHA")
+    p_land_enq.add_argument("--repo", default=".", help="Target git repository root")
+    p_land_enq.add_argument("--target", default="main", help="Target branch (default: main)")
+    p_land_enq.add_argument("--owner", default="", help="Optional candidate owner")
+    p_land_enq.add_argument("--issue", default="", help="Optional linked issue or PR")
+    p_land_enq.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_land_run = land_sub.add_parser("run", help="Process the next queued candidate")
+    p_land_run.add_argument("--repo", default=".", help="Target git repository root")
+    p_land_run.add_argument("--dry-run", action="store_true", help="Check only without advancing target ref")
+    p_land_run.add_argument("--no-claims", action="store_true", help="Skip scope claim check")
+    p_land_run.add_argument("--no-semantic", action="store_true", help="Skip symbol-graph conflict check")
+    p_land_run.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_land_list = land_sub.add_parser("list", help="List queued and processed land entries")
+    p_land_list.add_argument("--repo", default=".", help="Target git repository root")
+    p_land_list.add_argument("--json", action="store_true", help="Emit JSON output")
+
     p_reconf = sub.add_parser("reconfigure", help="Re-run the setup wizard using existing manifest defaults")
     add_wizard_arguments(p_reconf)
 
@@ -741,6 +789,65 @@ def _handle_hotspots_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def _handle_claim_command(args: argparse.Namespace) -> int:
+    from riglock.tasks import claims as claims_mod
+
+    if args.claim_command == "acquire":
+        out = claims_mod.acquire_claim(
+            args.repo,
+            owner=args.owner,
+            issue_or_pr=args.issue,
+            paths=list(args.paths),
+            ttl_sec=args.ttl,
+            check_semantic=not args.no_semantic,
+        )
+        _emit_json(out)
+        return 0 if out.get("status") == "ok" else 1
+    if args.claim_command == "release":
+        out = claims_mod.release_claim(args.repo, args.claim_id, owner=args.owner)
+        _emit_json(out)
+        return 0 if out.get("status") == "ok" else 1
+    items = claims_mod.list_claims(args.repo, include_expired=bool(args.all))
+    return _emit_json({"status": "ok", "claims": items})
+
+
+def _handle_land_command(args: argparse.Namespace) -> int:
+    from riglock.tasks import lander as lander_mod
+
+    if args.land_command == "check":
+        out = lander_mod.check_candidate(
+            args.repo,
+            args.candidate_ref,
+            target_branch=args.target,
+            owner=args.owner,
+            issue_or_pr=args.issue,
+            check_claims=not args.no_claims,
+            check_semantic=not args.no_semantic,
+        )
+        _emit_json(out)
+        return 0 if out.get("status") == "ready" else 1
+    if args.land_command == "enqueue":
+        out = lander_mod.enqueue_candidate(
+            args.repo,
+            args.candidate_ref,
+            target_branch=args.target,
+            owner=args.owner,
+            issue_or_pr=args.issue,
+        )
+        return _emit_json(out)
+    if args.land_command == "run":
+        out = lander_mod.process_next(
+            args.repo,
+            dry_run=bool(args.dry_run),
+            check_claims=not args.no_claims,
+            check_semantic=not args.no_semantic,
+        )
+        _emit_json(out)
+        return 0 if out.get("status") in ("landed", "ready", "empty") else 1
+    items = lander_mod.list_queue(args.repo)
+    return _emit_json({"status": "ok", "entries": items})
+
+
 def _handle_init_dna(args: argparse.Namespace, out: dict[str, object]) -> None:
     if args.command == "init" and not args.dry_run and out.get("status") != "fail":
         try:
@@ -1112,6 +1219,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "hotspots":
         return _handle_hotspots_command(args)
+
+    if args.command == "claim":
+        return _handle_claim_command(args)
+
+    if args.command == "land":
+        return _handle_land_command(args)
 
     if args.command in ("init", "reconfigure"):
         from riglock.wizard import run_wizard
