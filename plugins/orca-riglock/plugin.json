@@ -1,0 +1,117 @@
+{
+  "$schema": "https://stablyai.github.io/orca-community-plugins/schema/plugin-v1.json",
+  "id": "orca-riglock",
+  "name": "RigLock",
+  "displayName": "RigLock Guardrails & KPIs",
+  "version": "0.1.0",
+  "description": "First-party thin shell plugin surfacing RigLock gate status, verifiable KPIs, failure ratchet alerts, hotspots Top 5, and Shadow Gate health directly from riglock-envelope-v1 and signed ledgers.",
+  "author": "Wilson1030",
+  "license": "MIT OR Apache-2.0",
+  "repository": "https://github.com/Wilson1030/RigLock",
+  "engines": {
+    "orca": ">=0.1.0",
+    "node": ">=18.0.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "architecture": {
+    "thinShell": true,
+    "duplicatedBusinessLogic": false,
+    "envelopeSchema": "riglock-envelope-v1",
+    "cliBinary": "riglock"
+  },
+  "permissions": [
+    {
+      "id": "process:exec",
+      "scope": "read-only",
+      "commands": [
+        "riglock check --repo <repo> --format json",
+        "riglock stats --repo <repo> --json",
+        "riglock hotspots --repo <repo> --limit 5 --json",
+        "riglock pack list --repo <repo> --json",
+        "riglock claim list --repo <repo> --json",
+        "riglock land list --repo <repo> --json"
+      ],
+      "justification": "Invoke read-only RigLock CLI commands to render live status without duplicating gate logic."
+    },
+    {
+      "id": "fs:read",
+      "scope": "riglock-state-dir",
+      "paths": [
+        "events.jsonl",
+        "failures.jsonl"
+      ],
+      "justification": "Tail signed check event and failure ratchet logs for Cards 3 and 4."
+    },
+    {
+      "id": "ui:statusBar",
+      "justification": "Render 1 status-bar chip showing current RigLock gate/acceptance state."
+    },
+    {
+      "id": "ui:rightPanel",
+      "justification": "Render 4 right-panel cards summarizing gate state, KPIs, hotspots, and pack health."
+    },
+    {
+      "id": "hooks:lifecycle",
+      "justification": "Trigger silent, non-blocking read-only refreshes on workspace lifecycle events."
+    }
+  ],
+  "contributes": {
+    "statusBar": [
+      {
+        "id": "orca-riglock.statusChip",
+        "label": "RigLock",
+        "alignment": "left",
+        "onClick": "orca-riglock.refreshAndOpenPanel"
+      }
+    ],
+    "rightPanelCards": [
+      {
+        "id": "gate-acceptance",
+        "title": "Gate & Acceptance State",
+        "order": 1
+      },
+      {
+        "id": "kpis",
+        "title": "4 Verifiable KPIs",
+        "order": 2
+      },
+      {
+        "id": "ratchet-hotspots",
+        "title": "Failure Ratchet & Hotspots Top 5",
+        "order": 3
+      },
+      {
+        "id": "gate-health",
+        "title": "Gate Health & Shadow Incubator",
+        "order": 4
+      }
+    ],
+    "commands": [
+      {
+        "id": "orca-riglock.refresh",
+        "title": "RigLock: Refresh Status"
+      },
+      {
+        "id": "orca-riglock.openPanel",
+        "title": "RigLock: Open Right Panel"
+      },
+      {
+        "id": "orca-riglock.refreshAndOpenPanel",
+        "title": "RigLock: Refresh & Open Right Panel"
+      }
+    ],
+    "hooks": [
+      {
+        "id": "orca-riglock.silentRefresh",
+        "events": [
+          "workspace.opened",
+          "git.headChanged",
+          "git.indexChanged",
+          "task.completed"
+        ],
+        "mode": "silent-readonly"
+      }
+    ]
+  }
+}
