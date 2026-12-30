@@ -267,3 +267,107 @@ class TestRescue(unittest.TestCase):
         lander.enqueue_candidate(repo, "candidate")
         self.assertEqual(lander.process_next(repo)["code"], "TARGET_CHECKED_OUT")
         self.assertEqual(_git(sibling, "status", "--porcelain"), "")
+
+    # // CHANGED Regressions from the 1694d87 independent audit.
+    def test_orca_ready_envelope(self) -> None:
+        request = bridge.DispatchRequest("id", "VERIFY", "gpt-6.2-sol", "medium", "current", "spec.md", {})
+        runner = Mock()
+        driver = bridge.OrcaCLIDriver(agent="codex", runner=runner)
+        receipt: dict[str, Any] = {"dispatchId": "ctx_fixture", "state": "ready", "agent": "codex",
+                                   "model": "gpt-6.2-sol", "effort": "medium"}
+        wire = {"ok": True, "result": receipt}
+        runner.return_value = subprocess.CompletedProcess([], 0, json.dumps(wire), "")
+        result = driver.dispatch(request)
+        self.assertTrue(result.ok)
+        self.assertEqual((result.dispatch_id, result.status), ("ctx_fixture", "ready"))
+        for payload in ({"result": receipt}, {**wire, "ok": False}, {**wire, "ok": 1},
+                        {"ok": True, "result": {**receipt, "dispatchId": ["bad"]}},
+                        {"ok": True, "result": {**receipt, "state": "pending", "status": "running"}},
+                        {"ok": True, "result": {**receipt, "state": "outcome_unknown"}}):
+            runner.return_value = subprocess.CompletedProcess([], 0, json.dumps(payload), "")
+            self.assertFalse(driver.dispatch(request).ok)
+
+    def test_orphan_bounces_and_fifo_continues(self) -> None:
+        repo = self.repo
+        before = _git(repo, "rev-parse", "main")
+        _git(repo, "switch", "-c", "good")
+        self.commit("good.py", "VALUE = 2\n")
+        _git(repo, "switch", "--orphan", "orphan")
+        self.commit("orphan.py", "VALUE = 3\n")
+        for branch in ("orphan", "good"):
+            lander.enqueue_candidate(repo, branch, owner="fixture")
+        result = lander.process_next(repo)
+        self.assertEqual(result["code"], "MERGE_CONFLICT")
+        self.assertIn("no common ancestor", result["bounce_packet"]["reason"])
+        self.assertEqual(lander.repair_inbox(repo, "fixture")[0]["retry_budget"], 1)
+        self.assertEqual(_git(repo, "rev-parse", "main"), before)
+        self.assertEqual(lander.process_next(repo)["status"], "landed")
+        self.assertEqual([row["status"] for row in lander.list_queue(repo)], ["bounced", "landed"])
+        self.assertEqual(_git(repo, "rev-parse", "main"), _git(repo, "rev-parse", "good"))
+
+    def test_sibling_switch_before_and_inside_publication(self) -> None:
+        repo = self.repo
+        sibling = repo.parent / "sibling"
+        before = _git(repo, "rev-parse", "main")
+        _git(repo, "switch", "-c", "candidate")
+        self.commit("src/other.py", "VALUE = 2\n")
+        _git(repo, "worktree", "add", "--detach", str(sibling), "main")
+        original = lander._git
+
+        def switch_first(path: Path, *args: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if args[0] == "update-ref":
+                _git(sibling, "switch", "main")
+            return original(path, *args, **kwargs)
+
+        lander.enqueue_candidate(repo, "candidate")
+        with patch.object(lander, "_git", switch_first):
+            self.assertEqual(lander.process_next(repo)["code"], "TARGET_CHECKED_OUT")
+        self.assertEqual(_git(repo, "rev-parse", "main"), before)
+        self.assertEqual(_git(sibling, "status", "--porcelain"), "")
+        _git(sibling, "switch", "--detach", "main")
+        run = subprocess.run
+        attempted = threading.Event()
+
+        def switch_during(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+            if "update-ref" in cmd:
+                attempt = run(["git", "switch", "main"], cwd=sibling, stdin=subprocess.DEVNULL,
+                              timeout=10, capture_output=True)
+                self.assertNotEqual(attempt.returncode, 0)
+                self.assertIn(b"index.lock", attempt.stderr)
+                attempted.set()
+            return run(cmd, **kwargs)
+
+        lander.enqueue_candidate(repo, "candidate")
+        with patch.object(subprocess, "run", switch_during):
+            self.assertEqual(lander.process_next(repo)["status"], "landed")
+        self.assertTrue(attempted.is_set())
+        self.assertEqual(_git(sibling, "status", "--porcelain"), "")
+        _git(sibling, "switch", "main")
+        self.assertEqual(_git(sibling, "status", "--porcelain"), "")
+
+    def test_busy_checkout_preserves_existing_lock(self) -> None:
+        repo = self.repo
+        _git(repo, "switch", "-c", "feature")
+        self.commit("candidate.py", "VALUE = 1\n")
+        original = _git(repo, "rev-parse", "main")
+        lander.enqueue_candidate(repo, "feature")
+        existing = repo / ".git/HEAD.lock"
+        existing.write_bytes(b"owned by Git")
+        self.assertEqual(lander.process_next(repo)["code"], "CHECKOUT_BUSY")
+        self.assertEqual(existing.read_bytes(), b"owned by Git")
+        self.assertFalse((repo / ".git/index.lock").exists())
+        self.assertEqual(_git(repo, "rev-parse", "main"), original)
+
+    def test_merge_base_command_failure_requeues(self) -> None:
+        repo = self.repo
+        lander.enqueue_candidate(repo, "main")
+        original = lander._git
+
+        def fail(path: Path, *args: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if args[0] == "merge-base":
+                return subprocess.CompletedProcess(args, 128, "", "fixture I/O failure")
+            return original(path, *args, **kwargs)
+
+        with patch.object(lander, "_git", fail), self.assertRaises(subprocess.CalledProcessError):
+            lander.process_next(repo)
+        self.assertEqual(lander.list_queue(repo)[0]["status"], "queued")

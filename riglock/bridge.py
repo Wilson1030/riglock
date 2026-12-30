@@ -336,9 +336,14 @@ class OrcaCLIDriver:
             receipt = {}
         raw_id = receipt.get("dispatch_id", receipt.get("dispatchId"))
         dispatch_id = raw_id.strip() if isinstance(raw_id, str) else ""
-        state = receipt.get("status")
+        # // CHANGED Orca's start envelope is resolved only when state is ready.
+        state = receipt.get("state", receipt.get("status"))
         status = state.strip().lower() if isinstance(state, str) else ""
-        if (not dispatch_id or status not in {"running", "started", "dispatched", "completed"}
+        if "state" in receipt:
+            launched = status == "ready" and parsed.get("ok") is True and receipt.get("status", "ready") == "ready"
+        else:
+            launched = status in {"running", "started", "dispatched", "completed"}
+        if (not dispatch_id or not launched
                 or parsed.get("ok", True) is not True or receipt.get("ok", True) is not True):
             return DispatchResult(
                 ok=False,

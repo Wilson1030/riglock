@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext  # // CHANGED
 from pathlib import Path
 from typing import Any
 
@@ -65,18 +65,20 @@ def _ensure_table(store: StateStore) -> None:
 
 def _git(repo: Path, *args: str, extra_env: dict[str, str] | None = None, timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
     env = scrubbed_env(extra=extra_env) if extra_env else scrubbed_env()
-    return subprocess.run(
-        ["git", "-c", "diff.mnemonicPrefix=false", "-c", "diff.noprefix=false", *args],
-        cwd=str(repo),
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        check=False,
-        env=env,
-    )
+    guard = _checkout_guard(repo, args[2]) if args[:2] == ("update-ref", "--no-deref") else nullcontext()
+    with guard:  # // CHANGED Hold checkout locks across the actual Git process.
+        return subprocess.run(
+            ["git", "-c", "diff.mnemonicPrefix=false", "-c", "diff.noprefix=false", *args],
+            cwd=str(repo),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+            env=env,
+        )
 
 
 def _resolve_ref(repo: Path, ref: str) -> str | None:
@@ -98,6 +100,28 @@ def _checked_out(repo: Path, ref: str) -> bool:
     return b"branch " + ref.encode() in records
 
 
+# // CHANGED Git switch uses index.lock and HEAD.lock in each worktree's admin directory.
+@contextmanager
+def _checkout_guard(repo: Path, ref: str) -> Iterator[None]:
+    common = Path(_bytes(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip())
+    linked = common / "worktrees"
+    with ExitStack() as locks:
+        siblings = sorted(linked.iterdir()) if linked.is_dir() else []
+        for admin in [common, *siblings]:
+            for name in ("index.lock", "HEAD.lock"):
+                lock = admin / name
+                try:
+                    lock.touch(exist_ok=False)
+                except (FileExistsError, FileNotFoundError) as exc:
+                    raise LandError("CHECKOUT_BUSY", "Worktree checkout in progress.") from exc
+                locks.callback(lock.unlink, missing_ok=True)
+        if _checked_out(repo, ref):
+            raise LandError("TARGET_CHECKED_OUT", "Target checked out in a worktree.")
+        if siblings != (sorted(linked.iterdir()) if linked.is_dir() else []):
+            raise LandError("CHECKOUT_BUSY", "Worktree registration changed.")
+        yield
+
+
 def _paths(repo: Path, target: str, tree: str, *, include_deleted: bool = True) -> list[str]:
     flags = [] if include_deleted else ["--diff-filter=ACMT"]
     raw = _bytes(repo, "diff", "--name-only", "--no-renames", "-z", *flags, target, tree, "--")
@@ -115,7 +139,11 @@ def _scratch_repo(repo: Path, directory: str) -> Path:
 
 def _replay(repo: Path, target: str, candidate: str) -> dict[str, Any]:
     """Replay each first-parent delta onto the current queue tip without checking out files."""
-    base = _bytes(repo, "merge-base", target, candidate).decode().strip()
+    base_result = _git(repo, "merge-base", target, candidate)  # // CHANGED
+    if base_result.returncode == 1:
+        return {"conflict_files": [], "reason": "Candidate and target have no common ancestor."}
+    base_result.check_returncode()
+    base = base_result.stdout.strip()
     head = target
     if base == target:
         head = candidate
@@ -442,9 +470,11 @@ def _publish(repo: Path, scratch: Path, store: StateStore, check: dict[str, Any]
     landed = {**check, "status": "landed", "code": "LANDED", "merge_commit": commit}
     if not _finalize_entry(store, check["entry_id"], "in_progress", landed, ts=ts):
         raise LandError("QUEUE_CHANGED", "Queue ownership lost before publication.")
-    if _checked_out(repo, ref):
-        return _bounce(check, "TARGET_CHECKED_OUT", "Target checked out in a worktree.")
-    if _git(repo, "update-ref", "--no-deref", ref, commit, check["target_sha"]).returncode:
+    try:  # // CHANGED Occupancy is checked inside the checkout exclusion window.
+        update = _git(repo, "update-ref", "--no-deref", ref, commit, check["target_sha"])
+    except LandError as exc:
+        return _bounce(check, exc.code, str(exc))
+    if update.returncode:
         return _bounce(check, "TARGET_MOVED", "Target moved during publication.", rebase_required=True)
     return landed
 
