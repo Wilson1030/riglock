@@ -1,7 +1,8 @@
+import startWorker, { deactivate as stopWorker, type WorkerViewPayload } from "../src/worker.js";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import {
   CMD_OPEN_PANEL,
@@ -702,4 +703,67 @@ describe("silent lifecycle hook and plugin activation", () => {
 
     deactivate(plugin);
   });
+});
+
+// CHANGED Exercise the actual manifest worker, including late workspace.list replies.
+it("discards stale focus lookups and clears the previous PASS on missing focus", async (t) => {
+  const paths = [join(tmpdir(), "a"), join(tmpdir(), "b")];
+  const workspaces = paths.map((path, i) => ({ id: String(i), path }));
+  const handlers = new Map<string, (input: unknown) => unknown>();
+  const register = (key: string, fn: (input: unknown) => unknown) => {
+    handlers.set(key, fn);
+    return { dispose() {} };
+  };
+  let resume!: (result: unknown) => void;
+  let delayed = false;
+  t.mock.method(SilentRefreshHook.prototype, "refresh", async function (this: { repoPath: string; onUpdate: (...args: unknown[]) => void }) {
+    const status = this.repoPath === paths[0] ? "pass" : "fail";
+    const chip = renderStatusChip(parseEnvelopeJson(makeEnvelope({ status })));
+    const snapshot = { refreshedAt: "" };
+    this.onUpdate(chip, [], snapshot);
+    return { chip, cards: [], snapshot };
+  });
+  startWorker({
+    host: {
+      has: (key) => key === "workspace.list",
+      call: async () => delayed ? new Promise((resolve) => { resume = resolve; }) : { workspaces },
+    },
+    panels: { handle: register, post() {} },
+    events: { on: register },
+    commands: { register },
+    log() {},
+  });
+  t.after(stopWorker);
+  const refresh = async () => (await handlers.get("riglock.refresh")!(null)) as WorkerViewPayload;
+  const focus = (workspaceId: string) => handlers.get("workspace.changed")!({ context: { workspaceId } });
+  const initial = await handlers.get("riglock.getState")!(null) as WorkerViewPayload;
+  assert.equal(initial.chip.status, "UNMEASURED");
+  focus("0");
+  assert.equal((await refresh()).chip.status, "PASS");
+  delayed = true;
+  const stale = refresh();
+  delayed = false;
+  focus("1");
+  assert.equal((await refresh()).chip.status, "FAIL");
+  resume({ workspaces });
+  assert.equal((await stale).chip.status, "FAIL");
+  focus("missing");
+  assert.equal((await refresh()).chip.status, "UNMEASURED");
+  handlers.get("workspace.changed")!({ context: null });
+  assert.equal((await refresh()).chip.status, "UNMEASURED");
+});
+
+it("expands home and preserves repository-relative custom state roots", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "state-root-")));
+  try {
+    const env = { HOME: root, USERPROFILE: root, PED_TASK_STATE_ROOT: "~/legacy" };
+    assert.equal(dirname(dirname(resolveChecksDir(root, env))), join(root, "legacy"));
+    for (const value of ["local-state", "   ", " spaced"]) {
+      const expected = process.platform === "win32" ? value.trimEnd() : value;
+      const checks = resolveChecksDir(root, { ...env, RIGLOCK_TASK_STATE_ROOT: value });
+      assert.equal(dirname(dirname(checks)), join(root, expected));
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

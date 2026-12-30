@@ -27,15 +27,14 @@ Acceptance mode is projected strictly from `status === "audit_required"` or `dat
   2. **4 Verifiable KPIs**: `ledger_verified`, first-pass rate, recurrence rate, gate catch rate, and median check latency.
   3. **Failure Ratchet & Hotspots Top 5**: `failures.jsonl` `needs_gate: true` alerts and `riglock hotspots --json` Top 5.
   4. **Gate Health & Shadow Incubator**: Failure Pack modes (`shadow` / `enforce`), `events.jsonl` tail summary, and `ledger_verified` integrity badge.
-- **Events**: `workspace.changed`, `workspace.created`, `agent.status.changed`.
+- **Events**: `workspace.changed`, `agent.status.changed`.
 - **Commands**: `refresh`.
 
 ## Capabilities
 
 | Capability | Purpose |
 | --- | --- |
-| `storage:own` | Cache the last rendered view snapshot for instant panel open |
-| `workspace:read` | Discover workspace path and subscribe to `workspace.changed` / `workspace.created` |
+| `workspace:read` | Discover workspace path and subscribe to `workspace.changed` |
 | `agent:read` | Subscribe to `agent.status.changed` to trigger read-only refresh on agent completion |
 
 No network requests, no credential access, no repo or ledger writes, and zero external npm runtime dependencies. On Windows, npm `.cmd` shims are resolved to their backing `riglock.js` and invoked with `node` and `shell: false` (never through `cmd.exe`).

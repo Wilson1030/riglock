@@ -1,3 +1,5 @@
+import { renderRightPanelCards } from "./cards.js";
+import { renderStatusChip } from "./statusChip.js";
 import { SilentRefreshHook, type RefreshOutcome } from "./hooks.js";
 import type {
   RightPanelCards,
@@ -23,10 +25,6 @@ interface OrcaWorkerLike {
   readonly events: {
     on(event: string, handler: (payload: unknown) => unknown): { dispose(): void };
   };
-  readonly storage: {
-    get(key: string): Promise<unknown>;
-    set(key: string, value: unknown): Promise<void>;
-  };
   log(message: string): void;
 }
 
@@ -36,7 +34,9 @@ export interface WorkerViewPayload {
   readonly refreshedAt: string;
 }
 
-const STATE_KEY = "lastOutcome";
+// CHANGED Ignore completions from an earlier focus, including A -> B -> A.
+let generation = 0;
+let focusedId: string | null | undefined;
 let activeHook: SilentRefreshHook | null = null;
 let activeWorkspacePath: string | null = null;
 let lastPayload: WorkerViewPayload | null = null;
@@ -115,7 +115,6 @@ function ensureHook(orca: OrcaWorkerLike, repoPath: string): SilentRefreshHook {
       lastPayload = payload;
       syncStatusBar(orca, chip);
       orca.panels.post("riglock.stateChanged", payload);
-      void orca.storage.set(STATE_KEY, payload).catch(() => undefined);
     },
     onError: (message) => {
       orca.log(message);
@@ -125,64 +124,58 @@ function ensureHook(orca: OrcaWorkerLike, repoPath: string): SilentRefreshHook {
   return hook;
 }
 
-async function resolveWorkspacePath(orca: OrcaWorkerLike): Promise<string> {
-  if (activeWorkspacePath) {
-    return activeWorkspacePath;
+async function resolveWorkspacePath(orca: OrcaWorkerLike, manual: boolean): Promise<string | null> {
+  let id = focusedId;
+  if (id === undefined && orca.host.has("workspace.readContext")) {
+    const context = await orca.host.call("workspace.readContext") as { workspaceId?: string } | null;
+    id = context?.workspaceId;
   }
-  if (orca.host.has("workspace.list")) {
-    try {
-      const res = (await orca.host.call("workspace.list")) as {
-        workspaces?: Array<{ path?: string }>;
-      };
-      const firstPath = res?.workspaces?.find((w) => typeof w.path === "string")?.path;
-      if (firstPath) {
-        return firstPath;
-      }
-    } catch {
-      // Fall through to cwd.
-    }
-  }
-  return process.cwd();
+  if (id === null || (id === undefined && !manual) || !orca.host.has("workspace.list")) return null;
+  const result = await orca.host.call("workspace.list") as {
+    workspaces?: Array<{ id: string; path: string; hostId?: string | null }>;
+  };
+  const row = result?.workspaces?.find((w) => id === undefined || w.id === id);
+  return row && (!row.hostId || row.hostId === "local") ? row.path : null;
+}
+
+function emptyView(): WorkerViewPayload {
+  const snapshot = SilentRefreshHook.fallbackSnapshot("", "Waiting for focused workspace.");
+  const chip = renderStatusChip(snapshot.check);
+  return toPayload({ snapshot, chip, cards: renderRightPanelCards(snapshot) });
+}
+
+function clearView(orca: OrcaWorkerLike): WorkerViewPayload {
+  activeHook?.dispose();
+  activeHook = null;
+  lastPayload = emptyView();
+  syncStatusBar(orca, lastPayload.chip);
+  orca.panels.post("riglock.stateChanged", lastPayload);
+  return lastPayload;
 }
 
 export default function activate(orca: OrcaWorkerLike): void {
-  const triggerRefresh = async (): Promise<WorkerViewPayload> => {
-    const repoPath = await resolveWorkspacePath(orca);
-    const outcome = await ensureHook(orca, repoPath).refresh();
-    return toPayload(outcome);
+  const triggerRefresh = async (manual = false): Promise<WorkerViewPayload> => {
+    const current = generation;
+    const repoPath = await resolveWorkspacePath(orca, manual).catch(() => null);
+    if (current !== generation) return lastPayload ?? emptyView();
+    if (!repoPath) return clearView(orca);
+    const hook = ensureHook(orca, repoPath);
+    const outcome = await hook.refresh();
+    return hook === activeHook ? toPayload(outcome) : lastPayload ?? emptyView();
   };
 
-  orca.panels.handle("riglock.getState", async () => {
-    if (lastPayload) {
-      return lastPayload;
-    }
-    const stored = (await orca.storage.get(STATE_KEY)) as WorkerViewPayload | null;
-    if (stored && stored.chip && Array.isArray(stored.cards) && stored.cards.length === 4) {
-      lastPayload = stored;
-      syncStatusBar(orca, stored.chip);
-      return stored;
-    }
-    return triggerRefresh();
-  });
+  orca.panels.handle("riglock.getState", () => lastPayload ?? triggerRefresh());
+  orca.panels.handle("riglock.refresh", () => triggerRefresh(true));
+  orca.commands.register("refresh", async () => (await triggerRefresh(true)).chip.text);
 
-  orca.panels.handle("riglock.refresh", async () => triggerRefresh());
-
-  orca.commands.register("refresh", async () => {
-    const payload = await triggerRefresh();
-    return payload.chip.text;
-  });
-
-  orca.events.on("workspace.created", (event) => {
-    const path = (event as { path?: unknown } | null)?.path;
-    if (typeof path === "string" && path.length > 0) {
-      ensureHook(orca, path).triggerSilent();
-    }
-  });
-
-  orca.events.on("workspace.changed", () => {
-    void triggerRefresh().catch((err: unknown) => {
-      orca.log(`refresh failed: ${err instanceof Error ? err.message : String(err)}`);
-    });
+  orca.events.on("workspace.changed", (event) => {
+    const context = (event as { context?: { workspaceId?: string } } | null)?.context;
+    // Orca sends an initial null context before focus is established.
+    if (context === null && focusedId === undefined && !activeHook) return;
+    focusedId = context?.workspaceId ?? null;
+    generation++;
+    clearView(orca);
+    if (focusedId) void triggerRefresh().catch((err: unknown) => orca.log(String(err)));
   });
 
   orca.events.on("agent.status.changed", (event) => {
@@ -194,6 +187,8 @@ export default function activate(orca: OrcaWorkerLike): void {
 }
 
 export function deactivate(): void {
+  generation++;
+  focusedId = undefined;
   activeHook?.dispose();
   activeHook = null;
   activeWorkspacePath = null;

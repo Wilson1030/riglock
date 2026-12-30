@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from riglock.policy.env import scrubbed_env
-from riglock.storage.store import StateStore
+from riglock.storage.store import StateStore, read_state
 import riglock.tasks.claims as claims_mod
 
 LAND_QUEUE_TABLE = "land_queue"
@@ -326,24 +326,23 @@ def list_queue(
     target = db_path if db_path is not None else _db_path(repo_path)
     if not target.is_file():
         return []
-    conn = sqlite3.connect(f"{target.as_uri()}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
     try:
-        if status_filter:
-            rows = conn.execute(
-                f"SELECT seq, entry_id, candidate_ref, target_branch, owner, issue_or_pr, status, result_json, enqueued_at, updated_at "
-                f"FROM {LAND_QUEUE_TABLE} WHERE status = ? ORDER BY seq ASC",
-                (status_filter,),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                f"SELECT seq, entry_id, candidate_ref, target_branch, owner, issue_or_pr, status, result_json, enqueued_at, updated_at "
-                f"FROM {LAND_QUEUE_TABLE} ORDER BY seq ASC"
-            ).fetchall()
-    except sqlite3.OperationalError:
-        return []
-    finally:
-        conn.close()
+        with read_state(target) as conn:  # // CHANGED
+            if status_filter:
+                rows = conn.execute(
+                    f"SELECT seq, entry_id, candidate_ref, target_branch, owner, issue_or_pr, status, result_json, enqueued_at, updated_at "
+                    f"FROM {LAND_QUEUE_TABLE} WHERE status = ? ORDER BY seq ASC",
+                    (status_filter,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"SELECT seq, entry_id, candidate_ref, target_branch, owner, issue_or_pr, status, result_json, enqueued_at, updated_at "
+                    f"FROM {LAND_QUEUE_TABLE} ORDER BY seq ASC"
+                ).fetchall()
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc):
+            return []
+        raise
     out: list[dict[str, Any]] = []
     for row in rows:
         try:

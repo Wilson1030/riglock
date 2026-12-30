@@ -65,7 +65,7 @@ export class SilentRefreshHook {
       if (this.lastOutcome) {
         return this.lastOutcome;
       }
-      const snapshot = this.fallbackSnapshot("Plugin hook is disposed.");
+      const snapshot = SilentRefreshHook.fallbackSnapshot(this.repoPath, "Plugin hook is disposed.");
       return {
         snapshot,
         chip: renderStatusChip(snapshot.check),
@@ -146,7 +146,7 @@ export class SilentRefreshHook {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.onError?.(`RigLock refresh error: ${msg}`);
-      snapshot = this.fallbackSnapshot(msg);
+      snapshot = SilentRefreshHook.fallbackSnapshot(this.repoPath, msg);
     } finally {
       if (this.controller === controller) {
         this.controller = null;
@@ -163,9 +163,9 @@ export class SilentRefreshHook {
     return outcome;
   }
 
-  private fallbackSnapshot(reason: string): PluginStateSnapshot {
+  static fallbackSnapshot(repoPath: string, reason: string): PluginStateSnapshot {
     return {
-      repoPath: this.repoPath,
+      repoPath,
       refreshedAt: new Date().toISOString(),
       check: unmeasuredEnvelopeResult(reason),
       stats: {

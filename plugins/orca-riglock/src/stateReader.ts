@@ -156,12 +156,15 @@ function resolveCanonicalPath(target: string): string {
   }
 }
 
-export function resolveStateRoot(env: NodeJS.ProcessEnv = process.env): string {
-  const explicit = env.RIGLOCK_TASK_STATE_ROOT || env.PED_TASK_STATE_ROOT;
-  if (explicit && explicit.trim().length > 0) {
-    return resolveCanonicalPath(explicit.trim());
-  }
-  return resolveCanonicalPath(join(homedir(), ".riglock_tasks"));
+// CHANGED Match Path.expanduser().resolve() in the CLI's repository cwd.
+export function resolveStateRoot(env: NodeJS.ProcessEnv = process.env, cwd = process.cwd()): string {
+  const home = (process.platform === "win32" ? env.USERPROFILE : env.HOME) || homedir();
+  const root = env.RIGLOCK_TASK_STATE_ROOT || env.PED_TASK_STATE_ROOT || "~/.riglock_tasks";
+  const expanded = root === "~" || root.startsWith("~/") || (process.platform === "win32" && root.startsWith("~\\"))
+    ? join(home, root.slice(1))
+    : root;
+  const path = process.platform === "win32" ? expanded.replace(/ +(?=[\\/]|$)/g, "") : expanded;
+  return resolveCanonicalPath(resolve(cwd, path));
 }
 
 export function resolveChecksDir(
@@ -171,7 +174,7 @@ export function resolveChecksDir(
   const resolved = resolveCanonicalPath(repoPath);
   const digest = createHash("sha256").update(resolved, "utf8").digest("hex").slice(0, 10);
   const baseName = basename(resolved).replace(/[^\p{L}\p{N}._-]/gu, "_") || "repo";
-  return join(resolveStateRoot(env), `${baseName}-${digest}`, "checks");
+  return join(resolveStateRoot(env, resolved), `${baseName}-${digest}`, "checks");
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {

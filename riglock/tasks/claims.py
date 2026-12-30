@@ -21,7 +21,7 @@ from typing import Any
 from riglock.harnesses.symbol_graph import testmap
 from riglock.policy.env import scrubbed_env
 from riglock.policy.risk import glob_match, normalize_posix_path, paths_overlap
-from riglock.storage.store import StateStore
+from riglock.storage.store import StateStore, read_state
 
 CLAIMS_SCHEMA = "riglock-claims-v1"
 CLAIMS_TABLE = "scope_claims"
@@ -271,14 +271,13 @@ def list_claims(
     if not target.is_file():
         return []
     ts = time.time() if now is None else float(now)
-    conn = sqlite3.connect(f"{target.as_uri()}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
     try:
-        return _read_active_rows(conn, ts=ts, include_expired=include_expired)
-    except sqlite3.OperationalError:
-        return []
-    finally:
-        conn.close()
+        with read_state(target) as conn:  # // CHANGED
+            return _read_active_rows(conn, ts=ts, include_expired=include_expired)
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc):
+            return []
+        raise
 
 
 def acquire_claim(

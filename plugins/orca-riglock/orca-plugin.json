@@ -40,17 +40,11 @@
         "on": "workspace.changed"
       },
       {
-        "on": "workspace.created"
-      },
-      {
         "on": "agent.status.changed"
       }
     ]
   },
   "capabilities": [
-    {
-      "kind": "storage:own"
-    },
     {
       "kind": "workspace:read"
     },

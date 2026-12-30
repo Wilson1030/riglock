@@ -20,11 +20,14 @@
   "files": [
     "orca-plugin.json",
     "src/",
+    "dist/*.js",
+    "dist/*.d.ts",
     "!src/*.test.*",
     "!src/*.check.*",
     "README.md"
   ],
   "scripts": {
+    "prepack": "npm run build",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
     "test": "tsc -p tsconfig.test.json && node --test dist/test-build/test/plugin.test.js"

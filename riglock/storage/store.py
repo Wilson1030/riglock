@@ -8,14 +8,46 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sqlite3
+import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
 DEFAULT_TTL_SEC = 60.0
 BUSY_TIMEOUT_MS = 5000
+
+
+@contextmanager
+def read_state(target: Path) -> Iterator[sqlite3.Connection]:
+    """Keep SQLite sidecars off the source, including shared-memory writes."""  # // CHANGED
+    target = target.resolve()
+    wal = target.with_name(target.name + "-wal")
+    original = target.stat()
+    if not wal.exists():
+        with closing(sqlite3.connect(f"{target.as_uri()}?mode=ro&immutable=1", uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            yield conn
+            if wal.exists() or target.stat().st_mtime_ns != original.st_mtime_ns:
+                raise sqlite3.DatabaseError("state changed during read")
+        return
+
+    # immutable ignores pending WAL frames. Recover them only on a private copy.
+    with tempfile.TemporaryDirectory() as tmp:
+        snapshot = Path(tmp) / "state.db"
+        before = (original, wal.stat())
+        shutil.copyfile(target, snapshot)
+        shutil.copyfile(wal, snapshot.with_name("state.db-wal"))
+        for path, old in zip((target, wal), before):
+            new = path.stat()
+            if (old.st_ino, old.st_size, old.st_mtime_ns) != (new.st_ino, new.st_size, new.st_mtime_ns):
+                raise sqlite3.DatabaseError("state changed during snapshot")
+        with closing(sqlite3.connect(snapshot)) as conn:
+            conn.row_factory = sqlite3.Row
+            yield conn
 
 
 class LeaseContentionError(RuntimeError):

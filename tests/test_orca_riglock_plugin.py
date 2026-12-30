@@ -5,14 +5,19 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 from riglock.events import _check_root
+from riglock.storage.store import StateStore
+from riglock.tasks import claims, lander
+from riglock.tasks.ledger import repo_state_dir
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PLUGIN_DIR = REPO_ROOT / "plugins" / "orca-riglock"
@@ -215,6 +220,55 @@ class OrcaRigLockPluginTests(unittest.TestCase):
             self.assertEqual(list(state_root.rglob("*")), [])
             self.assertFalse((repo / ".riglock" / "state.db").exists())
 
+    # // CHANGED Test existing WAL state and an interrupted ledger through the live hook.
+    def test_existing_state_is_read_only(self) -> None:
+        node = shutil.which("node")
+        if not node or not TSC_JS.is_file():
+            self.skipTest("node or local TypeScript compiler unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            root = Path(tmp) / "state"
+            env = dict(os.environ, PYTHONPATH=str(REPO_ROOT), RIGLOCK_TASK_STATE_ROOT=str(root))
+            _run_build(env)
+            db = repo / ".riglock" / "state.db"
+            store = StateStore(db)
+            claims._ensure_table(store)
+            lander._ensure_table(store)
+            directory = repo_state_dir(repo, root) / "checks"
+            directory.mkdir(parents=True)
+            (directory / "events.lock").touch()
+            js = (
+                "import { SilentRefreshHook } from './dist/index.js';"
+                f"const hook = new SilentRefreshHook({{repoPath:{json.dumps(str(repo))},"
+                f"cliCommand:{json.dumps(sys.executable)},cliPrefixArgs:['-B','-m','riglock'],timeoutMs:15000}});"
+                "const {snapshot:s}=await hook.refresh();"
+                "console.log(JSON.stringify([s.claims.ok,s.land.ok,s.stats.ledgerVerified]));"
+            )
+            before = db.read_bytes()
+            output = subprocess.check_output(
+                [node, "--input-type=module", "-e", js], cwd=PLUGIN_DIR, env=env, timeout=30
+            )
+            ok_claims, ok_land, verified = json.loads(output)
+            self.assertTrue(ok_claims and ok_land)
+            self.assertIsNot(verified, True)
+            self.assertEqual(list(directory.iterdir()), [directory / "events.lock"])
+            self.assertEqual(list(db.parent.iterdir()), [db])
+            self.assertEqual(db.read_bytes(), before)
+
+    def test_active_wal_is_visible_without_modifying_sidecars(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "state.db"
+            claims._ensure_table(StateStore(db))
+            with closing(sqlite3.connect(db)) as writer:
+                writer.execute("INSERT INTO scope_claims VALUES ('a','test','1','[]',0,99,'active')")
+                writer.commit()
+                before = {p: p.read_bytes() for p in db.parent.iterdir()}
+                self.assertIn(db.with_name("state.db-wal"), before)
+                rows = claims.list_claims(tmp, db_path=db, now=1)
+                self.assertEqual([row["claim_id"] for row in rows], ["a"])
+                self.assertEqual({p: p.read_bytes() for p in db.parent.iterdir()}, before)
+
     def test_typescript_strict_typecheck_and_node_tests(self) -> None:
         node = shutil.which("node")
         if not node or not TSC_JS.is_file():
@@ -291,6 +345,9 @@ class OrcaRigLockPluginTests(unittest.TestCase):
             )
             self.assertEqual(pack.returncode, 0, pack.stderr)
             files = [entry["path"] for entry in json.loads(pack.stdout)[0]["files"]]
+            pkg = _load_json(PLUGIN_DIR / "package.json")
+            for target in (pkg["main"], pkg["types"], *pkg["exports"]["."].values()):  # // CHANGED
+                self.assertIn(target.removeprefix("./"), files)
             self.assertFalse(
                 any("test-build" in p or ".check." in p or ".test." in p for p in files),
                 f"test artifacts leaked into npm pack: {files}",
