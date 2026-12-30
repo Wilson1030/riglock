@@ -24,9 +24,8 @@ def parse(source: str, filename: str) -> ast.Module:
     return ast.parse(source, filename=filename)
 
 
-def fingerprint(repo: Path, raw: bytes, policy: dict[str, Any]) -> str:
+def fingerprint(repo: Path, raw: bytes, policy: dict[str, Any], *, read_only: bool = False) -> str:
     cache = _check_root(repo) / ".riglock"
-    cache.mkdir(parents=True, exist_ok=True)
     path = cache / "tree_index.json"
     version = json.dumps([__version__, sys.version, policy, pack_state_digest(repo)], sort_keys=True)
     try:
@@ -44,7 +43,8 @@ def fingerprint(repo: Path, raw: bytes, policy: dict[str, Any]) -> str:
         else:
             leaves[rel] = [token, hashlib.sha256(meta + b"\0" + name).hexdigest()]
     root = hashlib.sha256((version + "".join(v[1] for v in leaves.values())).encode()).hexdigest()
-    if prior.get("root") != root:
+    if not read_only and prior.get("root") != root:
+        cache.mkdir(parents=True, exist_ok=True)
         path.write_text(
             json.dumps(dict(version=version, root=root, leaves=leaves), sort_keys=True), encoding="utf8", newline="\n"
         )
@@ -83,7 +83,7 @@ def reuse(repo: Path, fmt: str) -> bool:
     return _probe(repo, fmt, [])
 
 
-def _probe(repo: Path, fmt: str, pending: list[bytes]) -> bool:
+def _probe(repo: Path, fmt: str, pending: list[bytes], *, read_only: bool = False) -> bool:
     """Replay signed pure-Python results only. Policy, tests and tools always run live."""
     from riglock.events import _verified, record
     from riglock.policy.env import scrubbed_env
@@ -110,7 +110,8 @@ def _probe(repo: Path, fmt: str, pending: list[bytes]) -> bool:
             if raw and not (repo / policy).exists():
                 pending.append(raw)
             return False
-        record(repo, events[-1]["change"], True, (time.perf_counter() - start) * 1000, [], receipt=token)
+        if not read_only:
+            record(repo, events[-1]["change"], True, (time.perf_counter() - start) * 1000, [], receipt=token)
     except (ValueError, KeyError, TypeError, OSError, subprocess.CalledProcessError):
         return False
     count = len(raw.partition(b"\0\0")[0].split(b"\0")) // 2

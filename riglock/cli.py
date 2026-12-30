@@ -46,6 +46,7 @@ def _check_options(p_pre: argparse.ArgumentParser) -> None:  # // CHANGED
 
     p_pre.add_argument("--fix", action="store_true", help="Remove staged Python narration comments and recheck")
     p_pre.add_argument("--dry-run", action="store_true", help="Preview --fix without editing files")
+    p_pre.add_argument("--read-only", action="store_true", help="Run check without writing event ledger or tree index")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -945,10 +946,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         _check_options(parser)
         args = parser.parse_args(tokens[1:])
         args.command = "check"
+        if args.read_only and args.fix:
+            parser.error("--read-only cannot be combined with --fix")
         if args.spine in ("python", "auto") and not args.fix:
             from riglock.harnesses.tree_index import _probe
             pending: list[bytes] = []
-            if _probe(Path(args.repo).resolve(), args.format, pending):
+            if _probe(Path(args.repo).resolve(), args.format, pending, read_only=args.read_only):
                 return 0
             if pending:
                 result = _check_snapshot(args, pending[0])
@@ -1268,14 +1271,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         from riglock.harnesses import spine_adapter
 
         repo_root = Path(args.repo).resolve()
+        if args.read_only and args.fix:
+            parser.error("--read-only cannot be combined with --fix")
+        if args.read_only and args.spine == "bitelock":
+            parser.error("--read-only requires the Python staged guard")
         options = ["--repo", str(repo_root), "--format", args.format]
+        if args.read_only:
+            options.append("--read-only")
         if args.fix:
             if args.spine == "bitelock":
                 parser.error("--fix requires the Python staged guard")
             options.append("--fix")
             if args.dry_run:
                 options.append("--dry-run")
-        res = spine_adapter.run_with_spine(args.spine, "pre-commit-check", options, repo_root)
+        effective_spine = "python" if args.read_only else args.spine
+        res = spine_adapter.run_with_spine(effective_spine, "pre-commit-check", options, repo_root)
         if res.get("stdout"):
             sys.stdout.write(res["stdout"])
         if res.get("stderr"):

@@ -99,8 +99,6 @@ function renderGateAcceptanceCard(snapshot: PluginStateSnapshot): GateAcceptance
       acceptanceMode = "independent_audit";
     } else if (oracleDirect) {
       acceptanceMode = "oracle_direct";
-    } else if (risk === "standard" || risk === "high") {
-      acceptanceMode = "independent_audit";
     }
   }
 

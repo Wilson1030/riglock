@@ -17,5 +17,6 @@
     "forceConsistentCasingInFileNames": true,
     "resolveJsonModule": true
   },
-  "include": ["src/**/*.ts"]
+  "include": ["src/**/*.ts"],
+  "exclude": ["src/panel.tsx", "src/panel.check.ts", "src/worker.ts"]
 }

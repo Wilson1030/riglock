@@ -1,5 +1,8 @@
 import { spawn } from "node:child_process";
+import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
+import { delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import {
+  exitCodeForStatus,
   isRecord,
   parseEnvelopeJson,
   sanitizeText,
@@ -146,6 +149,135 @@ function finiteOrNull(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+const WINDOWS_SHIM_JS_CANDIDATES = [
+  join("node_modules", "@wilson1030", "riglock", "bin", "riglock.js"),
+  join("..", "@wilson1030", "riglock", "bin", "riglock.js"),
+];
+
+export interface ResolvedCliInvocation {
+  readonly command: string | null;
+  readonly prefixArgs: readonly string[];
+  readonly error: string | null;
+}
+
+function isFile(filePath: string): boolean {
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isExecutableFile(filePath: string): boolean {
+  if (!isFile(filePath)) {
+    return false;
+  }
+  if (process.platform === "win32") {
+    return true;
+  }
+  try {
+    accessSync(filePath, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveJsFromCmdShim(shimPath: string): string | null {
+  const shimDir = dirname(shimPath);
+  for (const rel of WINDOWS_SHIM_JS_CANDIDATES) {
+    const candidate = resolve(shimDir, rel);
+    if (isFile(candidate)) {
+      return candidate;
+    }
+  }
+  try {
+    const content = readFileSync(shimPath, "utf8");
+    const match = /"(?:%dp0%|%~dp0)[\\/]([^"]+?riglock\.js)"/i.exec(content);
+    if (match && match[1]) {
+      const candidate = resolve(shimDir, match[1]);
+      if (isFile(candidate)) {
+        return candidate;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function getPathValue(env: NodeJS.ProcessEnv): string {
+  for (const [key, val] of Object.entries(env)) {
+    if (key.toUpperCase() === "PATH" && typeof val === "string") {
+      return val;
+    }
+  }
+  return "";
+}
+
+export function resolveCliInvocation(
+  command: string,
+  prefixArgs: readonly string[],
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform,
+): ResolvedCliInvocation {
+  const trimmed = command.trim();
+  if (!trimmed) {
+    return { command: null, prefixArgs: [], error: "CLI command is empty." };
+  }
+
+  if (platform === "win32") {
+    const ext = extname(trimmed).toLowerCase();
+    if (ext === ".cmd" || ext === ".bat") {
+      const shimPath = isAbsolute(trimmed) ? trimmed : resolve(trimmed);
+      const jsEntry = existsSync(shimPath) ? resolveJsFromCmdShim(shimPath) : null;
+      if (jsEntry) {
+        return {
+          command: process.execPath,
+          prefixArgs: [jsEntry, ...prefixArgs],
+          error: null,
+        };
+      }
+      return {
+        command: null,
+        prefixArgs: [],
+        error: `Cannot launch Windows shim '${trimmed}' without a shell and no backing riglock.js entrypoint was found.`,
+      };
+    }
+    if (trimmed === "riglock" && prefixArgs.length === 0) {
+      const pathDirs = getPathValue(env)
+        .split(delimiter)
+        .map((entry) => entry.trim().replace(/^"(.*)"$/, "$1"))
+        .filter((entry) => entry.length > 0);
+      for (const dir of pathDirs) {
+        const exeCandidate = join(dir, "riglock.exe");
+        if (isFile(exeCandidate)) {
+          return { command: exeCandidate, prefixArgs: [], error: null };
+        }
+        const cmdCandidate = join(dir, "riglock.cmd");
+        if (isFile(cmdCandidate)) {
+          const jsEntry = resolveJsFromCmdShim(cmdCandidate);
+          if (jsEntry) {
+            return { command: process.execPath, prefixArgs: [jsEntry], error: null };
+          }
+        }
+      }
+    }
+    return { command: trimmed, prefixArgs, error: null };
+  }
+
+  if (trimmed === "riglock" && prefixArgs.length === 0) {
+    const pathDirs = getPathValue(env).split(delimiter).filter((entry) => entry.length > 0);
+    for (const dir of pathDirs) {
+      const candidate = join(dir, "riglock");
+      if (isExecutableFile(candidate)) {
+        return { command: candidate, prefixArgs: [], error: null };
+      }
+    }
+  }
+  return { command: trimmed, prefixArgs, error: null };
+}
+
 function parseJsonObject(
   result: CommandExecResult,
   label: string,
@@ -155,6 +287,11 @@ function parseJsonObject(
   }
   if (result.spawnError) {
     return { data: null, error: `${label} failed to spawn: ${sanitizeText(result.spawnError)}` };
+  }
+  if (result.exitCode !== 0) {
+    const stderrNote = result.stderr.trim() ? `: ${sanitizeText(result.stderr)}` : "";
+    const codeLabel = result.exitCode === null ? "signal/unknown" : String(result.exitCode);
+    return { data: null, error: `${label} exited with code ${codeLabel}${stderrNote}` };
   }
   const trimmed = result.stdout.trim();
   if (trimmed.length === 0) {
@@ -181,6 +318,7 @@ export class RigLockCliClient {
   private readonly maxOutputBytes: number;
   private readonly env: NodeJS.ProcessEnv;
   private readonly exec: CommandExecutor;
+  private readonly usesCustomExec: boolean;
 
   constructor(options: CliClientOptions = {}) {
     this.command = options.cliCommand ?? "riglock";
@@ -189,6 +327,7 @@ export class RigLockCliClient {
     this.maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
     this.env = options.env ?? buildScrubbedEnv();
     this.exec = options.exec ?? defaultCommandExecutor;
+    this.usesCustomExec = options.exec !== undefined;
   }
 
   private run(
@@ -196,7 +335,23 @@ export class RigLockCliClient {
     subArgs: readonly string[],
     signal?: AbortSignal,
   ): Promise<CommandExecResult> {
-    return this.exec(this.command, [...this.prefixArgs, ...subArgs], {
+    let command = this.command;
+    let prefixArgs = this.prefixArgs;
+    if (!this.usesCustomExec) {
+      const resolved = resolveCliInvocation(this.command, this.prefixArgs, this.env);
+      if (!resolved.command) {
+        return Promise.resolve({
+          stdout: "",
+          stderr: "",
+          exitCode: null,
+          timedOut: false,
+          spawnError: resolved.error ?? `Unable to resolve CLI command '${this.command}'.`,
+        });
+      }
+      command = resolved.command;
+      prefixArgs = resolved.prefixArgs;
+    }
+    return this.exec(command, [...prefixArgs, ...subArgs], {
       cwd: repoPath,
       timeoutMs: this.timeoutMs,
       maxOutputBytes: this.maxOutputBytes,
@@ -206,14 +361,31 @@ export class RigLockCliClient {
   }
 
   async check(repoPath: string, signal?: AbortSignal): Promise<ParsedEnvelopeResult> {
-    const res = await this.run(repoPath, ["check", "--repo", repoPath, "--format", "json"], signal);
+    const res = await this.run(
+      repoPath,
+      ["check", "--repo", repoPath, "--spine", "python", "--read-only", "--format", "json"],
+      signal,
+    );
     if (res.timedOut) {
       return unmeasuredEnvelopeResult(`riglock check timed out after ${this.timeoutMs}ms.`);
     }
     if (res.spawnError) {
       return unmeasuredEnvelopeResult(`riglock check failed to spawn: ${res.spawnError}`);
     }
-    return parseEnvelopeJson(res.stdout);
+    if (res.exitCode === null) {
+      return unmeasuredEnvelopeResult("riglock check terminated abnormally without an exit code.");
+    }
+    const parsed = parseEnvelopeJson(res.stdout);
+    if (!parsed.envelope) {
+      return parsed;
+    }
+    const expectedExit = exitCodeForStatus(parsed.envelope.status);
+    if (res.exitCode !== expectedExit) {
+      return unmeasuredEnvelopeResult(
+        `riglock check exited ${res.exitCode}, inconsistent with envelope status '${parsed.envelope.status}' (expected ${expectedExit}).`,
+      );
+    }
+    return parsed;
   }
 
   async stats(repoPath: string, signal?: AbortSignal): Promise<RigLockStatsSnapshot> {

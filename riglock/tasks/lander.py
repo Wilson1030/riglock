@@ -321,11 +321,13 @@ def list_queue(
     status_filter: str | None = None,
     db_path: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Return merge queue entries in deterministic FIFO sequence order."""
+    """Return merge queue entries in deterministic FIFO sequence order without creating state.db."""
     repo_path = Path(repo).expanduser().resolve()
-    store = StateStore(db_path if db_path is not None else _db_path(repo_path))
-    _ensure_table(store)
-    conn = store._connect()
+    target = db_path if db_path is not None else _db_path(repo_path)
+    if not target.is_file():
+        return []
+    conn = sqlite3.connect(f"{target.as_uri()}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
     try:
         if status_filter:
             rows = conn.execute(
@@ -338,6 +340,8 @@ def list_queue(
                 f"SELECT seq, entry_id, candidate_ref, target_branch, owner, issue_or_pr, status, result_json, enqueued_at, updated_at "
                 f"FROM {LAND_QUEUE_TABLE} ORDER BY seq ASC"
             ).fetchall()
+    except sqlite3.OperationalError:
+        return []
     finally:
         conn.close()
     out: list[dict[str, Any]] = []

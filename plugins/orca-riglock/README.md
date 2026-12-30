@@ -1,59 +1,57 @@
 # `orca-riglock`
 
-First-party thin shell plugin for [Orca](https://github.com/stablyai/orca-community-plugins) implementing **RigLock Stage 3 Step 3.2**.
+First-party thin shell plugin for Orca `>=1.4.248` implementing **RigLock Stage 3 Step 3.2**.
 
 ## Thin-Shell Contract
 
-`orca-riglock` contains **zero duplicated gate or verification logic**. It is a pure read-only presentation and lifecycle shell that consumes:
+`orca-riglock` contains **zero duplicated gate, risk, or acceptance policy logic**. It is a strictly read-only presentation and lifecycle shell that consumes:
 
-- `riglock check --repo <repo> --format json` (`riglock-envelope-v1`)
+- `riglock check --repo <repo> --spine python --read-only --format json` (`riglock-envelope-v1`; never writes `events.jsonl`, `failures.jsonl`, or `tree_index.json`)
 - `riglock stats --repo <repo> --json` (`ledger_verified`, 4 verifiable KPIs)
 - `riglock hotspots --repo <repo> --limit 5 --json` (`riglock-hotspots-v1`)
 - `riglock pack list --repo <repo> --json` (Failure Packs / Shadow Gate mode)
-- `riglock claim list --repo <repo> --json` (active repo/issue Scope Claims)
-- `riglock land list --repo <repo> --json` (single-writer merge queue entries)
-- Bounded read-only tails of `<state_root>/<repo>-<hash>/checks/events.jsonl` and `failures.jsonl`
+- `riglock claim list --repo <repo> --json` (active repo/issue Scope Claims; read-only, never creates `state.db`)
+- `riglock land list --repo <repo> --json` (single-writer merge queue entries; read-only, never creates `state.db`)
+- Bounded read-only tails of `<state_root>/<repo>-<hash>/checks/events.jsonl` and `failures.jsonl` using Unicode-preserving `Path.resolve()` parity with `riglock/tasks/ledger.py`
 
-All status values fail closed to `UNMEASURED` on malformed JSON, schema mismatch, missing envelope, subprocess error, or timeout.
+All telemetry reads require exit code `0`. Gate checks verify the actual subprocess exit code against the canonical `riglock-envelope-v1` status map (`pass=0`, `fail/blocked=2`, `audit_required=3`, `error=1`). Unknown, inconsistent, signal-terminated, timed-out, or malformed responses fail closed to `UNMEASURED`.
 
-## UI Surface
+Acceptance mode is projected strictly from `status === "audit_required"` or `data.oracle_direct === true` — never inferred from `data.risk`.
 
-- **1 Status-Bar Chip** (`src/statusChip.ts`): `PASS`, `FAIL`, `BLOCKED`, `AUDIT_REQUIRED`, or `UNMEASURED` derived strictly from `riglock-envelope-v1`, with click-to-refresh and open-panel actions.
-- **4 Right-Panel Cards** (`src/cards.ts`):
-  1. **Gate & Acceptance State**: envelope status, coverage summary, active `Oracle-Direct` / Pre-Write capsule or independent audit status, plus active `riglock land` and Scope Claim badges.
+## Orca Plugin Surface (`orca-plugin.json`, `manifestVersion: 2`)
+
+- **Execution**: `trusted-worker` (`src/worker.ts`) + buildless `ui: "components"` panel (`src/panel.tsx`).
+- **1 Status-Bar Item** (`status`): updated via `statusBar.update` from `riglock-envelope-v1` (`PASS` / `FAIL` / `BLOCKED` / `AUDIT_REQUIRED` / `UNMEASURED`).
+- **1 Right-Sidebar Panel with 4 Cards** (`riglock-panel`):
+  1. **Gate & Acceptance State**: envelope status, coverage summary, canonical acceptance mode, separate risk label, `riglock land` badge, and Scope Claims badge.
   2. **4 Verifiable KPIs**: `ledger_verified`, first-pass rate, recurrence rate, gate catch rate, and median check latency.
   3. **Failure Ratchet & Hotspots Top 5**: `failures.jsonl` `needs_gate: true` alerts and `riglock hotspots --json` Top 5.
   4. **Gate Health & Shadow Incubator**: Failure Pack modes (`shadow` / `enforce`), `events.jsonl` tail summary, and `ledger_verified` integrity badge.
-- **Silent Lifecycle Hook** (`src/hooks.ts`): non-blocking async `spawn` runner with bounded timeouts, coalesced overlapping triggers, and strict allowlisted environment scrubbing.
+- **Events**: `workspace.changed`, `workspace.created`, `agent.status.changed`.
+- **Commands**: `refresh`.
 
-## Permissions
+## Capabilities
 
-| Permission | Scope | Purpose |
-| --- | --- | --- |
-| `process:exec` | Read-only `riglock` CLI subcommands | Refresh envelope, KPIs, hotspots, packs, claims, and land queue |
-| `fs:read` | RigLock state dir (`events.jsonl`, `failures.jsonl`) | Bounded tail read for Cards 3 and 4 |
-| `ui:statusBar` | Single chip | Display live gate/acceptance state |
-| `ui:rightPanel` | 4 cards | Display structured RigLock telemetry |
-| `hooks:lifecycle` | Silent read-only refresh | Refresh on workspace/git/task lifecycle events |
+| Capability | Purpose |
+| --- | --- |
+| `storage:own` | Cache the last rendered view snapshot for instant panel open |
+| `workspace:read` | Discover workspace path and subscribe to `workspace.changed` / `workspace.created` |
+| `agent:read` | Subscribe to `agent.status.changed` to trigger read-only refresh on agent completion |
 
-No network requests, no credential access, no repo writes, and zero external npm runtime dependencies.
+No network requests, no credential access, no repo or ledger writes, and zero external npm runtime dependencies. On Windows, npm `.cmd` shims are resolved to their backing `riglock.js` and invoked with `node` and `shell: false` (never through `cmd.exe`).
 
-## Install & Development
-
-From the repository root (where `typescript` and `@types/node` are installed):
+## Validation & Development
 
 ```sh
-# Build plugin entry (outputs plugins/orca-riglock/dist/)
-npm --prefix plugins/orca-riglock run build
+# Validate and render-check with the installed Orca CLI
+orca plugin validate plugins/orca-riglock --json
+orca plugin check plugins/orca-riglock --json
 
-# Strict typecheck (src + tests)
+# Strict TypeScript typecheck & Node unit tests (from repo root)
 npx tsc -p plugins/orca-riglock/tsconfig.json --noEmit
 npx tsc -p plugins/orca-riglock/tsconfig.test.json --noEmit
-
-# Compile and run Node test suite
 npx tsc -p plugins/orca-riglock/tsconfig.test.json && node --test plugins/orca-riglock/dist/test-build/test/plugin.test.js
+
+# Python wrapper (manifest, read-only check parity, Unicode/PED_TASK_STATE_ROOT parity, Orca validate/check, npm pack hygiene)
+python -B -m unittest tests/test_orca_riglock_plugin.py -v
 ```
-
-To install into Orca locally, point Orca at `plugins/orca-riglock/` after running `build` (ensure `riglock` is available on `PATH` or configured via `cliCommand`).
-
-Note: `riglock check` accepts `--format json` (canonical `riglock-envelope-v1`); `stats`, `hotspots`, `pack list`, `claim list`, and `land list` accept `--json`.

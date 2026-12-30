@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { describe, it } from "node:test";
 import {
   CMD_OPEN_PANEL,
@@ -20,6 +20,7 @@ import {
   readCheckTails,
   renderStatusChip,
   resolveChecksDir,
+  resolveCliInvocation,
   type CommandExecResult,
   type CommandExecutor,
   type LifecycleEventName,
@@ -143,8 +144,127 @@ describe("riglock-envelope-v1 parser", () => {
   });
 });
 
+describe("exit code enforcement", () => {
+  it("fails closed when a real subprocess exits 7 after emitting a pass envelope and verified stats", async () => {
+    const passJson = JSON.stringify(makeEnvelope({ status: "pass" }));
+    const statsJson = JSON.stringify(
+      JSON.stringify({
+        window: "7d",
+        ledger_verified: true,
+        first_pass_rate: 1.0,
+        recurrence_rate: 0.0,
+        gate_catch_rate: 0.1,
+        median_check_ms: 50,
+      }),
+    );
+    const script =
+      `const cmd = process.argv[1];` +
+      `if (cmd === "check") process.stdout.write(${passJson});` +
+      `else if (cmd === "stats") process.stdout.write(${statsJson});` +
+      `else process.stdout.write("{}");` +
+      `process.exit(7);`;
+    const hook = new SilentRefreshHook({
+      repoPath: tmpdir(),
+      checksDir: join(tmpdir(), "nonexistent-exit7-dir"),
+      cliCommand: process.execPath,
+      cliPrefixArgs: ["-e", script],
+      timeoutMs: 5000,
+    });
+    const { snapshot, chip, cards } = await hook.refresh();
+    assert.equal(chip.status, "UNMEASURED");
+    assert.equal(snapshot.check.ok, false);
+    assert.equal(snapshot.check.failClosed, true);
+    assert.match(snapshot.check.error ?? "", /exited 7/);
+    assert.equal(snapshot.stats.ok, false);
+    assert.equal(snapshot.stats.ledgerVerified, null);
+    assert.equal(cards[1].integrityBadge.value, "UNMEASURED");
+    assert.equal(snapshot.hotspots.ok, false);
+    assert.equal(snapshot.packs.ok, false);
+    assert.equal(snapshot.claims.ok, false);
+    assert.equal(snapshot.land.ok, false);
+  });
+
+  it("rejects mismatched exit codes and signal termination while preserving canonical failures", async () => {
+    const mismatches: Array<[string, number | null]> = [
+      ["pass", 2],
+      ["fail", 0],
+      ["blocked", 7],
+      ["audit_required", 0],
+      ["pass", null],
+    ];
+    for (const [status, exitCode] of mismatches) {
+      const client = new RigLockCliClient({
+        exec: async () => ({
+          stdout: makeEnvelope({ status }),
+          stderr: "",
+          exitCode,
+          timedOut: false,
+          spawnError: null,
+        }),
+      });
+      const res = await client.check(tmpdir());
+      assert.equal(res.ok, false, `expected mismatch failure for ${status}/${String(exitCode)}`);
+      assert.equal(res.displayStatus, "UNMEASURED");
+      assert.equal(res.failClosed, true);
+    }
+
+    const validCanonical: Array<[string, number, string]> = [
+      ["pass", 0, "PASS"],
+      ["fail", 2, "FAIL"],
+      ["blocked", 2, "BLOCKED"],
+      ["audit_required", 3, "AUDIT_REQUIRED"],
+      ["error", 1, "UNMEASURED"],
+    ];
+    for (const [status, exitCode, expected] of validCanonical) {
+      const client = new RigLockCliClient({
+        exec: async () => makeOkResult(makeEnvelope({ status }), exitCode),
+      });
+      const res = await client.check(tmpdir());
+      assert.equal(res.ok, true);
+      assert.equal(res.displayStatus, expected);
+    }
+  });
+});
+
+describe("Windows CLI shim resolution", () => {
+  it("resolves riglock.cmd to node + riglock.js without a shell and fails closed without a backing script", async () => {
+    const root = await mkdtemp(join(tmpdir(), "orca-riglock-shim-"));
+    try {
+      const binDir = join(root, "node_modules", ".bin");
+      const jsPath = join(root, "node_modules", "@wilson1030", "riglock", "bin", "riglock.js");
+      await mkdir(binDir, { recursive: true });
+      await mkdir(join(root, "node_modules", "@wilson1030", "riglock", "bin"), { recursive: true });
+      await writeFile(jsPath, "// stub\n", "utf8");
+      const cmdPath = join(binDir, "riglock.cmd");
+      await writeFile(cmdPath, `@"%dp0%\\..\\@wilson1030\\riglock\\bin\\riglock.js" %*\r\n`, "utf8");
+
+      const direct = resolveCliInvocation(cmdPath, [], {}, "win32");
+      assert.equal(direct.command, process.execPath);
+      assert.deepEqual(direct.prefixArgs, [jsPath]);
+      assert.equal(direct.error, null);
+
+      const fromPath = resolveCliInvocation("riglock", [], { PATH: binDir }, "win32");
+      assert.equal(fromPath.command, process.execPath);
+      assert.deepEqual(fromPath.prefixArgs, [jsPath]);
+
+      const orphanDir = await mkdtemp(join(tmpdir(), "orca-riglock-orphan-"));
+      try {
+        const orphanCmd = join(orphanDir, "riglock.cmd");
+        await writeFile(orphanCmd, "@echo boom\r\n", "utf8");
+        const orphan = resolveCliInvocation(orphanCmd, [], { Path: orphanDir + delimiter }, "win32");
+        assert.equal(orphan.command, null);
+        assert.match(orphan.error ?? "", /without a shell/);
+      } finally {
+        await rm(orphanDir, { recursive: true, force: true });
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("stateReader and environment scrubbing", () => {
-  it("strips secret env vars while retaining safe keys and HMAC key file path", () => {
+  it("strips secret env vars while retaining safe keys, HMAC key file path, and PED_TASK_STATE_ROOT", () => {
     const env = buildScrubbedEnv({
       PATH: "/usr/bin",
       HOME: "/home/dev",
@@ -156,10 +276,12 @@ describe("stateReader and environment scrubbing", () => {
       GIT_CONFIG_COUNT: "1",
       RIGLOCK_HMAC_KEY_FILE: "/safe/key.bin",
       RIGLOCK_TASK_STATE_ROOT: "/safe/state",
+      PED_TASK_STATE_ROOT: "/legacy/state",
     });
     assert.equal(env.PATH, "/usr/bin");
     assert.equal(env.RIGLOCK_HMAC_KEY_FILE, "/safe/key.bin");
     assert.equal(env.RIGLOCK_TASK_STATE_ROOT, "/safe/state");
+    assert.equal(env.PED_TASK_STATE_ROOT, "/legacy/state");
     assert.equal(env.PYTHONUTF8, "1");
     assert.equal(env.GITHUB_TOKEN, undefined);
     assert.equal(env.GH_TOKEN, undefined);
@@ -169,12 +291,13 @@ describe("stateReader and environment scrubbing", () => {
     assert.equal(env.GIT_CONFIG_COUNT, undefined);
   });
 
-  it("computes deterministic checks dir under RIGLOCK_TASK_STATE_ROOT", () => {
-    const dir = resolveChecksDir("/tmp/demo-repo", {
-      RIGLOCK_TASK_STATE_ROOT: "/tmp/riglock-state",
+  it("preserves Unicode alphanumerics in checks dir and supports legacy PED_TASK_STATE_ROOT", () => {
+    const dir = resolveChecksDir("/tmp/café", {
+      PED_TASK_STATE_ROOT: "/tmp/legacy-state",
     });
     assert.ok(dir.endsWith("checks"));
-    assert.ok(dir.includes("demo-repo-"));
+    assert.ok(dir.includes("café-"), `expected Unicode repo name in ${dir}`);
+    assert.ok(dir.includes("legacy-state"));
   });
 
   it("reads events.jsonl and failures.jsonl tails safely with truncation and malformed lines", async () => {
@@ -277,6 +400,29 @@ describe("statusChip and 4 right-panel cards", () => {
     assert.equal(unmeasured.status, "UNMEASURED");
     assert.equal(unmeasured.tone, "muted");
     assert.match(unmeasured.tooltip, /Malformed/);
+  });
+
+  it("never derives acceptance mode from data.risk alone", async () => {
+    for (const risk of ["standard", "high"]) {
+      const { exec } = makeMockExecutor({
+        check: makeOkResult(makeEnvelope({ status: "pass", data: { risk } }), 0),
+        stats: makeOkResult(JSON.stringify({ ledger_verified: true })),
+        hotspots: makeOkResult(
+          JSON.stringify({ schema: HOTSPOTS_SCHEMA, commits_analyzed: 0, hotspots: [] }),
+        ),
+        "pack list": makeOkResult(JSON.stringify({ packs: [] })),
+        "claim list": makeOkResult(JSON.stringify({ claims: [] })),
+        "land list": makeOkResult(JSON.stringify({ entries: [] })),
+      });
+      const hook = new SilentRefreshHook({
+        repoPath: tmpdir(),
+        checksDir: join(tmpdir(), "nonexistent-risk-dir"),
+        exec,
+      });
+      const { cards } = await hook.refresh();
+      assert.equal(cards[0].acceptance.mode, "unmeasured");
+      assert.equal(cards[0].acceptance.risk, risk);
+    }
   });
 
   it("renders all 4 cards with KPIs, Top 5 hotspots cap, needs_gate alerts, and pack modes", async () => {
@@ -422,7 +568,16 @@ describe("statusChip and 4 right-panel cards", () => {
 
       const checkCall = calls.find((c) => c.args[0] === "check");
       assert.ok(checkCall);
-      assert.deepEqual(checkCall.args, ["check", "--repo", dir, "--format", "json"]);
+      assert.deepEqual(checkCall.args, [
+        "check",
+        "--repo",
+        dir,
+        "--spine",
+        "python",
+        "--read-only",
+        "--format",
+        "json",
+      ]);
 
       assert.equal(chip.status, "AUDIT_REQUIRED");
       assert.equal(cards.length, 4);

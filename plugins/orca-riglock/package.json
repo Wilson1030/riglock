@@ -18,8 +18,10 @@
     }
   },
   "files": [
-    "plugin.json",
-    "dist/",
+    "orca-plugin.json",
+    "src/",
+    "!src/*.test.*",
+    "!src/*.check.*",
     "README.md"
   ],
   "scripts": {

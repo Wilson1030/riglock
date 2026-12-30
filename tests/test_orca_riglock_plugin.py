@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import shutil
 import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
@@ -24,70 +25,195 @@ def _load_json(path: Path) -> dict[str, Any]:
     return raw
 
 
+def _run_build(env: dict[str, str]) -> None:
+    node = shutil.which("node")
+    assert node is not None
+    proc = subprocess.run(
+        [node, str(TSC_JS), "-p", str(PLUGIN_DIR / "tsconfig.json")],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
+        env=env,
+    )
+    if proc.returncode != 0:
+        raise AssertionError(f"tsc build failed:\n{proc.stdout}\n{proc.stderr}")
+
+
 class OrcaRigLockPluginTests(unittest.TestCase):
     def test_manifest_and_thin_shell_contract(self) -> None:
-        plugin_json = _load_json(PLUGIN_DIR / "plugin.json")
+        manifest_path = PLUGIN_DIR / "orca-plugin.json"
+        self.assertTrue(manifest_path.is_file(), "orca-plugin.json must exist")
+        self.assertFalse((PLUGIN_DIR / "plugin.json").exists(), "legacy plugin.json must be removed")
+
+        manifest = _load_json(manifest_path)
         pkg_json = _load_json(PLUGIN_DIR / "package.json")
 
-        self.assertEqual(plugin_json["id"], "orca-riglock")
-        self.assertEqual(plugin_json["architecture"]["thinShell"], True)
-        self.assertEqual(plugin_json["architecture"]["duplicatedBusinessLogic"], False)
-        self.assertEqual(plugin_json["architecture"]["envelopeSchema"], "riglock-envelope-v1")
+        self.assertEqual(manifest["manifestVersion"], 2)
+        self.assertEqual(manifest["id"], "orca-riglock")
+        self.assertEqual(manifest["execution"], "trusted-worker")
+        self.assertEqual(manifest["main"], "src/worker.ts")
 
-        # Zero external npm runtime dependencies.
         self.assertEqual(pkg_json.get("dependencies", {}), {})
         self.assertEqual(pkg_json.get("devDependencies", {}), {})
 
-        # Exactly 1 status-bar chip and 4 right-panel cards.
-        contributes = plugin_json["contributes"]
-        self.assertEqual(len(contributes["statusBar"]), 1)
-        cards = contributes["rightPanelCards"]
-        self.assertEqual(len(cards), 4)
-        self.assertEqual(
-            [c["id"] for c in cards],
-            ["gate-acceptance", "kpis", "ratchet-hotspots", "gate-health"],
-        )
+        contributes = manifest["contributes"]
+        self.assertEqual(len(contributes["statusBarItems"]), 1)
+        self.assertEqual(len(contributes["panels"]), 1)
+        self.assertEqual(contributes["panels"][0]["ui"], "components")
 
-    def test_state_dir_hash_matches_python_kernel(self) -> None:
+        orca = shutil.which("orca")
+        if orca:
+            env = os.environ.copy()
+            env["NO_COLOR"] = "1"
+            for subcmd in ("validate", "check"):
+                proc = subprocess.run(
+                    [orca, "plugin", subcmd, str(PLUGIN_DIR), "--json"],
+                    cwd=str(REPO_ROOT),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=60,
+                    check=False,
+                    env=env,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"orca plugin {subcmd} failed:\n{proc.stdout}\n{proc.stderr}",
+                )
+                payload = json.loads(proc.stdout)
+                self.assertTrue(payload.get("ok"))
+                self.assertTrue(payload["result"]["valid"])
+                self.assertEqual(payload["result"]["errors"], [])
+                if subcmd == "check":
+                    self.assertEqual(payload["result"]["panels"][0]["issues"], [])
+                    self.assertEqual(payload["result"]["panels"][0]["warnings"], [])
+
+    def test_state_dir_unicode_and_legacy_env_parity(self) -> None:
         node = shutil.which("node")
         if not node or not TSC_JS.is_file():
             self.skipTest("node or local TypeScript compiler unavailable")
-        repo = (REPO_ROOT / "plugins" / "orca-riglock").resolve()
-        py_checks_dir = _check_root(repo)
-        digest = hashlib.sha256(str(repo).encode("utf-8")).hexdigest()[:10]
-        self.assertIn(digest, py_checks_dir.parent.name)
-        env = os.environ.copy()
-        env["NO_COLOR"] = "1"
-        env["RIGLOCK_TASK_STATE_ROOT"] = str(py_checks_dir.parent.parent)
-        js = (
-            "import { resolveChecksDir } from './dist/stateReader.js';"
-            f"console.log(resolveChecksDir({json.dumps(str(repo))}));"
-        )
-        build = subprocess.run(
-            [node, str(TSC_JS), "-p", str(PLUGIN_DIR / "tsconfig.json")],
-            cwd=str(REPO_ROOT),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=60,
-            check=False,
-            env=env,
-        )
-        self.assertEqual(build.returncode, 0, f"tsc build failed:\n{build.stdout}\n{build.stderr}")
-        proc = subprocess.run(
-            [node, "--input-type=module", "-e", js],
-            cwd=str(PLUGIN_DIR),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30,
-            check=False,
-            env=env,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(Path(proc.stdout.strip()).resolve(), py_checks_dir.resolve())
+        with tempfile.TemporaryDirectory() as tmp:
+            unicode_repo = Path(tmp) / "café"
+            unicode_repo.mkdir()
+            legacy_root = Path(tmp) / "legacy-state"
+            env = os.environ.copy()
+            env["NO_COLOR"] = "1"
+            env.pop("RIGLOCK_TASK_STATE_ROOT", None)
+            env["PED_TASK_STATE_ROOT"] = str(legacy_root)
+
+            _run_build(env)
+
+            prev = os.environ.pop("RIGLOCK_TASK_STATE_ROOT", None)
+            prev_legacy = os.environ.get("PED_TASK_STATE_ROOT")
+            os.environ["PED_TASK_STATE_ROOT"] = str(legacy_root)
+            try:
+                py_checks_dir = _check_root(unicode_repo)
+            finally:
+                if prev is not None:
+                    os.environ["RIGLOCK_TASK_STATE_ROOT"] = prev
+                if prev_legacy is None:
+                    os.environ.pop("PED_TASK_STATE_ROOT", None)
+                else:
+                    os.environ["PED_TASK_STATE_ROOT"] = prev_legacy
+
+            js = (
+                "import { resolveChecksDir, buildScrubbedEnv } from './dist/stateReader.js';"
+                f"const env = buildScrubbedEnv(process.env);"
+                f"console.log(JSON.stringify({{ dir: resolveChecksDir({json.dumps(str(unicode_repo))}, env), legacy: env.PED_TASK_STATE_ROOT }}));"
+            )
+            proc = subprocess.run(
+                [node, "--input-type=module", "-e", js],
+                cwd=str(PLUGIN_DIR),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                check=False,
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            out = json.loads(proc.stdout.strip())
+            self.assertEqual(out["legacy"], str(legacy_root))
+            self.assertEqual(Path(out["dir"]).resolve(), py_checks_dir.resolve())
+
+    def test_read_only_refresh_does_not_write_ledger_or_state_db(self) -> None:
+        node = shutil.which("node")
+        if not node or not TSC_JS.is_file():
+            self.skipTest("node or local TypeScript compiler unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "staged-repo"
+            state_root = Path(tmp) / "state-root"
+            repo.mkdir()
+            state_root.mkdir()
+            subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+            sample = repo / "hello.txt"
+            sample.write_text("hello\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "hello.txt"], check=True)
+
+            env = os.environ.copy()
+            env["NO_COLOR"] = "1"
+            env["RIGLOCK_TASK_STATE_ROOT"] = str(state_root)
+            env["PYTHONPATH"] = str(REPO_ROOT)
+            _run_build(env)
+
+            bad_combo = subprocess.run(
+                [sys.executable, "-B", "-m", "riglock", "check", "--repo", str(repo), "--read-only", "--fix"],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+            self.assertEqual(bad_combo.returncode, 2)
+
+            bad_spine = subprocess.run(
+                [sys.executable, "-B", "-m", "riglock", "check", "--repo", str(repo), "--spine", "bitelock", "--read-only"],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+            self.assertEqual(bad_spine.returncode, 2)
+
+            js = (
+                "import { SilentRefreshHook } from './dist/index.js';"
+                f"const hook = new SilentRefreshHook({{"
+                f"  repoPath: {json.dumps(str(repo))},"
+                f"  cliCommand: {json.dumps(sys.executable)},"
+                f"  cliPrefixArgs: ['-B', '-m', 'riglock'],"
+                f"  timeoutMs: 15000,"
+                f"}});"
+                "const res = await hook.refresh();"
+                "console.log(JSON.stringify({ status: res.chip.status, error: res.snapshot.check.error, claimsOk: res.snapshot.claims.ok, landOk: res.snapshot.land.ok }));"
+            )
+            proc = subprocess.run(
+                [node, "--input-type=module", "-e", js],
+                cwd=str(PLUGIN_DIR),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                check=False,
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            out = json.loads(proc.stdout.strip())
+            self.assertEqual(out["status"], "PASS", out.get("error"))
+            self.assertTrue(out["claimsOk"])
+            self.assertTrue(out["landOk"])
+            self.assertEqual(list(state_root.rglob("*")), [])
+            self.assertFalse((repo / ".riglock" / "state.db").exists())
 
     def test_typescript_strict_typecheck_and_node_tests(self) -> None:
         node = shutil.which("node")
@@ -149,6 +275,26 @@ class OrcaRigLockPluginTests(unittest.TestCase):
             0,
             f"node --test failed:\n{test_proc.stdout}\n{test_proc.stderr}",
         )
+
+        npm = shutil.which("npm")
+        if npm:
+            pack = subprocess.run(
+                [npm, "pack", "--dry-run", "--json"],
+                cwd=str(PLUGIN_DIR),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+                check=False,
+                env=env,
+            )
+            self.assertEqual(pack.returncode, 0, pack.stderr)
+            files = [entry["path"] for entry in json.loads(pack.stdout)[0]["files"]]
+            self.assertFalse(
+                any("test-build" in p or ".check." in p or ".test." in p for p in files),
+                f"test artifacts leaked into npm pack: {files}",
+            )
 
 
 if __name__ == "__main__":

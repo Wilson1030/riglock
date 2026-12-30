@@ -265,10 +265,20 @@ def list_claims(
     now: float | None = None,
     db_path: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """List repo scope claims sorted by claim_id."""
+    """List repo scope claims sorted by claim_id without creating state.db."""
     repo_path = Path(repo).expanduser().resolve()
-    store = StateStore(db_path if db_path is not None else _db_path(repo_path))
-    return _list_claims_from_store(store, include_expired=include_expired, now=now)
+    target = db_path if db_path is not None else _db_path(repo_path)
+    if not target.is_file():
+        return []
+    ts = time.time() if now is None else float(now)
+    conn = sqlite3.connect(f"{target.as_uri()}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        return _read_active_rows(conn, ts=ts, include_expired=include_expired)
+    except sqlite3.OperationalError:
+        return []
+    finally:
+        conn.close()
 
 
 def acquire_claim(

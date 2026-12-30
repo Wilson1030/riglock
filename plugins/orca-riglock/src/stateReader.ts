@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { open, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type {
   EventLogEntry,
   EventsTailSnapshot,
@@ -54,6 +55,7 @@ const SAFE_ENV_KEYS = new Set([
   "RIGLOCK_HOME",
   "RIGLOCK_WORKTREE_ROOT",
   "RIGLOCK_TASK_STATE_ROOT",
+  "PED_TASK_STATE_ROOT",
   "RIGLOCK_HMAC_KEY_FILE",
   "PED_HMAC_KEY_FILE",
   "RIGLOCK_NO_UPDATE_CHECK",
@@ -135,21 +137,40 @@ export function buildScrubbedEnv(source: NodeJS.ProcessEnv = process.env): NodeJ
   return env;
 }
 
+function resolveCanonicalPath(target: string): string {
+  const initial = resolve(target);
+  const missing: string[] = [];
+  let current = initial;
+  while (true) {
+    try {
+      const real = realpathSync(current);
+      return missing.length > 0 ? join(real, ...missing.reverse()) : real;
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) {
+        return initial;
+      }
+      missing.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
 export function resolveStateRoot(env: NodeJS.ProcessEnv = process.env): string {
   const explicit = env.RIGLOCK_TASK_STATE_ROOT || env.PED_TASK_STATE_ROOT;
   if (explicit && explicit.trim().length > 0) {
-    return resolve(explicit.trim());
+    return resolveCanonicalPath(explicit.trim());
   }
-  return resolve(join(homedir(), ".riglock_tasks"));
+  return resolveCanonicalPath(join(homedir(), ".riglock_tasks"));
 }
 
 export function resolveChecksDir(
   repoPath: string,
   env: NodeJS.ProcessEnv = process.env,
 ): string {
-  const resolved = resolve(repoPath);
+  const resolved = resolveCanonicalPath(repoPath);
   const digest = createHash("sha256").update(resolved, "utf8").digest("hex").slice(0, 10);
-  const baseName = basename(resolved).replace(/[^a-zA-Z0-9._-]/g, "_") || "repo";
+  const baseName = basename(resolved).replace(/[^\p{L}\p{N}._-]/gu, "_") || "repo";
   return join(resolveStateRoot(env), `${baseName}-${digest}`, "checks");
 }
 
