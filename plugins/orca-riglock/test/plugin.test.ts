@@ -633,6 +633,28 @@ describe("silent lifecycle hook and plugin activation", () => {
     assert.match(res.error ?? "", /timed out/);
   });
 
+  it("terminates descendant holding stdio open and settles within bounded cleanup", async () => {
+    const parentScript = [
+      "const { spawn } = require('node:child_process');",
+      "const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 2500)'], { stdio: 'inherit' });",
+      "process.stdout.write(String(child.pid) + '\\n');",
+      "setTimeout(() => {}, 2500);",
+    ].join(" ");
+    const started = Date.now();
+    const client = new RigLockCliClient({
+      cliCommand: process.execPath,
+      cliPrefixArgs: ["-e", parentScript],
+      timeoutMs: 120,
+    });
+    const res = await client.check(tmpdir());
+    const elapsedMs = Date.now() - started;
+    assert.equal(res.ok, false);
+    assert.equal(res.displayStatus, "UNMEASURED");
+    assert.equal(res.failClosed, true);
+    assert.match(res.error ?? "", /timed out/);
+    assert.ok(elapsedMs < 1500, `expected bounded timeout cleanup, got ${elapsedMs}ms`);
+  });
+
   it("coalesces overlapping refreshes and wires activate/deactivate commands", async () => {
     let checkCalls = 0;
     const exec: CommandExecutor = async (_cmd, args) => {

@@ -3403,7 +3403,7 @@ def cmd_pre_commit_check(a: argparse.Namespace) -> int:
     blobs = _snapshot_blobs(repo, raw, cached_diff)
     staged_files = sorted(blobs)
     policy = {} if hasattr(a, "snapshot") else _staged_policy(repo)
-    change = tree_index.fingerprint(repo, raw.encode(), policy, read_only=read_only)
+    change = tree_index._fingerprint(repo, raw.encode(), policy, read_only=read_only)
 
     if hasattr(a, "snapshot"):
         _staged_loader = {staged_files[0]: str(a.source)}.__getitem__

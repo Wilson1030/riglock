@@ -957,6 +957,32 @@ def _handle_stage3_command(args: argparse.Namespace) -> int:  # // CHANGED
     return 1
 
 
+def _handle_check_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    from riglock.harnesses import spine_adapter
+
+    repo_root = Path(args.repo).resolve()
+    if args.read_only and args.fix:
+        parser.error("--read-only cannot be combined with --fix")
+    if args.read_only and args.spine == "bitelock":
+        parser.error("--read-only requires the Python staged guard")
+    options = ["--repo", str(repo_root), "--format", args.format]
+    if args.read_only:
+        options.append("--read-only")
+    if args.fix:
+        if args.spine == "bitelock":
+            parser.error("--fix requires the Python staged guard")
+        options.append("--fix")
+        if args.dry_run:
+            options.append("--dry-run")
+    effective_spine = "python" if args.read_only else args.spine
+    res = spine_adapter.run_with_spine(effective_spine, "pre-commit-check", options, repo_root)
+    if res.get("stdout"):
+        sys.stdout.write(res["stdout"])
+    if res.get("stderr"):
+        sys.stderr.write(res["stderr"])
+    return int(res.get("exit_code", 1))
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     from riglock.stdio import configure_utf8_stdio
 
@@ -1289,29 +1315,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
     if args.command in ("pre-commit", "check"):
-        from riglock.harnesses import spine_adapter
-
-        repo_root = Path(args.repo).resolve()
-        if args.read_only and args.fix:
-            parser.error("--read-only cannot be combined with --fix")
-        if args.read_only and args.spine == "bitelock":
-            parser.error("--read-only requires the Python staged guard")
-        options = ["--repo", str(repo_root), "--format", args.format]
-        if args.read_only:
-            options.append("--read-only")
-        if args.fix:
-            if args.spine == "bitelock":
-                parser.error("--fix requires the Python staged guard")
-            options.append("--fix")
-            if args.dry_run:
-                options.append("--dry-run")
-        effective_spine = "python" if args.read_only else args.spine
-        res = spine_adapter.run_with_spine(effective_spine, "pre-commit-check", options, repo_root)
-        if res.get("stdout"):
-            sys.stdout.write(res["stdout"])
-        if res.get("stderr"):
-            sys.stderr.write(res["stderr"])
-        return int(res.get("exit_code", 1))
+        return _handle_check_command(parser, args)
 
     if args.command == "defaults":
         from riglock.wizard import resolve_wizard_defaults

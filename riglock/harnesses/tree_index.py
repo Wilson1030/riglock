@@ -24,7 +24,7 @@ def parse(source: str, filename: str) -> ast.Module:
     return ast.parse(source, filename=filename)
 
 
-def fingerprint(repo: Path, raw: bytes, policy: dict[str, Any], *, read_only: bool = False) -> str:
+def _fingerprint(repo: Path, raw: bytes, policy: dict[str, Any], *, read_only: bool = False) -> str:
     cache = _check_root(repo) / ".riglock"
     path = cache / "tree_index.json"
     version = json.dumps([__version__, sys.version, policy, pack_state_digest(repo)], sort_keys=True)
@@ -49,6 +49,10 @@ def fingerprint(repo: Path, raw: bytes, policy: dict[str, Any], *, read_only: bo
             json.dumps(dict(version=version, root=root, leaves=leaves), sort_keys=True), encoding="utf8", newline="\n"
         )
     return root
+
+
+def fingerprint(repo: Path, raw: bytes, policy: dict[str, Any]) -> str:
+    return _fingerprint(repo, raw, policy, read_only=False)
 
 
 def receipt(raw: bytes) -> str:

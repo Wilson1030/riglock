@@ -28,6 +28,7 @@ import {
 
 export const DEFAULT_TIMEOUT_MS = 5000;
 export const DEFAULT_MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
+const TIMEOUT_CLEANUP_GRACE_MS = 150;
 
 export interface CliClientOptions {
   readonly cliCommand?: string;
@@ -36,6 +37,31 @@ export interface CliClientOptions {
   readonly maxOutputBytes?: number;
   readonly env?: NodeJS.ProcessEnv;
   readonly exec?: CommandExecutor;
+}
+
+function terminateProcessTree(pid: number | undefined): void {
+  if (pid === undefined || pid <= 0) {
+    return;
+  }
+  if (process.platform === "win32") {
+    try {
+      const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+        stdio: "ignore",
+        shell: false,
+        windowsHide: true,
+      });
+      killer.on("error", () => undefined);
+      killer.unref();
+    } catch {
+      // Ignore concurrent process exit.
+    }
+    return;
+  }
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    // Process group may already have exited or not exist.
+  }
 }
 
 export const defaultCommandExecutor: CommandExecutor = (
@@ -50,6 +76,7 @@ export const defaultCommandExecutor: CommandExecutor = (
     let errBytes = 0;
     let settled = false;
     let timedOut = false;
+    let cleanupTimer: ReturnType<typeof setTimeout> | undefined;
 
     const finish = (result: CommandExecResult): void => {
       if (settled) {
@@ -58,6 +85,9 @@ export const defaultCommandExecutor: CommandExecutor = (
       settled = true;
       if (timer !== undefined) {
         clearTimeout(timer);
+      }
+      if (cleanupTimer !== undefined) {
+        clearTimeout(cleanupTimer);
       }
       if (options.signal) {
         options.signal.removeEventListener("abort", onAbort);
@@ -71,9 +101,14 @@ export const defaultCommandExecutor: CommandExecutor = (
       stdio: ["ignore", "pipe", "pipe"],
       shell: false,
       windowsHide: true,
+      detached: process.platform !== "win32",
     });
 
     const killChild = (): void => {
+      if (settled || cleanupTimer !== undefined) {
+        return;
+      }
+      terminateProcessTree(child.pid);
       if (!child.killed) {
         try {
           child.kill("SIGKILL");
@@ -81,6 +116,19 @@ export const defaultCommandExecutor: CommandExecutor = (
           // Process may have exited concurrently.
         }
       }
+      cleanupTimer = setTimeout(() => {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        child.unref();
+        finish({
+          stdout,
+          stderr,
+          exitCode: null,
+          timedOut: true,
+          spawnError: null,
+        });
+      }, TIMEOUT_CLEANUP_GRACE_MS);
+      cleanupTimer.unref();
     };
 
     const onAbort = (): void => {

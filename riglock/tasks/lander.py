@@ -509,6 +509,8 @@ def _publish(repo: Path, scratch: Path, store: StateStore, check: dict[str, Any]
     if not _finalize_entry(store, check["entry_id"], "in_progress", landed, ts=ts):
         raise LandError("QUEUE_CHANGED", "Queue ownership lost before publication.")
     # // CHANGED Hold the shared claim writer lock from final validation through ref CAS.
+    if check_claims and check["changed_paths"]:
+        claims_mod._ensure_table(store)
     with closing(store._connect()) as conn:
         if check_claims and check["changed_paths"]:
             conflicts = _publication_conflicts(conn, repo, check["changed_paths"], item, semantic, now)
