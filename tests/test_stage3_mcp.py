@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Any
 
 from riglock.tasks.mcp_server import (
-    REQUEST_CANCELLED_CODE,
     SUPPORTED_PROTOCOL_VERSIONS,
     RigLockMCPServer,
 )
@@ -84,15 +83,22 @@ class TestAsyncMCPServer(unittest.TestCase):
             progress_events: list[dict[str, Any]] = []
             server = RigLockMCPServer(tmp, progress_sink=progress_events.append)
 
-            # Cancel request id 99 before it executes.
+            # Unused cancel requestId must NOT poison a later request with the same id.
             self.assertIsNone(
                 server.handle_request(
                     {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 99}}
                 )
             )
-            cancelled_resp = server.handle_request({"jsonrpc": "2.0", "id": 99, "method": "tools/list"})
-            assert cancelled_resp is not None
-            self.assertEqual(cancelled_resp["error"]["code"], REQUEST_CANCELLED_CODE)
+            ok_resp = server.handle_request({"jsonrpc": "2.0", "id": 99, "method": "tools/list"})
+            assert ok_resp is not None
+            self.assertIn("result", ok_resp)
+
+            # Malformed unhashable requestId must be safely ignored.
+            self.assertIsNone(
+                server.handle_request(
+                    {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": []}}
+                )
+            )
 
             # Progress notifications emitted around tools/call when _meta.progressToken is set.
             call_resp = server.handle_request(

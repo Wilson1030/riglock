@@ -1,21 +1,25 @@
-"""Repo/Issue-level Scope Claim registry with symbol-graph semantic conflict detection.
+"""Repo/Issue-level Scope Claim registry with transitive symbol-graph conflict detection.
 
 Humans and agents declare ``(owner, issue_or_pr, paths, ttl_sec)`` before editing.
-Claims are persisted atomically in ``.riglock/state.db`` (SQLite WAL) and exported
-deterministically to ``.riglock/claims.json`` for repository visibility.
-Overlaps (glob/prefix or shared ``symbol_graph`` impact closure) fail closed.
+Claims are persisted atomically in the shared repository's ``.riglock/state.db``
+(resolved via ``--git-common-dir`` so sibling linked worktrees share one registry)
+and exported deterministically to ``.riglock/claims.json``.
+Overlaps (glob/prefix or transitive ``symbol_graph`` impact closure) fail closed.
 """
 
 from __future__ import annotations
 
 import json
 import secrets
+import sqlite3
+import subprocess
 import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from riglock.harnesses.symbol_graph import testmap
+from riglock.policy.env import scrubbed_env
 from riglock.policy.risk import glob_match, normalize_posix_path, paths_overlap
 from riglock.storage.store import StateStore
 
@@ -34,12 +38,37 @@ class ClaimError(RuntimeError):
         self.extra = extra
 
 
+def _shared_repo_root(repo: Path) -> Path:
+    """Resolve the shared repository root across linked git worktrees."""
+    resolved = repo.expanduser().resolve()
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(resolved), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15.0,
+            check=False,
+            env=scrubbed_env(),
+        )
+    except OSError:
+        return resolved
+    if proc.returncode == 0 and proc.stdout.strip():
+        common_dir = Path(proc.stdout.strip()).resolve()
+        if common_dir.name == ".git":
+            return common_dir.parent
+        return common_dir
+    return resolved
+
+
 def _db_path(repo: Path) -> Path:
-    return repo / ".riglock" / "state.db"
+    return _shared_repo_root(repo) / ".riglock" / "state.db"
 
 
 def _export_path(repo: Path) -> Path:
-    return repo / CLAIMS_EXPORT_REL
+    return _shared_repo_root(repo) / CLAIMS_EXPORT_REL
 
 
 def _ensure_table(store: StateStore) -> None:
@@ -74,30 +103,34 @@ def _compute_impact_modules(
     target_paths: Sequence[str],
     graph: dict[str, Any] | None = None,
 ) -> set[str]:
-    """Compute direct and reverse-dependent Python modules impacted by *target_paths*."""
+    """Compute transitive reverse-dependent Python modules impacted by *target_paths*."""
     sym_graph = graph if graph is not None else testmap(repo)
     if not sym_graph:
         return set()
 
-    matched_files: set[str] = set()
+    impacted_files: set[str] = set()
     for rel in sorted(sym_graph.keys()):
         if any(paths_overlap(rel, pat) or glob_match(rel, pat) for pat in target_paths):
-            matched_files.add(rel)
+            impacted_files.add(rel)
 
-    if not matched_files:
+    if not impacted_files:
         return set()
 
-    # Map file -> module prefix, then collect callers referencing matched symbols/modules.
-    owned_modules = {sym_graph[rel].owner for rel in matched_files}
-    impacted: set[str] = set(matched_files)
-    for rel, bindings in sym_graph.items():
-        if rel in matched_files:
-            continue
-        for _src, dst, _lineno in bindings.edges:
-            if any(dst == mod or dst.startswith(mod + ".") for mod in owned_modules):
-                impacted.add(rel)
-                break
-    return impacted
+    # Traverse reverse dependency edges to a fixed point (handles core <- mid <- leaf).
+    impacted_modules: set[str] = {sym_graph[rel].owner for rel in impacted_files}
+    changed = True
+    while changed:
+        changed = False
+        for rel, bindings in sym_graph.items():
+            if rel in impacted_files:
+                continue
+            for _src, dst, _lineno in bindings.edges:
+                if any(dst == mod or dst.startswith(mod + ".") for mod in impacted_modules):
+                    impacted_files.add(rel)
+                    impacted_modules.add(bindings.owner)
+                    changed = True
+                    break
+    return impacted_files
 
 
 def detect_claim_conflicts(
@@ -109,17 +142,19 @@ def detect_claim_conflicts(
     issue_or_pr: str = "",
     check_semantic: bool = True,
     now: float | None = None,
+    graph: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Detect active path (glob/prefix) and semantic (impact_closure) conflicts deterministically."""
+    """Detect active path (glob/prefix) and transitive semantic (impact_closure) conflicts."""
     repo_path = Path(repo).expanduser().resolve()
     ts = time.time() if now is None else float(now)
     norm_paths = _normalize_paths(paths)
     conflicts: list[dict[str, Any]] = []
 
-    sym_graph: dict[str, Any] | None = None
+    sym_graph: dict[str, Any] | None = graph
     target_impact: set[str] = set()
     if check_semantic and repo_path.is_dir():
-        sym_graph = testmap(repo_path)
+        if sym_graph is None:
+            sym_graph = testmap(repo_path)
         target_impact = _compute_impact_modules(repo_path, norm_paths, graph=sym_graph)
 
     for claim in existing_claims:
@@ -128,7 +163,6 @@ def detect_claim_conflicts(
         if float(claim.get("expires_at", 0.0)) <= ts:
             continue
         if owner and issue_or_pr and claim.get("owner") == owner and claim.get("issue_or_pr") == issue_or_pr:
-            # Same owner + same issue_or_pr may refresh/update its own claim.
             continue
         other_paths = [str(p) for p in claim.get("paths", [])]
         path_hits = sorted(
@@ -182,6 +216,17 @@ def _row_to_claim(row: Any) -> dict[str, Any]:
     }
 
 
+def _read_active_rows(conn: sqlite3.Connection, *, ts: float, include_expired: bool = False) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        f"SELECT claim_id, owner, issue_or_pr, paths_json, acquired_at, expires_at, status "
+        f"FROM {CLAIMS_TABLE} ORDER BY claim_id"
+    ).fetchall()
+    claims = [_row_to_claim(r) for r in rows]
+    if not include_expired:
+        claims = [c for c in claims if c["status"] == "active" and c["expires_at"] > ts]
+    return claims
+
+
 def _export_claims_json(repo: Path, store: StateStore, *, now: float) -> Path:
     claims = _list_claims_from_store(store, include_expired=False, now=now)
     payload = {
@@ -208,16 +253,9 @@ def _list_claims_from_store(
     ts = time.time() if now is None else float(now)
     conn = store._connect()
     try:
-        rows = conn.execute(
-            f"SELECT claim_id, owner, issue_or_pr, paths_json, acquired_at, expires_at, status "
-            f"FROM {CLAIMS_TABLE} ORDER BY claim_id"
-        ).fetchall()
+        return _read_active_rows(conn, ts=ts, include_expired=include_expired)
     finally:
         conn.close()
-    claims = [_row_to_claim(r) for r in rows]
-    if not include_expired:
-        claims = [c for c in claims if c["status"] == "active" and c["expires_at"] > ts]
-    return claims
 
 
 def list_claims(
@@ -245,7 +283,7 @@ def acquire_claim(
     db_path: Path | None = None,
     export: bool = True,
 ) -> dict[str, Any]:
-    """Acquire a repo/issue-level scope claim, failing closed on any conflict."""
+    """Atomically acquire a repo/issue-level scope claim inside one BEGIN IMMEDIATE transaction."""
     repo_path = Path(repo).expanduser().resolve()
     clean_owner = str(owner or "").strip()
     clean_issue = str(issue_or_pr or "").strip()
@@ -260,16 +298,50 @@ def acquire_claim(
     store = StateStore(db_path if db_path is not None else _db_path(repo_path))
     _ensure_table(store)
 
-    existing = _list_claims_from_store(store, include_expired=False, now=ts)
-    conflicts = detect_claim_conflicts(
-        repo_path,
-        norm_paths,
-        existing,
-        owner=clean_owner,
-        issue_or_pr=clean_issue,
-        check_semantic=check_semantic,
-        now=ts,
-    )
+    # Pre-build symbol graph outside the SQLite write lock to keep lock hold time tiny.
+    sym_graph = testmap(repo_path) if (check_semantic and repo_path.is_dir()) else None
+
+    claim_id = ""
+    expires_at = ts + ttl
+    conflicts: list[dict[str, Any]] = []
+
+    conn = store._connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        existing = _read_active_rows(conn, ts=ts, include_expired=False)
+        conflicts = detect_claim_conflicts(
+            repo_path,
+            norm_paths,
+            existing,
+            owner=clean_owner,
+            issue_or_pr=clean_issue,
+            check_semantic=check_semantic,
+            now=ts,
+            graph=sym_graph,
+        )
+        if conflicts:
+            conn.execute("ROLLBACK")
+        else:
+            existing_same = next(
+                (c for c in existing if c["owner"] == clean_owner and c["issue_or_pr"] == clean_issue),
+                None,
+            )
+            claim_id = str(existing_same["claim_id"]) if existing_same else f"claim-{secrets.token_hex(6)}"
+            conn.execute(f"DELETE FROM {CLAIMS_TABLE} WHERE expires_at <= ? OR status != 'active'", (ts,))
+            conn.execute(
+                f"INSERT OR REPLACE INTO {CLAIMS_TABLE} "
+                "(claim_id, owner, issue_or_pr, paths_json, acquired_at, expires_at, status) "
+                "VALUES (?, ?, ?, ?, ?, ?, 'active')",
+                (claim_id, clean_owner, clean_issue, json.dumps(norm_paths, separators=(",", ":")), ts, expires_at),
+            )
+            conn.execute("COMMIT")
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
     if conflicts:
         return {
             "status": "conflict",
@@ -279,33 +351,6 @@ def acquire_claim(
             "paths": norm_paths,
             "conflicts": conflicts,
         }
-
-    # Reuse claim_id if same owner + issue_or_pr already holds an active claim.
-    existing_same = next(
-        (c for c in existing if c["owner"] == clean_owner and c["issue_or_pr"] == clean_issue),
-        None,
-    )
-    claim_id = str(existing_same["claim_id"]) if existing_same else f"claim-{secrets.token_hex(6)}"
-    expires_at = ts + ttl
-
-    conn = store._connect()
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        # Purge expired rows lazily to keep table tidy.
-        conn.execute(f"DELETE FROM {CLAIMS_TABLE} WHERE expires_at <= ? OR status != 'active'", (ts,))
-        conn.execute(
-            f"INSERT OR REPLACE INTO {CLAIMS_TABLE} "
-            "(claim_id, owner, issue_or_pr, paths_json, acquired_at, expires_at, status) "
-            "VALUES (?, ?, ?, ?, ?, ?, 'active')",
-            (claim_id, clean_owner, clean_issue, json.dumps(norm_paths, separators=(",", ":")), ts, expires_at),
-        )
-        conn.execute("COMMIT")
-    except Exception:
-        if conn.in_transaction:
-            conn.execute("ROLLBACK")
-        raise
-    finally:
-        conn.close()
 
     exported = _export_claims_json(repo_path, store, now=ts).as_posix() if export else ""
     claim = {
@@ -333,11 +378,19 @@ def release_claim(
     db_path: Path | None = None,
     export: bool = True,
 ) -> dict[str, Any]:
-    """Release an active claim by claim_id (optionally enforcing owner match)."""
+    """Release an active claim by claim_id; requires a matching non-empty owner."""
     repo_path = Path(repo).expanduser().resolve()
     clean_id = str(claim_id or "").strip()
+    clean_owner = str(owner or "").strip()
     if not clean_id:
         raise ClaimError("INVALID_CLAIM_ID", "claim_id is required.")
+    if not clean_owner:
+        return {
+            "status": "forbidden",
+            "code": "OWNER_REQUIRED",
+            "claim_id": clean_id,
+            "released": False,
+        }
     ts = time.time() if now is None else float(now)
     store = StateStore(db_path if db_path is not None else _db_path(repo_path))
     _ensure_table(store)
@@ -352,7 +405,7 @@ def release_claim(
         if row is None:
             conn.execute("ROLLBACK")
             return {"status": "not_found", "claim_id": clean_id, "released": False}
-        if owner and str(row["owner"]) != owner:
+        if str(row["owner"]) != clean_owner:
             conn.execute("ROLLBACK")
             return {
                 "status": "forbidden",

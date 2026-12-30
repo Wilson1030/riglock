@@ -16,6 +16,7 @@ const PYTHON_FORWARD_COMMANDS = new Set([
   "audit-check",
   "benchmark",
   "bootstrap",
+  "bridge",
   "check",
   "ci-verify",
   "claim",

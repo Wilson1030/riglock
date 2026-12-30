@@ -225,13 +225,13 @@ class TestLanderMergeQueue(unittest.TestCase):
             (repo / "src" / "unrelated.py").write_text("FLAG = False\nVALUE = 42\n", encoding="utf-8", newline="\n")
             _git(repo, "add", "src/unrelated.py")
             _git(repo, "commit", "--no-gpg-sign", "-m", "land me")
-            _git(repo, "checkout", "main")
+            _git(repo, "checkout", "--detach", "main")
 
             q = lander.enqueue_candidate(repo, "feat/land-me", target_branch="main", owner="alice", issue_or_pr="#7")
             self.assertEqual(q["status"], "queued")
 
             # Empty queue after landing; first process_next lands atomically.
-            res = lander.process_next(repo)
+            res = lander.process_next(repo, gate_fn=lander.default_tree_gate)
             self.assertEqual(res["status"], "landed")
             self.assertTrue(res["merge_commit"])
             main_after = _git(repo, "rev-parse", "main").stdout.strip()

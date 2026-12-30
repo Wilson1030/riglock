@@ -212,7 +212,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_claim_rel = claim_sub.add_parser("release", help="Release an active scope claim")
     p_claim_rel.add_argument("claim_id", help="Claim identifier to release")
     p_claim_rel.add_argument("--repo", default=".", help="Target git repository root")
-    p_claim_rel.add_argument("--owner", default="", help="Optional owner verification")
+    p_claim_rel.add_argument("--owner", required=True, help="Owner verification (must match claim owner)")
     p_claim_rel.add_argument("--json", action="store_true", help="Emit JSON output")
     p_claim_list = claim_sub.add_parser("list", help="List active scope claims")
     p_claim_list.add_argument("--repo", default=".", help="Target git repository root")
@@ -229,6 +229,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_land_chk.add_argument("--issue", default="", help="Optional linked issue or PR")
     p_land_chk.add_argument("--no-claims", action="store_true", help="Skip scope claim check")
     p_land_chk.add_argument("--no-semantic", action="store_true", help="Skip symbol-graph conflict check")
+    p_land_chk.add_argument("--no-gate", action="store_true", help="Skip default candidate tree gate")
     p_land_chk.add_argument("--json", action="store_true", help="Emit JSON output")
     p_land_enq = land_sub.add_parser("enqueue", help="Enqueue a candidate branch/commit")
     p_land_enq.add_argument("candidate_ref", help="Candidate branch or commit SHA")
@@ -242,10 +243,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_land_run.add_argument("--dry-run", action="store_true", help="Check only without advancing target ref")
     p_land_run.add_argument("--no-claims", action="store_true", help="Skip scope claim check")
     p_land_run.add_argument("--no-semantic", action="store_true", help="Skip symbol-graph conflict check")
+    p_land_run.add_argument("--no-gate", action="store_true", help="Skip default candidate tree gate")
     p_land_run.add_argument("--json", action="store_true", help="Emit JSON output")
     p_land_list = land_sub.add_parser("list", help="List queued and processed land entries")
     p_land_list.add_argument("--repo", default=".", help="Target git repository root")
     p_land_list.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_bridge = sub.add_parser("bridge", help="Mode B Host-Native dispatch packets and portable Bot mount bundles")
+    bridge_sub = p_bridge.add_subparsers(dest="bridge_command", required=True)
+    p_br_pkt = bridge_sub.add_parser("packet", help="Build a Mode B Host-Native dispatch packet")
+    p_br_pkt.add_argument("--repo", default=".", help="Target git repository root")
+    p_br_pkt.add_argument("--task-id", required=True, help="Task identifier")
+    p_br_pkt.add_argument("--tier", default="BUILD", help="Logical tier (BUILD, CORE, VERIFY, AUDIT, ...)")
+    p_br_pkt.add_argument("--goal", required=True, help="Task goal")
+    p_br_pkt.add_argument("--paths", nargs="*", default=[], help="Locked repo-relative scope paths")
+    p_br_pkt.add_argument("--host", default="", help="Optional registered host profile name")
+    p_br_pkt.add_argument("--owner", default="", help="Optional claim owner")
+    p_br_pkt.add_argument("--issue", default="", help="Optional linked issue or PR")
+    p_br_pkt.add_argument("--risk", default="standard", help="Risk tier (fast, standard, high)")
+    p_br_pkt.add_argument("--check-claims", action="store_true", help="Fail closed if allowed_paths conflict with active claims")
+    p_br_pkt.add_argument("--worktree-dir", default=None, help="Optional isolated linked worktree path")
+    p_br_pkt.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_br_bnd = bridge_sub.add_parser("bundle", help="Export portable SOUL/Skill/MCP mount bundle for a Bot host")
+    p_br_bnd.add_argument("--target-dir", required=True, help="Destination directory for bundle files")
+    p_br_bnd.add_argument("--host", default="generic", help="Target host name")
+    p_br_bnd.add_argument("--repo", default=".", help="Repository path written into mcp.riglock.json")
+    p_br_bnd.add_argument("--json", action="store_true", help="Emit JSON output")
 
     p_reconf = sub.add_parser("reconfigure", help="Re-run the setup wizard using existing manifest defaults")
     add_wizard_arguments(p_reconf)
@@ -814,6 +837,7 @@ def _handle_claim_command(args: argparse.Namespace) -> int:
 def _handle_land_command(args: argparse.Namespace) -> int:
     from riglock.tasks import lander as lander_mod
 
+    gate_fn = None if getattr(args, "no_gate", False) else lander_mod.default_tree_gate
     if args.land_command == "check":
         out = lander_mod.check_candidate(
             args.repo,
@@ -823,6 +847,7 @@ def _handle_land_command(args: argparse.Namespace) -> int:
             issue_or_pr=args.issue,
             check_claims=not args.no_claims,
             check_semantic=not args.no_semantic,
+            gate_fn=gate_fn,
         )
         _emit_json(out)
         return 0 if out.get("status") == "ready" else 1
@@ -841,11 +866,46 @@ def _handle_land_command(args: argparse.Namespace) -> int:
             dry_run=bool(args.dry_run),
             check_claims=not args.no_claims,
             check_semantic=not args.no_semantic,
+            gate_fn=gate_fn,
         )
         _emit_json(out)
         return 0 if out.get("status") in ("landed", "ready", "empty") else 1
     items = lander_mod.list_queue(args.repo)
     return _emit_json({"status": "ok", "entries": items})
+
+
+def _handle_bridge_command(args: argparse.Namespace) -> int:
+    from riglock import bridge as bridge_mod
+    from riglock.storage.store import StateStore
+
+    if args.bridge_command == "bundle":
+        out = bridge_mod.export_bot_mount_bundle(
+            args.target_dir,
+            host_name=args.host,
+            repo_root=args.repo,
+        )
+        return _emit_json(out)
+    repo_path = Path(args.repo).resolve()
+    store = StateStore(repo_path / ".riglock" / "state.db") if (repo_path / ".riglock" / "state.db").is_file() else None
+    try:
+        out = bridge_mod.build_dispatch_packet(
+            repo_path,
+            task_id=args.task_id,
+            tier=args.tier,
+            goal=args.goal,
+            allowed_paths=list(args.paths or []),
+            risk=args.risk,
+            host_name=args.host,
+            store=store,
+            worktree_dir=args.worktree_dir,
+            owner=args.owner,
+            issue_or_pr=args.issue,
+            check_claims=bool(args.check_claims),
+        )
+    except bridge_mod.BridgeError as exc:
+        _emit_json({"status": "fail", "code": exc.code, "error": str(exc), **exc.extra})
+        return 1
+    return _emit_json(out)
 
 
 def _handle_init_dna(args: argparse.Namespace, out: dict[str, object]) -> None:
@@ -1225,6 +1285,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "land":
         return _handle_land_command(args)
+
+    if args.command == "bridge":
+        return _handle_bridge_command(args)
 
     if args.command in ("init", "reconfigure"):
         from riglock.wizard import run_wizard

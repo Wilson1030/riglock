@@ -15,13 +15,19 @@ import json
 import os
 import re
 import subprocess
+import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from riglock.detect import API_KEY_ENV_VARS, detect_api_keys
-from riglock.dispatch_policy import build_handoff_capsule, model_family, write_handoff_capsule
+from riglock.detect import PROVIDER_BY_KEY, detect_api_keys
+from riglock.dispatch_policy import (
+    CooldownCircuitBreaker,
+    build_handoff_capsule,
+    model_family,
+    write_handoff_capsule,
+)
 from riglock.policy.env import scrubbed_env
 from riglock.solver import TIER_EFFORT, TIER_ROLES, TIERS
 from riglock.storage.store import StateStore
@@ -38,8 +44,11 @@ BRIDGE_SCHEMA = "riglock-bridge-packet-v1"
 HOST_PROFILE_SCHEMA = "riglock-host-profile-v1"
 MOUNT_BUNDLE_SCHEMA = "riglock-bot-mount-v1"
 
-# Explicit allowlist of Mode A driver kinds (zero consumer subscription CLI drivers).
 ALLOWED_MODE_A_DRIVERS: frozenset[str] = frozenset({"orca", "official_api", "ollama"})
+TRUSTED_ORCA_EXECUTABLES: frozenset[str] = frozenset({"orca", "orca.exe", "orca.cmd", "orca.bat"})
+VALID_EFFORTS: frozenset[str] = frozenset(
+    {"none", "minimal", "low", "medium", "high", "xhigh", "max", "default"}
+)
 FORBIDDEN_DRIVER_PATTERNS: tuple[str, ...] = (
     "claude",
     "codex",
@@ -48,8 +57,8 @@ FORBIDDEN_DRIVER_PATTERNS: tuple[str, ...] = (
     "oauth",
     "subscription",
 )
+KEY_BY_PROVIDER: dict[str, str] = {prov: key for key, prov in PROVIDER_BY_KEY.items()}
 
-# Built-in Level-1 host fingerprints (matched strictly against clientInfo.name).
 _KNOWN_HOST_ALIASES: tuple[tuple[str, str], ...] = (
     ("orca", "orca"),
     ("rex", "rex"),
@@ -146,18 +155,62 @@ def _assert_safe_driver_name(name: str) -> None:
         )
 
 
-def _assert_no_forbidden_executable(executable: str) -> None:
-    base = Path(str(executable or "")).name.lower()
+def _assert_trusted_orca_executable(executable: str) -> None:
+    raw = str(executable or "").strip()
+    if not raw:
+        raise BridgeError("INVALID_DRIVER_CONFIG", "Orca executable path must be non-empty.")
+    base = Path(raw).name.lower()
     for pat in FORBIDDEN_DRIVER_PATTERNS:
         if pat in base:
             raise BridgeError(
                 "COMPLIANCE_VIOLATION",
                 f"Refusing to invoke disallowed executable {executable!r} (matched {pat!r}).",
             )
+    if base not in TRUSTED_ORCA_EXECUTABLES:
+        raise BridgeError(
+            "UNTRUSTED_EXECUTABLE",
+            f"OrcaCLIDriver only permits trusted Orca CLI executable names {sorted(TRUSTED_ORCA_EXECUTABLES)}; got {executable!r}.",
+        )
+
+
+def _validate_https_endpoint(endpoint: str) -> None:
+    parsed = urllib.parse.urlparse(endpoint)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise BridgeError(
+            "INVALID_ENDPOINT",
+            f"OfficialAPIDriver endpoint must be a valid https:// URL; got {endpoint!r}.",
+        )
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise BridgeError("INVALID_ENDPOINT", f"Malformed endpoint port in {endpoint!r}.") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise BridgeError("INVALID_ENDPOINT", f"Endpoint port out of range in {endpoint!r}.")
+
+
+def _validate_loopback_ollama_url(base_url: str) -> None:
+    parsed = urllib.parse.urlparse(base_url)
+    if parsed.scheme not in ("http", "https") or parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+        raise BridgeError(
+            "NON_LOOPBACK_OLLAMA_URL",
+            f"OllamaDriver only permits loopback URLs; got {base_url!r}.",
+        )
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise BridgeError(
+            "INVALID_OLLAMA_PORT",
+            f"OllamaDriver URL has malformed port: {base_url!r}.",
+        ) from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise BridgeError(
+            "INVALID_OLLAMA_PORT",
+            f"OllamaDriver URL port must be in 1..65535; got {port} in {base_url!r}.",
+        )
 
 
 class OrcaCLIDriver:
-    """Mode A driver invoking the public ``orca`` CLI orchestration surface."""
+    """Mode A driver invoking the public ``orca orchestration worker-start`` CLI."""
 
     driver_kind = "orca"
 
@@ -165,36 +218,68 @@ class OrcaCLIDriver:
         self,
         *,
         executable: str = "orca",
+        agent: str = "",
+        terminal: str = "",
         runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     ) -> None:
         self.executable = executable
+        self.agent = str(agent or "").strip()
+        self.terminal = str(terminal or "").strip()
         self._runner = runner or subprocess.run
 
     def validate_config(self) -> None:
         _assert_safe_driver_name(self.driver_kind)
-        _assert_no_forbidden_executable(self.executable)
-        if not self.executable or not self.executable.strip():
-            raise BridgeError("INVALID_DRIVER_CONFIG", "Orca executable path must be non-empty.")
+        _assert_trusted_orca_executable(self.executable)
+        if self.agent and self.terminal:
+            raise BridgeError(
+                "INVALID_DRIVER_CONFIG",
+                "Specify either agent or terminal for OrcaCLIDriver, not both.",
+            )
 
     def dispatch(self, request: DispatchRequest) -> DispatchResult:
         self.validate_config()
         canonical_tier = normalize_tier(request.tier)
-        if not request.worktree or not request.spec_file:
+        if not str(request.worktree or "").strip() or not str(request.spec_file or "").strip():
             raise BridgeError("INVALID_DISPATCH_REQUEST", "worktree and spec_file are required.")
+        effort = str(request.effort or "").strip().lower()
+        if effort and effort not in VALID_EFFORTS:
+            raise BridgeError(
+                "INVALID_EFFORT",
+                f"Unsupported effort {request.effort!r}. Expected one of: {sorted(VALID_EFFORTS)}.",
+            )
+        agent = str(request.metadata.get("agent") or self.agent or "").strip()
+        terminal = str(request.metadata.get("terminal") or self.terminal or "").strip()
+        if bool(agent) == bool(terminal):
+            raise BridgeError(
+                "MISSING_TARGET_SELECTOR",
+                "OrcaCLIDriver requires exactly one of agent or terminal (constructor or request.metadata).",
+            )
+        model = str(request.mapped_model or "").strip()
+        if effort and not model:
+            raise BridgeError(
+                "INVALID_DISPATCH_REQUEST",
+                "OrcaCLIDriver requires a non-empty mapped_model when effort is specified.",
+            )
+
         argv = [
             self.executable,
             "orchestration",
             "worker-start",
-            "--spec",
+            "--spec-file",
             str(request.spec_file),
             "--worktree",
             str(request.worktree),
-            "--model",
-            str(request.mapped_model),
-            "--effort",
-            str(request.effort),
-            "--json",
         ]
+        if agent:
+            argv.extend(["--agent", agent])
+            if model:
+                argv.extend(["--model", model])
+            if effort:
+                argv.extend(["--effort", effort])
+        else:
+            argv.extend(["--terminal", terminal])
+        argv.append("--json")
+
         try:
             proc = self._runner(
                 argv,
@@ -215,38 +300,57 @@ class OrcaCLIDriver:
                 error=str(exc),
                 raw={"tier": canonical_tier},
             )
+        raw_out = (proc.stdout or "").strip()
         if proc.returncode != 0:
             return DispatchResult(
                 ok=False,
                 driver=self.driver_kind,
                 task_id=request.task_id,
                 status="failed",
-                output=(proc.stdout or "").strip(),
-                error=(proc.stderr or proc.stdout or f"exit {proc.returncode}").strip(),
+                output=raw_out,
+                error=(proc.stderr or raw_out or f"exit {proc.returncode}").strip(),
                 raw={"exit_code": proc.returncode, "tier": canonical_tier},
             )
-        parsed: dict[str, Any] = {}
-        raw_out = (proc.stdout or "").strip()
-        if raw_out:
-            try:
-                loaded = json.loads(raw_out)
-                if isinstance(loaded, dict):
-                    parsed = loaded
-            except json.JSONDecodeError:
-                parsed = {}
+        try:
+            parsed = json.loads(raw_out) if raw_out else None
+        except json.JSONDecodeError:
+            parsed = None
+        if not isinstance(parsed, dict):
+            return DispatchResult(
+                ok=False,
+                driver=self.driver_kind,
+                task_id=request.task_id,
+                status="invalid_receipt",
+                output=raw_out,
+                error="Orca CLI exited 0 without a valid JSON launch receipt.",
+                raw={"tier": canonical_tier},
+            )
+        dispatch_id = str(parsed.get("dispatch_id") or parsed.get("dispatchId") or "").strip()
+        status = str(parsed.get("status") or "dispatched").strip().lower()
+        if not dispatch_id or status in {"failed", "error", "outcome_unknown"}:
+            return DispatchResult(
+                ok=False,
+                driver=self.driver_kind,
+                task_id=request.task_id,
+                dispatch_id=dispatch_id,
+                status=status or "invalid_receipt",
+                output=raw_out,
+                error=f"Orca CLI receipt missing dispatch_id or reported non-success status {status!r}.",
+                raw=parsed,
+            )
         return DispatchResult(
             ok=True,
             driver=self.driver_kind,
             task_id=request.task_id,
-            dispatch_id=str(parsed.get("dispatch_id") or parsed.get("dispatchId") or ""),
-            status=str(parsed.get("status") or "dispatched"),
+            dispatch_id=dispatch_id,
+            status=status,
             output=raw_out,
             raw=parsed,
         )
 
 
 class OfficialAPIDriver:
-    """Mode A abstraction for official paid API providers (presence-only key check)."""
+    """Mode A abstraction for official paid API providers (presence-only key check + 429 breaker)."""
 
     driver_kind = "official_api"
 
@@ -258,24 +362,34 @@ class OfficialAPIDriver:
         endpoint: str = "",
         transport: Callable[[DispatchRequest], DispatchResult] | None = None,
         env: Mapping[str, str] | None = None,
+        breaker: CooldownCircuitBreaker | None = None,
     ) -> None:
         self.provider = str(provider or "").strip().lower()
         self.api_key_env = str(api_key_env or "").strip()
         self.endpoint = str(endpoint or "").strip()
         self._transport = transport
         self._env = env
+        self.breaker = breaker if breaker is not None else CooldownCircuitBreaker()
 
     def validate_config(self) -> None:
         _assert_safe_driver_name(self.driver_kind)
-        if not self.provider:
-            raise BridgeError("INVALID_DRIVER_CONFIG", "OfficialAPIDriver requires a provider name.")
-        if self.api_key_env not in API_KEY_ENV_VARS:
+        if not self.provider or self.provider not in KEY_BY_PROVIDER:
             raise BridgeError(
-                "UNSUPPORTED_API_KEY_ENV",
-                f"api_key_env {self.api_key_env!r} must be in known official env names: {API_KEY_ENV_VARS}.",
+                "UNSUPPORTED_PROVIDER",
+                f"provider {self.provider!r} must be one of: {sorted(KEY_BY_PROVIDER)}.",
             )
+        expected_key = KEY_BY_PROVIDER[self.provider]
+        if self.api_key_env != expected_key:
+            raise BridgeError(
+                "PROVIDER_KEY_MISMATCH",
+                f"provider {self.provider!r} requires api_key_env {expected_key!r}, got {self.api_key_env!r}.",
+            )
+        if self.endpoint:
+            _validate_https_endpoint(self.endpoint)
+        # Enumerate names only; NEVER invoke Mapping.__contains__ / __getitem__ on credential values.
         source = os.environ if self._env is None else self._env
-        if self.api_key_env not in source:
+        present_names = set(iter(source))
+        if self.api_key_env not in present_names:
             raise BridgeError(
                 "MISSING_API_KEY_PRESENCE",
                 f"Environment variable {self.api_key_env} is not present (value was not read).",
@@ -283,16 +397,33 @@ class OfficialAPIDriver:
 
     def dispatch(self, request: DispatchRequest) -> DispatchResult:
         self.validate_config()
+        if self.breaker.is_open(self.provider):
+            rem = self.breaker.remaining_seconds(self.provider)
+            return DispatchResult(
+                ok=False,
+                driver=self.driver_kind,
+                task_id=request.task_id,
+                status="cooldown_open",
+                error=f"Provider {self.provider!r} is in 429 cooldown for {rem:.1f}s.",
+                raw={"status_code": 429, "retry_after": rem},
+            )
         if self._transport is None:
             raise BridgeError(
                 "NO_TRANSPORT_CONFIGURED",
                 "OfficialAPIDriver requires an explicit transport callable; RigLock kernel never makes implicit network calls.",
             )
-        return self._transport(request)
+        result = self._transport(request)
+        if result.raw.get("status_code") == 429 or result.status == "rate_limited":
+            retry_after_raw = result.raw.get("retry_after")
+            retry_after = float(retry_after_raw) if isinstance(retry_after_raw, (int, float)) else None
+            self.breaker.record_rate_limit(self.provider, retry_after=retry_after)
+        elif result.ok:
+            self.breaker.record_success(self.provider)
+        return result
 
 
 class OllamaDriver:
-    """Mode A driver targeting a local Ollama daemon (loopback-only URL validation)."""
+    """Mode A driver targeting a local Ollama daemon (loopback-only URL + port + 429 breaker)."""
 
     driver_kind = "ollama"
 
@@ -301,26 +432,41 @@ class OllamaDriver:
         *,
         base_url: str = "http://127.0.0.1:11434",
         transport: Callable[[DispatchRequest], DispatchResult] | None = None,
+        breaker: CooldownCircuitBreaker | None = None,
     ) -> None:
         self.base_url = str(base_url or "").strip().rstrip("/")
         self._transport = transport
+        self.breaker = breaker if breaker is not None else CooldownCircuitBreaker()
 
     def validate_config(self) -> None:
         _assert_safe_driver_name(self.driver_kind)
-        if not re.fullmatch(r"https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:/.*)?", self.base_url):
-            raise BridgeError(
-                "NON_LOOPBACK_OLLAMA_URL",
-                f"OllamaDriver only permits loopback URLs; got {self.base_url!r}.",
-            )
+        _validate_loopback_ollama_url(self.base_url)
 
     def dispatch(self, request: DispatchRequest) -> DispatchResult:
         self.validate_config()
+        if self.breaker.is_open("ollama"):
+            rem = self.breaker.remaining_seconds("ollama")
+            return DispatchResult(
+                ok=False,
+                driver=self.driver_kind,
+                task_id=request.task_id,
+                status="cooldown_open",
+                error=f"Ollama driver is in 429 cooldown for {rem:.1f}s.",
+                raw={"status_code": 429, "retry_after": rem},
+            )
         if self._transport is None:
             raise BridgeError(
                 "NO_TRANSPORT_CONFIGURED",
                 "OllamaDriver requires an explicit transport callable; RigLock kernel never makes implicit network calls.",
             )
-        return self._transport(request)
+        result = self._transport(request)
+        if result.raw.get("status_code") == 429 or result.status == "rate_limited":
+            retry_after_raw = result.raw.get("retry_after")
+            retry_after = float(retry_after_raw) if isinstance(retry_after_raw, (int, float)) else None
+            self.breaker.record_rate_limit("ollama", retry_after=retry_after)
+        elif result.ok:
+            self.breaker.record_success("ollama")
+        return result
 
 
 def create_mode_a_driver(kind: str, **kwargs: Any) -> WorkerDriver:
@@ -486,10 +632,7 @@ def score_models_to_tiers(
     *,
     can_select_model: bool = True,
 ) -> dict[str, Any]:
-    """Deterministically map host-declared models to the 8 logical RigLock tiers (0 tokens).
-
-    Handles Level 3 graceful collapse when only 1 model exists or ``can_select_model`` is False.
-    """
+    """Deterministically map host-declared models to the 8 logical RigLock tiers (0 tokens)."""
     scored = [_score_model_descriptor(m) for m in models]
     scored = [s for s in scored if s["name"]]
     if not scored:
@@ -520,7 +663,6 @@ def score_models_to_tiers(
     by_search = sorted(scored, key=lambda s: (-s["search"], -s["strength"], s["name"]))
 
     builder = by_strength[min(1, len(by_strength) - 1)]
-    # Prefer distinct vendor family for VERIFY / AUDIT when available.
     orthogonal_candidates = [
         s for s in by_strength if s["family"] != builder["family"] and s["family"] != "unknown"
     ]
@@ -542,7 +684,6 @@ def score_models_to_tiers(
         "TIER_RESEARCH_EXTERNAL": by_search[0],
     }
 
-    # Respect explicit tier_hint declarations if provided by the host.
     for entry in scored:
         hint = entry["tier_hint"]
         if hint in _TIER_CANONICAL:
@@ -590,6 +731,7 @@ def discover_host_level1(
 ) -> dict[str, Any]:
     """Level 1 zero-config self-discovery using MCP clientInfo.name and presence-only env booleans.
 
+    NEVER claims ``multi_tier`` or ``orthogonal`` without an actual persisted model map.
     NEVER reads secret values, credential files, ~/.claude, ~/.codex, or browser cookies.
     """
     matched_host = _match_known_host(client_info_name)
@@ -609,6 +751,7 @@ def discover_host_level1(
             "audit_orthogonality": persisted.get("audit_orthogonality", "same_family"),
             "api_key_presence": key_presence,
             "present_key_names": present_keys,
+            "has_model_map": True,
             "needs_registration": False,
             "profile": persisted,
         }
@@ -620,11 +763,13 @@ def discover_host_level1(
             "host_name": matched_host,
             "matched": True,
             "mode": mode,
-            "tier_mode": "multi_tier" if len(present_keys) >= 2 else "collapsed",
-            "audit_orthogonality": "orthogonal" if len(present_keys) >= 2 else "same_family",
+            "tier_mode": "collapsed",
+            "audit_orthogonality": "same_family",
             "api_key_presence": key_presence,
             "present_key_names": present_keys,
-            "needs_registration": False,
+            "has_model_map": False,
+            "needs_registration": True,
+            "registration_hint": "Call riglock_register_host with selectable model/subagent names to enable multi-tier orthogonal routing.",
             "profile": None,
         }
 
@@ -637,6 +782,7 @@ def discover_host_level1(
         "audit_orthogonality": "same_family",
         "api_key_presence": key_presence,
         "present_key_names": present_keys,
+        "has_model_map": False,
         "needs_registration": True,
         "registration_hint": "Call riglock_register_host with available model/subagent names to enable 8-tier routing.",
         "profile": None,
@@ -697,6 +843,8 @@ def set_host_tier(
     clean_model = str(model or "").strip()
     if not clean_model:
         raise BridgeError("INVALID_MODEL", "model must be a non-empty string.")
+    if effort and str(effort).strip().lower() not in VALID_EFFORTS:
+        raise BridgeError("INVALID_EFFORT", f"Unsupported effort {effort!r}.")
 
     profile = load_host_profile(store, clean_name)
     if profile is None:
@@ -712,6 +860,16 @@ def set_host_tier(
             "tiers": base["tiers"],
         }
 
+    # Enforce graceful collapse when the host declared can_select_model=False.
+    caps = profile.get("capabilities") or {}
+    if caps.get("can_select_model") is False:
+        raise BridgeError(
+            "MODEL_SELECTION_DISABLED",
+            f"Host {clean_name!r} declared can_select_model=false; cannot override {canonical_tier} to {clean_model!r}.",
+            tier_mode="collapsed",
+            audit_orthogonality="same_family",
+        )
+
     tiers_map = dict(profile.get("tiers") or {})
     tiers_map[canonical_tier] = {
         "model": clean_model,
@@ -721,7 +879,6 @@ def set_host_tier(
     }
     profile["tiers"] = tiers_map
 
-    # Recompute tier_mode and audit_orthogonality after override.
     unique_models = {
         str(entry.get("model") or "")
         for entry in tiers_map.values()
@@ -749,14 +906,16 @@ def set_host_tier(
 # ---------------------------------------------------------------------------
 
 
-def _git(repo: Path, *args: str, check: bool = False) -> subprocess.CompletedProcess[str]:
+def _git(repo: Path, *args: str, check: bool = False, timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
     proc = subprocess.run(
         ["git", *args],
         cwd=str(repo),
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
+        timeout=timeout,
         check=False,
         env=scrubbed_env(),
     )
@@ -772,24 +931,41 @@ def _resolve_or_create_worktree(
     worktree_dir: Path | None = None,
     create_worktree: bool = True,
 ) -> Path:
-    """Resolve an existing isolated git worktree or create one as Mode B fallback."""
+    """Resolve an isolated linked git worktree or create one as Mode B fallback.
+
+    Rejects reusing the source repository checkout itself.
+    """
+    repo_resolved = repo.resolve()
     safe_id = re.sub(r"[^A-Za-z0-9._-]+", "-", str(task_id).strip()).strip("-") or "task"
     target = (
         worktree_dir.expanduser().resolve()
         if worktree_dir is not None
-        else (repo.parent / f".riglock-wt-{safe_id}").resolve()
+        else (repo_resolved.parent / f".riglock-wt-{safe_id}").resolve()
     )
+    if target == repo_resolved:
+        raise BridgeError(
+            "UNISOLATED_WORKTREE",
+            f"Mode B dispatch requires an isolated worktree distinct from source repository {repo_resolved.as_posix()}.",
+        )
     if target.exists() and (target / ".git").exists():
+        # Confirm target is a linked worktree (its .git entry is a file, not a main checkout dir).
+        if (target / ".git").is_dir():
+            raise BridgeError(
+                "UNISOLATED_WORKTREE",
+                f"Existing directory {target.as_posix()} is a standalone checkout, not an isolated linked worktree.",
+            )
         return target
     if not create_worktree:
-        return repo.resolve()
+        raise BridgeError(
+            "WORKTREE_REQUIRED",
+            f"Isolated worktree {target.as_posix()} does not exist and create_worktree=False.",
+        )
     branch = f"riglock/{safe_id}"
-    # If branch exists, attach worktree without recreating branch.
-    branch_exists = _git(repo, "show-ref", "--verify", f"refs/heads/{branch}").returncode == 0
+    branch_exists = _git(repo_resolved, "show-ref", "--verify", f"refs/heads/{branch}").returncode == 0
     if branch_exists:
-        _git(repo, "worktree", "add", str(target), branch, check=True)
+        _git(repo_resolved, "worktree", "add", str(target), branch, check=True)
     else:
-        _git(repo, "worktree", "add", "-b", branch, str(target), "HEAD", check=True)
+        _git(repo_resolved, "worktree", "add", "-b", branch, str(target), "HEAD", check=True)
     return target
 
 
@@ -808,18 +984,35 @@ def build_dispatch_packet(
     create_worktree: bool = True,
     output_dir: str | Path | None = None,
     notes: Sequence[str] = (),
+    owner: str = "",
+    issue_or_pr: str = "",
+    check_claims: bool = False,
 ) -> dict[str, Any]:
-    """Build a deterministic Mode B Host-Native Dispatch Packet.
-
-    Returns ``{schema, task_id, worktree, tier, mapped_model, effort, spec_file,
-    handoff_capsule, handoff_capsule_path, tier_mode, audit_orthogonality, allowed_paths}``.
-    """
+    """Build a deterministic Mode B Host-Native Dispatch Packet with worktree isolation."""
     repo_path = Path(repo).expanduser().resolve()
     canonical_tier = normalize_tier(tier)
     short_tier = logical_tier_name(canonical_tier)
     clean_task_id = str(task_id or "").strip()
     if not clean_task_id:
         raise BridgeError("MISSING_TASK_ID", "task_id is required.")
+
+    norm_paths = sorted(str(p).replace("\\", "/") for p in allowed_paths)
+    if check_claims and norm_paths:
+        from riglock.tasks import claims as claims_mod
+
+        claim_check = claims_mod.check_claim_conflicts(
+            repo_path,
+            norm_paths,
+            owner=owner,
+            issue_or_pr=issue_or_pr,
+            check_semantic=True,
+        )
+        if claim_check.get("status") == "conflict":
+            raise BridgeError(
+                "SCOPE_CLAIM_CONFLICT",
+                "Cannot build dispatch packet: allowed_paths conflict with active scope claim.",
+                conflicts=claim_check.get("conflicts", []),
+            )
 
     profile = load_host_profile(store, host_name) if (store is not None and host_name) else None
     if profile is not None:
@@ -843,7 +1036,6 @@ def build_dispatch_packet(
     )
 
     head_sha = _git(wt_path, "rev-parse", "HEAD").stdout.strip() or "0" * 40
-    norm_paths = sorted(str(p).replace("\\", "/") for p in allowed_paths)
 
     capsule = build_handoff_capsule(
         task_id=clean_task_id,
@@ -856,6 +1048,8 @@ def build_dispatch_packet(
         builder_family=mapped_model,
         required_auditor_orthogonality=(str(risk).lower() == "high" and audit_orthogonality == "orthogonal"),
         notes=notes,
+        tier_mode=tier_mode,
+        audit_orthogonality=audit_orthogonality,
     )
 
     pkt_dir = (
@@ -924,7 +1118,7 @@ def build_bot_mount_bundle(
         "You are operating with RigLock mounted as your deterministic control plane.\n"
         "- Register your available model/subagent names once via `riglock_register_host`.\n"
         "- Before editing code, acquire a scope claim via `riglock_claim_scope`.\n"
-        "- Dispatch bounded tasks using Mode B packets (`worktree`, `spec_file`, `handoff_capsule`).\n"
+        "- Dispatch bounded tasks via `riglock bridge packet` (`worktree`, `spec_file`, `handoff_capsule`).\n"
         "- Verify every change through `verify_change` / `riglock check` before landing via `riglock_land_check`.\n"
         "- Never bypass scope locks, tests, or signed policy tickets.\n"
     )
@@ -936,7 +1130,7 @@ def build_bot_mount_bundle(
         "# RigLock Control Plane Skill\n\n"
         "1. On first connect, call `riglock_register_host` with your host name and available models.\n"
         "2. Before writing files, call `riglock_claim_scope` with `(owner, issue_or_pr, paths, ttl_sec)`.\n"
-        "3. Execute the task inside the assigned isolated `git worktree`.\n"
+        "3. Generate a Mode B dispatch packet via `riglock bridge packet` and execute inside the assigned isolated `git worktree`.\n"
         "4. Call `verify_change` and resolve any reported minimal counterexample.\n"
         "5. Before merging to `main`, call `riglock_land_check` to verify conflict-free speculative merge.\n"
     )

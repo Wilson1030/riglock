@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, TextIO, TypeGuard
 
 from riglock import __version__
 from riglock.bridge import (
@@ -225,6 +226,11 @@ def _negotiate_protocol_version(requested: Any) -> str:
     return PROTOCOL_VERSION
 
 
+def _is_valid_req_id(value: Any) -> TypeGuard[str | int]:
+    """Return True if *value* is a valid hashable JSON-RPC request ID (str or non-bool int)."""
+    return isinstance(value, str) or (isinstance(value, int) and not isinstance(value, bool))
+
+
 def _tool_result(payload: dict[str, Any], *, is_error: bool = False) -> dict[str, Any]:
     return {
         "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))}],
@@ -316,7 +322,8 @@ class RigLockMCPServer:
         self.hmac_key_file = hmac_key_file
         self.manifest = manifest
         self._progress_sink = progress_sink
-        self.cancelled_ids: set[Any] = set()
+        self._in_flight_lock = threading.Lock()
+        self._in_flight: dict[str | int, threading.Event] = {}
         self.client_info: dict[str, Any] = {}
         self.negotiated_protocol_version: str = PROTOCOL_VERSION
 
@@ -491,6 +498,7 @@ class RigLockMCPServer:
             issue_or_pr=issue_or_pr,
             check_claims=check_claims,
             check_semantic=check_semantic,
+            gate_fn=lander_mod.default_tree_gate,
         )
         return _tool_result(out, is_error=(out.get("status") != "ready"))
 
@@ -523,9 +531,16 @@ class RigLockMCPServer:
 
         if method == "notifications/cancelled":
             target_id = params.get("requestId")
-            if target_id is not None:
-                self.cancelled_ids.add(target_id)
+            if not _is_valid_req_id(target_id):
+                return None
+            with self._in_flight_lock:
+                event = self._in_flight.get(target_id)
+                if event is not None:
+                    event.set()
             return None
+
+        if not is_notification and req_id is not None and not _is_valid_req_id(req_id):
+            return _jsonrpc_error(None, -32600, "Invalid Request: id must be a string, integer, or null.")
 
         if method == "ping":
             return None if is_notification else {"jsonrpc": "2.0", "id": req_id, "result": {}}
@@ -552,10 +567,6 @@ class RigLockMCPServer:
             }
             return None if is_notification else {"jsonrpc": "2.0", "id": req_id, "result": result}
 
-        if not is_notification and req_id in self.cancelled_ids:
-            self.cancelled_ids.discard(req_id)
-            return _jsonrpc_error(req_id, REQUEST_CANCELLED_CODE, "Request cancelled by client.")
-
         if method == "tools/list":
             return None if is_notification else {"jsonrpc": "2.0", "id": req_id, "result": {"tools": list(TOOLS)}}
 
@@ -572,23 +583,35 @@ class RigLockMCPServer:
             if handler is None:
                 return None if is_notification else _jsonrpc_error(req_id, -32601, f"Unknown tool: {name}")
 
-            self._emit_progress(progress_token, 0.0, message=f"starting {name}")
+            cancel_event: threading.Event | None = None
+            cancel_key: str | int | None = None
+            if not is_notification and _is_valid_req_id(req_id):
+                cancel_key = req_id
+                cancel_event = threading.Event()
+                with self._in_flight_lock:
+                    self._in_flight[cancel_key] = cancel_event
+
             try:
-                tool_res = handler(arguments)
-            except (TaskError, BridgeError, claims_mod.ClaimError, lander_mod.LandError) as exc:
-                extra = getattr(exc, "extra", {})
-                tool_res = _tool_result({"status": "fail", "code": exc.code, "error": str(exc), **extra}, is_error=True)
-            except DispatchError as exc:
-                tool_res = _tool_result({"status": "fail", "code": exc.code, "error": str(exc)}, is_error=True)
-            except Exception as exc:
-                tool_res = _tool_result({"status": "fail", "code": "TOOL_ERROR", "error": str(exc)}, is_error=True)
-            self._emit_progress(progress_token, 100.0, message=f"completed {name}")
+                self._emit_progress(progress_token, 0.0, message=f"starting {name}")
+                try:
+                    tool_res = handler(arguments)
+                except (TaskError, BridgeError, claims_mod.ClaimError, lander_mod.LandError) as exc:
+                    extra = getattr(exc, "extra", {})
+                    tool_res = _tool_result({"status": "fail", "code": exc.code, "error": str(exc), **extra}, is_error=True)
+                except DispatchError as exc:
+                    tool_res = _tool_result({"status": "fail", "code": exc.code, "error": str(exc)}, is_error=True)
+                except Exception as exc:
+                    tool_res = _tool_result({"status": "fail", "code": "TOOL_ERROR", "error": str(exc)}, is_error=True)
 
-            if not is_notification and req_id in self.cancelled_ids:
-                self.cancelled_ids.discard(req_id)
-                return _jsonrpc_error(req_id, REQUEST_CANCELLED_CODE, "Request cancelled by client.")
+                if cancel_event is not None and cancel_event.is_set():
+                    return _jsonrpc_error(req_id, REQUEST_CANCELLED_CODE, "Request cancelled by client.")
 
-            return None if is_notification else {"jsonrpc": "2.0", "id": req_id, "result": tool_res}
+                self._emit_progress(progress_token, 100.0, message=f"completed {name}")
+                return None if is_notification else {"jsonrpc": "2.0", "id": req_id, "result": tool_res}
+            finally:
+                if cancel_key is not None:
+                    with self._in_flight_lock:
+                        self._in_flight.pop(cancel_key, None)
 
         if is_notification:
             return None
@@ -608,10 +631,13 @@ def serve_stdio(
     """Run the newline-delimited JSON-RPC 2.0 MCP server loop on stdin/stdout."""
     out_stream = stdout if stdout is not None else sys.stdout
     err_stream = stderr if stderr is not None else sys.stderr
+    write_lock = threading.Lock()
 
     def _write_json(payload: dict[str, Any]) -> None:
-        out_stream.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
-        out_stream.flush()
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
+        with write_lock:
+            out_stream.write(encoded)
+            out_stream.flush()
 
     server = RigLockMCPServer(
         repo,
@@ -631,6 +657,13 @@ def serve_stdio(
         else:
             raw_lines = sys.stdin
 
+    workers: list[threading.Thread] = []
+
+    def _run_tool_async(message: dict[str, Any]) -> None:
+        resp = server.handle_request(message)
+        if resp is not None:
+            _write_json(resp)
+
     for raw_line in raw_lines:
         line = raw_line.strip()
         if not line:
@@ -644,7 +677,17 @@ def serve_stdio(
             _write_json(error_resp)
             continue
 
+        if isinstance(msg, dict) and msg.get("jsonrpc") == "2.0" and msg.get("method") == "tools/call":
+            thread = threading.Thread(target=_run_tool_async, args=(msg,), daemon=True)
+            workers.append(thread)
+            thread.start()
+            workers = [t for t in workers if t.is_alive()]
+            continue
+
         resp = server.handle_request(msg)
         if resp is not None:
             _write_json(resp)
+
+    for thread in workers:
+        thread.join(timeout=30.0)
     return 0

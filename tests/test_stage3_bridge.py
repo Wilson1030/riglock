@@ -88,7 +88,7 @@ class TestBridgeTiersAndDrivers(unittest.TestCase):
                 stderr="",
             )
 
-        driver = OrcaCLIDriver(executable="orca", runner=fake_runner)
+        driver = OrcaCLIDriver(executable="orca", agent="codex", runner=fake_runner)
         req = DispatchRequest(
             task_id="t-1",
             tier="BUILD",
@@ -102,11 +102,13 @@ class TestBridgeTiersAndDrivers(unittest.TestCase):
         self.assertTrue(res.ok)
         self.assertEqual(res.dispatch_id, "dsp-123")
         self.assertEqual(captured[0][:3], ["orca", "orchestration", "worker-start"])
+        self.assertIn("--spec-file", captured[0])
+        self.assertIn("--agent", captured[0])
 
     def test_official_api_driver_presence_only_validation(self) -> None:
         with self.assertRaises(BridgeError) as ctx:
             OfficialAPIDriver(provider="openai", api_key_env="UNKNOWN_KEY", env={}).validate_config()
-        self.assertEqual(ctx.exception.code, "UNSUPPORTED_API_KEY_ENV")
+        self.assertEqual(ctx.exception.code, "PROVIDER_KEY_MISMATCH")
 
         with self.assertRaises(BridgeError) as ctx2:
             OfficialAPIDriver(provider="openai", api_key_env="OPENAI_API_KEY", env={}).validate_config()
@@ -138,8 +140,11 @@ class TestDiscoveryAndModeBPacket(unittest.TestCase):
         self.assertEqual(orca["level"], 1)
         self.assertEqual(orca["host_name"], "orca")
         self.assertEqual(orca["mode"], "mode_a")
-        self.assertEqual(orca["tier_mode"], "multi_tier")
-        self.assertEqual(orca["audit_orthogonality"], "orthogonal")
+        # Without a registered model map, discovery must NOT overstate multi_tier/orthogonal.
+        self.assertEqual(orca["tier_mode"], "collapsed")
+        self.assertEqual(orca["audit_orthogonality"], "same_family")
+        self.assertFalse(orca["has_model_map"])
+        self.assertTrue(orca["needs_registration"])
         self.assertEqual(orca["present_key_names"], ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"])
 
         bot = discover_host_level1("OpenManusBot", env={})
