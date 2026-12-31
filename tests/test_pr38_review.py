@@ -488,9 +488,13 @@ class ReviewTests(unittest.TestCase):
 
         db = self.repo / ".riglock" / "state.db"
         db.parent.mkdir(parents=True, exist_ok=True)
+        store = store_mod.StateStore(db)
+        bridge.register_host(store, "orca", ["base-model-a", "base-model-b"], mode="mode_a")
+        bridge.set_host_tier(store, "orca", "BUILD", "custom-build-override", effort="high")
+
         lock = sqlite3.connect(db, isolation_level=None)
-        lock.execute("CREATE TABLE other (id INTEGER PRIMARY KEY)")
-        lock.execute("BEGIN IMMEDIATE")
+        lock.execute("PRAGMA journal_mode=DELETE")
+        lock.execute("BEGIN EXCLUSIVE")
         init_msg = {
             "jsonrpc": "2.0",
             "id": 1,
@@ -503,7 +507,13 @@ class ReviewTests(unittest.TestCase):
                 resp = server.handle_request(init_msg)
             assert resp is not None
             self.assertIn("result", resp)
-            self.assertEqual(resp["result"]["riglockDiscovery"]["level"], 1)
+            degraded = resp["result"]["riglockDiscovery"]
+            self.assertEqual(degraded["level"], 1)
+            self.assertEqual(degraded["host_name"], "orca")
+            self.assertFalse(degraded["needs_registration"])
+            self.assertNotIn("registration_hint", degraded)
+            self.assertTrue(degraded["profile_lookup_degraded"])
+            self.assertEqual(degraded["profile_status"], "unavailable")
         finally:
             lock.execute("ROLLBACK")
             lock.close()
@@ -513,7 +523,13 @@ class ReviewTests(unittest.TestCase):
             resp = server.handle_request(init_msg)
         assert resp is not None
         self.assertIn("result", resp)
-        self.assertEqual(resp["result"]["riglockDiscovery"]["level"], 1)
+        recovered = resp["result"]["riglockDiscovery"]
+        self.assertEqual(recovered["level"], 2)
+        self.assertFalse(recovered["needs_registration"])
+        self.assertTrue(recovered["has_model_map"])
+        self.assertNotIn("profile_lookup_degraded", recovered)
+        self.assertEqual(recovered["profile"]["tiers"]["TIER_BUILD"]["model"], "custom-build-override")
+        self.assertEqual(recovered["profile"]["tiers"]["TIER_BUILD"]["effort"], "high")
 
     def test_restore_preserves_untracked_descendants(self) -> None:
         repo = self.repo
