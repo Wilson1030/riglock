@@ -61,6 +61,7 @@ export function configureWorkerForTests(opts: WorkerRuntimeOptions): void {
 }
 
 let generation = 0;
+let focusGeneration = 0;
 let lookupSeq = 0;
 let focusExplicitlySet = false;
 let focusTransitionPending = false;
@@ -161,6 +162,7 @@ function resetToWorkspace(
   canonicalRoot: string | null,
 ): void {
   cancelInFlight();
+  focusGeneration += 1;
   generation += 1;
   activeWorkspaceId = id;
   activeWorkspaceListId = canonicalRoot ? id : null;
@@ -237,6 +239,7 @@ async function runRefresh(
   }
 
   const runGen = generation;
+  const runFocusGen = focusGeneration;
   const runRoot = activeCanonicalRoot;
   const runWsName = activeWorkspaceName;
   const prevStatus = lastKnownGateStatus;
@@ -307,7 +310,13 @@ async function runRefresh(
         inFlightController = null;
         inFlightPromise = null;
       }
-      if (recheckPending && recheckEnabled && runGen === generation) {
+      if (
+        recheckPending &&
+        recheckEnabled &&
+        runFocusGen === focusGeneration &&
+        runRoot === activeCanonicalRoot &&
+        !focusTransitionPending
+      ) {
         recheckPending = false;
         void runRefresh(orca, { details: false, fromRecheck: true });
       }
@@ -511,6 +520,7 @@ export default function activate(orca: OrcaWorkerLike): void {
 
 export function deactivate(): void {
   cancelInFlight();
+  focusGeneration += 1;
   generation += 1;
   lookupSeq += 1;
   focusExplicitlySet = false;

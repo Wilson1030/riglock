@@ -773,4 +773,78 @@ describe("worker lifecycle, dedup, safe editor.open, and opt-in recheck", () => 
       await rm(repoDir, { recursive: true, force: true });
     }
   });
+
+  it("R1: coalesced recheckPending triggers exactly 1 follow-up on same workspace and 0 if focus switched mid-flight", async () => {
+    const dirA = await mkdtemp(join(tmpdir(), "riglock-r1a-"));
+    const dirB = await mkdtemp(join(tmpdir(), "riglock-r1b-"));
+    try {
+      let releaseRun!: () => void;
+      let gate: Promise<void> | null = null;
+      let execCount = 0;
+      configureWorkerForTests({
+        cliCommand: process.execPath,
+        exec: async (_cmd, _args, opts) => {
+          execCount += 1;
+          if (gate) await gate;
+          return {
+            stdout: JSON.stringify(
+              makeSnapshot({
+                repo_root: opts.cwd,
+                status: execCount === 4 ? "fail" : "pass",
+                violation_count: execCount === 4 ? 1 : 0,
+              }),
+            ),
+            stderr: "",
+            exitCode: execCount === 4 ? 1 : 0,
+            timedOut: false,
+            truncated: false,
+            spawnError: null,
+          };
+        },
+      });
+      const fake = createFakeOrca(
+        [
+          { id: "ws-a", name: "A", path: dirA, hostId: "local" },
+          { id: "ws-b", name: "B", path: dirB, hostId: "local" },
+        ],
+        "ws-a",
+      );
+      activate(fake.orca);
+      const init = (await fake.request("riglock.refresh", { details: false })) as { generation: number };
+      await fake.request("riglock.setRecheck", { enabled: true, generation: init.generation });
+      const baseExec = execCount;
+
+      // Pause first overlapping refresh; emit two done events while it is in flight.
+      gate = new Promise<void>((r) => { releaseRun = r; });
+      const p1 = fake.request("riglock.refresh", { details: false });
+      await fake.flush();
+      const ts = Date.now() + 1000;
+      fake.emit("agent.status.changed", { state: "done", workspaceListId: "ws-a", paneKey: "p1", receivedAt: ts });
+      fake.emit("agent.status.changed", { state: "done", workspaceListId: "ws-a", paneKey: "p1", receivedAt: ts + 1 });
+      gate = null;
+      releaseRun();
+      await p1;
+      await fake.flush();
+      assert.equal(execCount - baseExec, 2, "expected initial refresh + exactly 1 coalesced follow-up");
+      assert.equal(fake.calls.filter((c) => c.method === "notifications.show").length, 1);
+
+      // Pause second refresh, emit done event, then switch focus mid-flight -> 0 follow-ups.
+      const beforeSwitch = execCount;
+      let releaseSwitch!: () => void;
+      gate = new Promise<void>((r) => { releaseSwitch = r; });
+      const p2 = fake.request("riglock.refresh", { details: false });
+      await fake.flush();
+      fake.emit("agent.status.changed", { state: "done", workspaceListId: "ws-a", paneKey: "p2", receivedAt: ts + 10 });
+      fake.emit("workspace.changed", { context: { workspaceId: "ws-b" } });
+      await fake.flush();
+      gate = null;
+      releaseSwitch();
+      await p2;
+      await fake.flush();
+      assert.equal(execCount - beforeSwitch, 1, "mid-flight focus switch must suppress coalesced follow-up");
+    } finally {
+      await rm(dirA, { recursive: true, force: true });
+      await rm(dirB, { recursive: true, force: true });
+    }
+  });
 });
