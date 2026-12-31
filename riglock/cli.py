@@ -939,10 +939,9 @@ def _handle_init_dna(args: argparse.Namespace, out: dict[str, object]) -> None:
         return
     from riglock.adapters import is_git_repo
 
-    host = out.get("host") or getattr(args, "host", None)
     raw_target = out.get("target_dir") or args.target_dir
     dna_target = Path(str(raw_target)).resolve() if raw_target else Path.cwd()
-    if host == "orca" or not is_git_repo(dna_target):
+    if not is_git_repo(dna_target):
         return
     try:
         from riglock.tasks.project_dna import infer_project_dna

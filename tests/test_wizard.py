@@ -975,6 +975,57 @@ process.exitCode = await runNodeWizard({targetDir, host: 'generic', preset: 'gat
             self.assertTrue((bot_home / "dept" / "manifest.json").is_file())
             self.assertFalse((bot_home / ".riglock" / "architecture_boundaries.json").exists())
 
+    def test_node_init_git_orca_repo_generates_project_dna_boundaries(self) -> None:
+        node = shutil.which("node")
+        dist_entry = REPO_ROOT / "dist" / "index.js"
+        if not node or not dist_entry.is_file():
+            self.skipTest("Node or dist/index.js is unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            orca_repo = self._seed_dna_git_repo(root / "orca_git_repo")
+            env = {**os.environ, "RIGLOCK_HMAC_KEY_FILE": str(root / "secrets" / "hmac.key")}
+            cli = [node, str(REPO_ROOT / "bin" / "riglock.js")]
+
+            res = subprocess.run(
+                [*cli, "init", "--yes", "--host", "orca", "--target-dir", str(orca_repo), "--no-color"],
+                cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue((orca_repo / "dept" / "manifest.json").is_file())
+            boundaries = orca_repo / ".riglock" / "architecture_boundaries.json"
+            self.assertTrue(boundaries.is_file())
+            payload = json.loads(boundaries.read_text(encoding="utf-8"))
+            rule_ids = {r["rule_id"] for r in payload["architecture_boundaries"]}
+            self.assertIn("PKG_HARNESS_NO_UPWARD_IMPORT", rule_ids)
+            self.assertIn("PKG_TASKS_NO_PRESENTATION_IMPORT", rule_ids)
+
+    def test_apply_json_stdout_includes_dna_payload_and_skips_on_reconfigure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = self._seed_dna_git_repo(root / "apply_repo")
+            env = {"RIGLOCK_HMAC_KEY_FILE": str(root / "secrets" / "hmac.key")}
+            with patch.dict(os.environ, env, clear=False):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = cli_main(["apply", "--host", "generic", "--target-dir", str(repo), "--no-hook"])
+                self.assertEqual(rc, 0)
+                applied = json.loads(buf.getvalue())
+                self.assertIn("dna", applied)
+                dna = applied["dna"]
+                self.assertEqual(dna["schema"], "riglock-project-dna-v1")
+                self.assertTrue(dna["boundaries_written"])
+                if "status" in dna:
+                    self.assertIn(dna["status"], ("ok", "skipped", "error"))
+
+                reconf_buf = io.StringIO()
+                with contextlib.redirect_stdout(reconf_buf):
+                    rc_reconf = cli_main([
+                        "apply", "--host", "generic", "--target-dir", str(repo), "--no-hook", "--reconfigure",
+                    ])
+                self.assertEqual(rc_reconf, 0)
+                reconf_applied = json.loads(reconf_buf.getvalue())
+                self.assertNotIn("dna", reconf_applied)
+
     def test_node_init_git_monorepo_subdir_generates_project_dna_boundaries(self) -> None:
         node = shutil.which("node")
         dist_entry = REPO_ROOT / "dist" / "index.js"
