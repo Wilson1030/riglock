@@ -535,7 +535,12 @@ class RigLockMCPServer:
                 store = self._state_store()
                 return discover_host_level1(client_name, store=store)
             except (sqlite3.OperationalError, LeaseContentionError):
-                pass
+                fallback = discover_host_level1(client_name, store=None)
+                fallback.pop("registration_hint", None)
+                fallback["needs_registration"] = False
+                fallback["profile_status"] = "unavailable"
+                fallback["profile_lookup_degraded"] = True
+                return fallback
         return discover_host_level1(client_name, store=None)
 
     def _resolve_tool_handler(self, name: Any) -> Callable[[dict[str, Any]], dict[str, Any]] | None:
