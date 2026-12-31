@@ -171,6 +171,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre = sub.add_parser("pre-commit", aliases=["check"], help="Run staged pre-commit check via GateSpine (BiteLock or Python)")
     _check_options(p_pre)
 
+    p_snap = sub.add_parser("snapshot", help="Emit read-only staged gate snapshot (riglock-snapshot-v1)")
+    p_snap.add_argument("--repo", default=".", help="Target git repository root")
+    p_snap.add_argument("--json", action="store_true", help="Emit structured JSON output")
+    p_snap.add_argument("--details", action="store_true", help="Include independent read-only coordination and ledger sections")
+
     p_init = sub.add_parser("init", help="Run the 5-step RigLock interactive setup wizard")
     add_wizard_arguments(p_init)
 
@@ -1003,6 +1008,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     configure_utf8_stdio()
     tokens = list(sys.argv[1:] if argv is None else argv)
+    if tokens[:1] == ["snapshot"]:
+        from riglock.tasks.gate_snapshot import run_snapshot
+
+        snap_parser = argparse.ArgumentParser(prog="riglock snapshot")
+        snap_parser.add_argument("--repo", default=".", help="Target git repository root")
+        snap_parser.add_argument("--json", action="store_true", help="Emit structured JSON output")
+        snap_parser.add_argument("--details", action="store_true", help="Include independent read-only coordination and ledger sections")
+        return run_snapshot(snap_parser.parse_args(tokens[1:]))
     if tokens[:1] == ["check"]:
         parser = argparse.ArgumentParser(prog="riglock check")
         _check_options(parser)
@@ -1029,7 +1042,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         except (ValueError, OSError, KeyError, TypeError) as exc:
             return _emit_json({"status": "error", "message": str(exc)})
 
-    if args.command not in ("config", "upgrade", "defaults", "apply", "mcp", "solve", "detect", "check", "pack", "hotspots"):
+    if args.command not in ("config", "upgrade", "defaults", "apply", "mcp", "solve", "detect", "check", "snapshot", "pack", "hotspots"):
         from riglock.lifecycle import maybe_lazy_refresh_repo
         from riglock.updater import maybe_notify_update
 
@@ -1328,6 +1341,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             hmac_key_file=args.hmac_key_file,
             manifest=args.manifest,
         )
+
+    if args.command == "snapshot":
+        from riglock.tasks.gate_snapshot import run_snapshot
+
+        return run_snapshot(args)
 
     if args.command in ("pre-commit", "check"):
         return _handle_check_command(parser, args)

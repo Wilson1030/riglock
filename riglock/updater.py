@@ -115,18 +115,16 @@ def is_newer_version(latest: str, current: str) -> bool:
 
 
 def classify_update_tier(current: str, latest: str) -> str:
-    """Classify update tier: 'none', 'minor' (silent eligible), or 'major' (consent required).
+    """Classify update tier: 'none', 'minor' (patch-only silent eligible), or 'major' (consent required).
 
-    Pre-1.0 rule: patch within same 0.N.* line is 'minor'; cross-0.N is 'major'.
-    Post-1.0 rule: minor/patch within same M.* line is 'minor'; cross-M is 'major'.
+    Strict patch-only policy: only same major.minor with higher patch qualifies as 'minor'.
+    Any minor bump (0.N -> 0.(N+1), 1.N -> 1.(N+1)) or major bump requires explicit consent.
     """
     cur = parse_semver(current)
     lat = parse_semver(latest)
     if cur is None or lat is None or lat <= cur:
         return "none"
-    if cur[0] == 0 and lat[0] == 0:
-        return "minor" if lat[1] == cur[1] else "major"
-    return "minor" if lat[0] == cur[0] else "major"
+    return "minor" if (lat[0] == cur[0] and lat[1] == cur[1] and lat[2] > cur[2]) else "major"
 
 
 def is_pinned_blocking(latest: str, pinned_version: str | None) -> bool:
@@ -1081,6 +1079,7 @@ def maybe_notify_update(
             and not dry_run
             and not is_ci_env()
             and not _env_truthy(os.environ, "RIGLOCK_NO_UPDATE_CHECK")
+            and not _env_truthy(os.environ, "RIGLOCK_NO_AUTO_UPDATE")
             and cfg.get("update_check", True)
         ):
             method = detect_install_method()

@@ -33,6 +33,7 @@ const PYTHON_FORWARD_COMMANDS = new Set([
   "ratchet",
   "render",
   "skeleton",
+  "snapshot",
   "solve",
   "stats",
   "task",
@@ -78,6 +79,7 @@ Commands:
   invariant       Self-compiling portable invariants (add, verify, check)
   promote         Promote a failure pattern into a self-verifying invariant or custom diff rule
   check           Run staged 0-token pre-commit check (alias for pre-commit)
+  snapshot        Emit read-only staged gate snapshot (riglock-snapshot-v1)
   pre-commit      Run staged 0-token pre-commit check
 
 Options:

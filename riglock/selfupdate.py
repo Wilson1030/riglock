@@ -100,9 +100,11 @@ def _classify_tier(current: str, latest: str) -> str:
     lat = _parse_semver(latest)
     if cur is None or lat is None or lat <= cur:
         return "none"
-    if cur[0] == 0 and lat[0] == 0:
-        return "minor" if lat[1] == cur[1] else "major"
-    return "minor" if lat[0] == cur[0] else "major"
+    return "minor" if (lat[0] == cur[0] and lat[1] == cur[1] and lat[2] > cur[2]) else "major"
+
+
+def _no_auto_update_env() -> bool:
+    return os.environ.get("RIGLOCK_NO_AUTO_UPDATE", "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def is_process_alive(pid: int) -> bool:
@@ -460,6 +462,9 @@ def _handle_auto_mode(args: argparse.Namespace, home: Path, install_dir: Path, s
         journal["major_offer"] = {"version": latest, "current": args.current_version, "headline": headline, "offered_at": now_ts}
         journal["last_result"] = "offered"
         return {"kind": "major_available", "current_version": args.current_version, "latest_version": latest, "headline": headline} if tier == "major" else None
+    if _no_auto_update_env():
+        journal["last_result"] = "blocked_by_env"
+        return None
     res = _install_npm_exact(latest) if args.method == "npm-global" else _install_archive_exact(latest, install_dir, home)
     return _record_minor_result(journal, res, args, latest, headline, now_ts)
 

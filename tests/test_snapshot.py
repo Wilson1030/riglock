@@ -1,0 +1,258 @@
+"""Tests for `riglock snapshot` (`riglock-snapshot-v1`), stats exit-1 parity, and strict patch-only auto-update."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+
+from riglock import events
+from riglock.cli import main as cli_main
+from riglock.selfupdate import _classify_tier, _handle_auto_mode
+from riglock.storage.store import StateStore
+from riglock.tasks import claims, lander
+from riglock.tasks.ledger import repo_state_dir
+from riglock.tasks.gate_snapshot import SNAPSHOT_SCHEMA, collect_snapshot, exit_code_for_snapshot_status
+from riglock.updater import classify_update_tier, maybe_notify_update
+
+
+def _init_git_repo(repo: Path, *, commit_initial: bool = True) -> None:
+    repo.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    if commit_initial:
+        (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+
+class SnapshotCommandTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.state_root = self.root / "state"
+        self.riglock_home = self.root / "home"
+        self.state_root.mkdir()
+        self.riglock_home.mkdir()
+        self._env_patch = patch.dict(
+            os.environ,
+            {
+                "RIGLOCK_TASK_STATE_ROOT": str(self.state_root),
+                "RIGLOCK_HOME": str(self.riglock_home),
+            },
+            clear=False,
+        )
+        self._env_patch.start()
+
+    def tearDown(self) -> None:
+        self._env_patch.stop()
+        self._tmp.cleanup()
+
+    def test_idle_empty_stage_with_unstaged_edits_never_false_green(self) -> None:
+        repo = self.root / "idle-repo"
+        _init_git_repo(repo)
+        (repo / "README.md").write_text("# Unstaged change\n", encoding="utf-8")
+        snap = collect_snapshot(repo)
+        self.assertEqual(snap["schema"], SNAPSHOT_SCHEMA)
+        self.assertEqual(snap["status"], "idle")
+        self.assertEqual(snap["staged_files"], 0)
+        self.assertEqual(snap["checked_files"], 0)
+        self.assertFalse(snap["unborn_head"])
+        self.assertIsNotNone(snap["head"])
+        self.assertEqual(exit_code_for_snapshot_status(snap["status"]), 0)
+        self.assertEqual(list(self.state_root.rglob("*")), [])
+        self.assertFalse((repo / ".riglock" / "state.db").exists())
+
+    def test_non_applicable_staged_diff_never_reports_pass(self) -> None:
+        repo = self.root / "txt-repo"
+        _init_git_repo(repo)
+        (repo / "notes.txt").write_text("hello world\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "notes.txt"], check=True)
+        snap = collect_snapshot(repo)
+        self.assertEqual(snap["status"], "unavailable")
+        self.assertEqual(snap["staged_files"], 1)
+        self.assertEqual(snap["checked_files"], 0)
+        self.assertIn("0 applicable checks", snap["unavailable_reason"] or "")
+        self.assertEqual(exit_code_for_snapshot_status(snap["status"]), 2)
+
+    def test_pass_and_fail_and_unborn_head(self) -> None:
+        repo = self.root / "unborn-repo"
+        _init_git_repo(repo, commit_initial=False)
+        (repo / "ok.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "ok.py"], check=True)
+        snap_ok = collect_snapshot(repo)
+        self.assertTrue(snap_ok["unborn_head"])
+        self.assertIsNone(snap_ok["head"])
+        self.assertEqual(snap_ok["status"], "pass")
+        self.assertEqual(snap_ok["checked_files"], 1)
+        self.assertEqual(exit_code_for_snapshot_status(snap_ok["status"]), 0)
+
+        (repo / "bad.py").write_text("def broken(:\n    pass\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "bad.py"], check=True)
+        snap_fail = collect_snapshot(repo)
+        self.assertEqual(snap_fail["status"], "fail")
+        self.assertGreaterEqual(snap_fail["violation_count"], 1)
+        self.assertEqual(snap_fail["violations"][0]["rule"], "SYNTAX_ERROR")
+        self.assertEqual(snap_fail["violations"][0]["path"], "bad.py")
+        self.assertEqual(exit_code_for_snapshot_status(snap_fail["status"]), 1)
+
+    def test_before_after_fingerprint_mismatch_returns_stale_even_when_empty(self) -> None:
+        repo = self.root / "stale-repo"
+        _init_git_repo(repo)
+        fp_a = {
+            "head": "a" * 40,
+            "unborn_head": False,
+            "index_generation": (1, 2, 3),
+            "raw_meta": "",
+            "cached_diff": "",
+            "staged_fingerprint": "1" * 64,
+            "policy": {},
+            "policy_fingerprint": "2" * 64,
+        }
+        fp_b = {**fp_a, "staged_fingerprint": "9" * 64}
+        with patch("riglock.tasks.gate_snapshot._read_fingerprints", side_effect=[(fp_a, None), (fp_b, None)]):
+            snap = collect_snapshot(repo)
+        self.assertEqual(snap["status"], "stale")
+        self.assertEqual(exit_code_for_snapshot_status(snap["status"]), 2)
+
+    def test_details_missing_empty_ok_unverified_and_error_never_overwrite_gate(self) -> None:
+        repo = self.root / "details-repo"
+        _init_git_repo(repo)
+        (repo / "ok.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "ok.py"], check=True)
+
+        # Missing coordination DB & missing ledger
+        s_missing = collect_snapshot(repo, details=True)
+        self.assertEqual(s_missing["status"], "pass")
+        self.assertEqual(s_missing["coordination"]["source_status"], "missing")
+        self.assertEqual(s_missing["ledger"]["source_status"], "missing")
+        self.assertFalse((repo / ".riglock" / "state.db").exists())
+
+        # Create DB with active claim + expired claim + queued + bounced land entries
+        db_path = repo / ".riglock" / "state.db"
+        store = StateStore(db_path)
+        claims._ensure_table(store)
+        lander._ensure_table(store)
+        with closing(sqlite3.connect(db_path)) as conn:
+            conn.execute("INSERT INTO scope_claims VALUES ('c1','o','i','[]',0,9999999999,'active')")
+            conn.execute("INSERT INTO scope_claims VALUES ('c2','o','i','[]',0,1,'active')")
+            conn.execute("INSERT INTO land_queue (entry_id,candidate_ref,target_branch,owner,issue_or_pr,status,result_json,enqueued_at,updated_at) VALUES ('l1','r','main','o','i','queued','{}',0,0)")
+            conn.execute("INSERT INTO land_queue (entry_id,candidate_ref,target_branch,owner,issue_or_pr,status,result_json,enqueued_at,updated_at) VALUES ('l2','r','main','o','i','bounced','{}',0,0)")
+            conn.commit()
+
+        # Record valid event then verify ok
+        events.record(repo, "chg1", True, 12.0, [])
+        s_ok = collect_snapshot(repo, details=True)
+        self.assertEqual(s_ok["status"], "pass")
+        self.assertEqual(s_ok["coordination"]["source_status"], "ok")
+        self.assertEqual(s_ok["coordination"]["active_claims"], 1)
+        self.assertEqual(s_ok["coordination"]["queued_land"], 1)
+        self.assertEqual(s_ok["ledger"]["source_status"], "ok")
+        self.assertIs(s_ok["ledger"]["ledger_verified"], True)
+        self.assertEqual(s_ok["ledger"]["event_count"], 1)
+
+        # Tamper ledger -> UNVERIFIED, gate status MUST remain pass
+        ev_file = repo_state_dir(repo, self.state_root) / "checks" / "events.jsonl"
+        ev_file.write_text(ev_file.read_text(encoding="utf-8") + "{corrupt}\n", encoding="utf-8")
+        s_tampered = collect_snapshot(repo, details=True)
+        self.assertEqual(s_tampered["status"], "pass")
+        self.assertEqual(s_tampered["ledger"]["source_status"], "unverified")
+        self.assertIs(s_tampered["ledger"]["ledger_verified"], False)
+
+        # Corrupt DB -> coordination error, gate status MUST remain pass
+        db_path.write_bytes(b"not a sqlite database")
+        s_db_err = collect_snapshot(repo, details=True)
+        self.assertEqual(s_db_err["status"], "pass")
+        self.assertEqual(s_db_err["coordination"]["source_status"], "error")
+
+    def test_cli_snapshot_short_circuits_before_updater_and_lazy_refresh(self) -> None:
+        repo = self.root / "cli-repo"
+        _init_git_repo(repo)
+        with patch("riglock.updater.maybe_notify_update") as mock_upd, patch(
+            "riglock.lifecycle.maybe_lazy_refresh_repo"
+        ) as mock_lazy:
+            code = cli_main(["snapshot", "--repo", str(repo), "--json"])
+        self.assertEqual(code, 0)
+        mock_upd.assert_not_called()
+        mock_lazy.assert_not_called()
+
+    def test_stats_json_tampered_ledger_exits_1_with_ledger_verified_false(self) -> None:
+        repo = self.root / "stats-tamper-repo"
+        _init_git_repo(repo)
+        events.record(repo, "chg1", True, 10.0, [])
+        ev_file = repo_state_dir(repo, self.state_root) / "checks" / "events.jsonl"
+        ev_file.write_text(ev_file.read_text(encoding="utf-8") + "{bad}\n", encoding="utf-8")
+
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent)
+        proc = subprocess.run(
+            [sys.executable, "-B", "-m", "riglock", "stats", "--repo", str(repo), "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertIs(payload["ledger_verified"], False)
+
+    def test_patch_only_semver_tiering_and_no_auto_update_env(self) -> None:
+        cases = [
+            ("0.6.0", "0.6.1", "minor"),
+            ("0.6.0", "0.7.0", "major"),
+            ("0.9.9", "1.0.0", "major"),
+            ("1.0.0", "1.0.1", "minor"),
+            ("1.0.0", "1.1.0", "major"),
+            ("1.2.3", "2.0.0", "major"),
+            ("0.6.0", "0.6.0", "none"),
+            ("0.6.1", "0.6.0", "none"),
+        ]
+        for cur, lat, expected in cases:
+            self.assertEqual(classify_update_tier(cur, lat), expected, f"updater {cur}->{lat}")
+            self.assertEqual(_classify_tier(cur, lat), expected, f"selfupdate {cur}->{lat}")
+
+        with patch.dict(
+            os.environ,
+            {"CI": "", "GITHUB_ACTIONS": "", "PYTEST_CURRENT_TEST": "", "RIGLOCK_NO_AUTO_UPDATE": "1"},
+        ):
+            with patch("riglock.updater.spawn_background_updater") as mock_spawn:
+                res = maybe_notify_update(interactive_tty=False)
+            self.assertFalse(res["spawned"])
+            mock_spawn.assert_not_called()
+
+            # Detached selfupdate also honors RIGLOCK_NO_AUTO_UPDATE=1
+            state_path = self.riglock_home / "update_state.json"
+            state_path.write_text(json.dumps({"update_check": True, "auto_update": True}), encoding="utf-8")
+            fake_args = type(
+                "Args",
+                (),
+                {"method": "archive", "current_version": "0.6.0", "install_dir": str(self.root)},
+            )()
+            journal: dict[str, object] = {}
+            with patch("riglock.selfupdate._fetch_latest_version", return_value=("0.6.1", "github", "")), patch(
+                "riglock.selfupdate._install_archive_exact"
+            ) as mock_inst:
+                out = _handle_auto_mode(
+                    fake_args,
+                    self.riglock_home,
+                    self.root,
+                    state_path,
+                    {"update_check": True, "auto_update": True},
+                    journal,
+                )
+            self.assertIsNone(out)
+            self.assertEqual(journal.get("last_result"), "blocked_by_env")
+            mock_inst.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
