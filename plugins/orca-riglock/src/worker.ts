@@ -23,7 +23,10 @@ export interface OrcaWorkerLike {
     has(method: string): boolean;
   };
   readonly panels: {
-    handle(name: string, handler: (input: unknown) => unknown): { dispose(): void };
+    handle(
+      name: string,
+      handler: (input: unknown, ctx?: { readonly signal?: AbortSignal }) => unknown,
+    ): { dispose(): void };
     post(event: string, payload?: unknown): void;
   };
   readonly commands: {
@@ -60,6 +63,7 @@ export function configureWorkerForTests(opts: WorkerRuntimeOptions): void {
 let generation = 0;
 let lookupSeq = 0;
 let focusExplicitlySet = false;
+let focusTransitionPending = false;
 let activeWorkspaceId: string | null = null;
 let activeWorkspaceListId: string | null = null;
 let activeWorkspaceName: string | null = null;
@@ -71,6 +75,7 @@ let activeCliMissing = false;
 let activeDetailsStale = false;
 let activeError: string | null = null;
 let recheckEnabled = false;
+let recheckEnabledAt = 0;
 let lastKnownGateStatus: SnapshotStatus | null = null;
 let inFlightController: AbortController | null = null;
 let inFlightPromise: Promise<WorkerViewState> | null = null;
@@ -93,7 +98,7 @@ function isCliAvailable(): boolean {
     runtimeOpts.cliPrefixArgs ?? [],
     runtimeOpts.env ?? process.env,
   );
-  return resolved.command !== null;
+  return resolved.command !== null && isAbsolute(resolved.command);
 }
 
 function buildViewState(): WorkerViewState {
@@ -161,7 +166,9 @@ function resetToWorkspace(
   activeWorkspaceListId = canonicalRoot ? id : null;
   activeWorkspaceName = name;
   activeCanonicalRoot = canonicalRoot;
+  focusTransitionPending = false;
   recheckEnabled = false;
+  recheckEnabledAt = 0;
   lastKnownGateStatus = null;
   activeDetailsStale = false;
   activeError = null;
@@ -255,6 +262,8 @@ async function runRefresh(
           }
         : result.snapshot;
 
+      // Advance generation on every snapshot replacement so stale openViolation calls fail closed.
+      generation += 1;
       activeSnapshot = nextSnapshot;
       activeHasRun = true;
       activeFromCache = false;
@@ -265,11 +274,15 @@ async function runRefresh(
 
       if (result.cliMissing && recheckEnabled) {
         recheckEnabled = false;
+        recheckEnabledAt = 0;
       }
 
       const nextStatus = nextSnapshot.status;
       if (nextStatus === "idle" || nextStatus === "pass" || nextStatus === "fail") {
         lastKnownGateStatus = nextStatus;
+      } else {
+        // Reset baseline on indeterminate results (stale/unavailable) so recovery stays quiet.
+        lastKnownGateStatus = null;
       }
 
       if (
@@ -356,7 +369,10 @@ async function handleOpenViolation(
   return { opened: true };
 }
 
-async function handleGenerateReport(input: unknown): Promise<ReportResult> {
+async function handleGenerateReport(
+  input: unknown,
+  requestSignal?: AbortSignal,
+): Promise<ReportResult> {
   const req = (input && typeof input === "object" ? input : {}) as { generation?: unknown };
   if (typeof req.generation !== "number" || req.generation !== generation) {
     return { status: "unavailable", error: "Stale view generation; refresh first." };
@@ -364,9 +380,12 @@ async function handleGenerateReport(input: unknown): Promise<ReportResult> {
   if (!activeWorkspaceId || !activeCanonicalRoot) {
     return { status: "unavailable", error: "No focused local workspace." };
   }
+  if (requestSignal?.aborted) {
+    return { status: "unavailable", error: "Report cancelled." };
+  }
   const runGen = generation;
   const runRoot = activeCanonicalRoot;
-  const res = await runStatsHtmlReportCli(runRoot, runtimeOpts);
+  const res = await runStatsHtmlReportCli(runRoot, { ...runtimeOpts, signal: requestSignal });
   if (runGen !== generation || runRoot !== activeCanonicalRoot) {
     return { status: "unavailable", error: "Workspace changed while generating report." };
   }
@@ -387,6 +406,7 @@ async function handleSetRecheck(
   const wantEnabled = Boolean(req.enabled);
   if (!wantEnabled) {
     recheckEnabled = false;
+    recheckEnabledAt = 0;
     recheckPending = false;
     syncUi(orca);
     return { enabled: false };
@@ -398,6 +418,7 @@ async function handleSetRecheck(
     return { enabled: false, error: "Compatible RigLock CLI is unavailable." };
   }
   recheckEnabled = true;
+  recheckEnabledAt = Date.now();
   seenDoneEvents.clear();
   syncUi(orca);
   await runRefresh(orca, { details: false, fromRecheck: false });
@@ -422,7 +443,9 @@ export default function activate(orca: OrcaWorkerLike): void {
     return runRefresh(orca, { details, fromRecheck: false });
   });
   orca.panels.handle("riglock.openViolation", (input: unknown) => handleOpenViolation(orca, input));
-  orca.panels.handle("riglock.generateReport", (input: unknown) => handleGenerateReport(input));
+  orca.panels.handle("riglock.generateReport", (input: unknown, ctx) =>
+    handleGenerateReport(input, ctx?.signal),
+  );
   orca.panels.handle("riglock.setRecheck", (input: unknown) => handleSetRecheck(orca, input));
 
   orca.commands.register("refresh", async () => {
@@ -434,24 +457,29 @@ export default function activate(orca: OrcaWorkerLike): void {
     focusExplicitlySet = true;
     const ctx = (event as { context?: { workspaceId?: string | null } } | null)?.context;
     const nextId = ctx?.workspaceId ?? null;
-    const seq = ++lookupSeq;
     if (!nextId) {
+      lookupSeq += 1;
+      focusTransitionPending = false;
       if (activeWorkspaceId === null && activeCanonicalRoot === null) return;
       resetToWorkspace(orca, null, null, null);
       return;
     }
+    if (nextId === activeWorkspaceId && !focusTransitionPending && activeCanonicalRoot !== null) {
+      // Dedup same-workspace terminal open/close/rename events.
+      return;
+    }
+    // Synchronously invalidate previous workspace state before awaiting workspace.list.
+    const seq = ++lookupSeq;
+    resetToWorkspace(orca, null, null, null);
+    focusTransitionPending = true;
     void lookupWorkspace(orca, nextId).then((row) => {
       if (seq !== lookupSeq) return;
+      focusTransitionPending = false;
       if (!row) {
-        if (activeWorkspaceId === null && activeCanonicalRoot === null) return;
         resetToWorkspace(orca, null, null, null);
         return;
       }
       const nextCanonical = canonicalizeLocal(row.path);
-      if (nextId === activeWorkspaceId && nextCanonical === activeCanonicalRoot) {
-        // Dedup same-workspace terminal open/close/rename events.
-        return;
-      }
       resetToWorkspace(orca, row.id, row.name ?? null, nextCanonical);
     });
   });
@@ -468,7 +496,14 @@ export default function activate(orca: OrcaWorkerLike): void {
     if (typeof payload.workspaceListId !== "string" || payload.workspaceListId !== activeWorkspaceListId) {
       return;
     }
-    const dedupKey = `${String(payload.paneKey ?? "")}:${String(payload.receivedAt ?? "")}`;
+    if (
+      typeof payload.receivedAt !== "number" ||
+      !Number.isFinite(payload.receivedAt) ||
+      payload.receivedAt < recheckEnabledAt
+    ) {
+      return;
+    }
+    const dedupKey = `${String(payload.paneKey ?? "")}:${String(payload.receivedAt)}`;
     if (!recordDoneEvent(dedupKey)) return;
     void runRefresh(orca, { details: false, fromRecheck: true });
   });
@@ -479,6 +514,7 @@ export function deactivate(): void {
   generation += 1;
   lookupSeq += 1;
   focusExplicitlySet = false;
+  focusTransitionPending = false;
   activeWorkspaceId = null;
   activeWorkspaceListId = null;
   activeWorkspaceName = null;
@@ -490,6 +526,7 @@ export function deactivate(): void {
   activeDetailsStale = false;
   activeError = null;
   recheckEnabled = false;
+  recheckEnabledAt = 0;
   lastKnownGateStatus = null;
   seenDoneEvents.clear();
   snapshotCache.clear();

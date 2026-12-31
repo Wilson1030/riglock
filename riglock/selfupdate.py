@@ -39,6 +39,7 @@ GITHUB_RELEASE_BASE = "https://github.com/Wilson1030/RigLock/releases/download"
 MANAGED_MARKER = ".riglock-managed-install"
 MANAGED_MARKER_VALUE = "riglock-installer-v1"
 _SEMVER_RE = re.compile(r"^[vV]?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
+_STABLE_SEMVER_RE = re.compile(r"^[vV]?(\d+)\.(\d+)\.(\d+)$")
 
 
 def _riglock_home() -> Path:
@@ -95,11 +96,17 @@ def _parse_semver(version: str) -> tuple[int, int, int] | None:
     return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
 
 
+def _is_stable_semver(version: str) -> bool:
+    return isinstance(version, str) and bool(_STABLE_SEMVER_RE.match(version.strip()))
+
+
 def _classify_tier(current: str, latest: str) -> str:
     cur = _parse_semver(current)
     lat = _parse_semver(latest)
     if cur is None or lat is None or lat <= cur:
         return "none"
+    if not _is_stable_semver(latest):
+        return "major"
     return "minor" if (lat[0] == cur[0] and lat[1] == cur[1] and lat[2] > cur[2]) else "major"
 
 
@@ -445,6 +452,9 @@ def _record_minor_result(journal: dict[str, Any], res: dict[str, Any], args: arg
 
 
 def _handle_auto_mode(args: argparse.Namespace, home: Path, install_dir: Path, state_path: Path, state: dict[str, Any], journal: dict[str, Any]) -> dict[str, str] | None:
+    if _no_auto_update_env():
+        journal["last_result"] = "blocked_by_env"
+        return None
     if not state.get("update_check", True) or args.method in ("git-clone", "ephemeral", "unknown"):
         return None
     latest, source, headline = _fetch_latest_version(args.current_version)
@@ -458,13 +468,10 @@ def _handle_auto_mode(args: argparse.Namespace, home: Path, install_dir: Path, s
     tier = _classify_tier(args.current_version, latest)
     if tier == "none" or _record_pin_check(journal, state_fresh.get("pinned_version"), latest):
         return None
-    if tier == "major" or not bool(state_fresh.get("auto_update", False)):
+    if tier == "major" or not _is_stable_semver(latest) or not bool(state_fresh.get("auto_update", False)):
         journal["major_offer"] = {"version": latest, "current": args.current_version, "headline": headline, "offered_at": now_ts}
         journal["last_result"] = "offered"
         return {"kind": "major_available", "current_version": args.current_version, "latest_version": latest, "headline": headline} if tier == "major" else None
-    if _no_auto_update_env():
-        journal["last_result"] = "blocked_by_env"
-        return None
     res = _install_npm_exact(latest) if args.method == "npm-global" else _install_archive_exact(latest, install_dir, home)
     return _record_minor_result(journal, res, args, latest, headline, now_ts)
 

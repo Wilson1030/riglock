@@ -57,6 +57,7 @@ _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
 _NULLISH = frozenset({"", "none", "null", "nil"})
 _SEMVER_RE = re.compile(r"^[vV]?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
+_STABLE_SEMVER_RE = re.compile(r"^[vV]?(\d+)\.(\d+)\.(\d+)$")
 
 _JOURNAL_KEYS = (
     "last_attempt_at",
@@ -114,16 +115,23 @@ def is_newer_version(latest: str, current: str) -> bool:
     return lat > cur
 
 
-def classify_update_tier(current: str, latest: str) -> str:
-    """Classify update tier: 'none', 'minor' (patch-only silent eligible), or 'major' (consent required).
+def is_stable_semver(version: str) -> bool:
+    """Return True iff version is strict stable X.Y.Z without prerelease or build suffixes."""
+    return isinstance(version, str) and bool(_STABLE_SEMVER_RE.match(version.strip()))
 
-    Strict patch-only policy: only same major.minor with higher patch qualifies as 'minor'.
-    Any minor bump (0.N -> 0.(N+1), 1.N -> 1.(N+1)) or major bump requires explicit consent.
+
+def classify_update_tier(current: str, latest: str) -> str:
+    """Classify update tier: 'none', 'minor' (stable patch-only silent eligible), or 'major' (consent required).
+
+    Strict patch-only policy: only stable same major.minor with higher patch qualifies as 'minor'.
+    Prereleases, minor bumps (0.N -> 0.(N+1), 1.N -> 1.(N+1)), and major bumps require explicit consent.
     """
     cur = parse_semver(current)
     lat = parse_semver(latest)
     if cur is None or lat is None or lat <= cur:
         return "none"
+    if not is_stable_semver(latest):
+        return "major"
     return "minor" if (lat[0] == cur[0] and lat[1] == cur[1] and lat[2] > cur[2]) else "major"
 
 
@@ -956,7 +964,8 @@ def run_self_upgrade(
     tier = classify_update_tier(current_version, str(latest))
     if tier == "major":
         accepted = (accept_major or "").strip().lstrip("vV")
-        if not accepted or parse_semver(accepted) != parse_semver(str(latest)):
+        target_exact = str(latest).strip().lstrip("vV")
+        if not accepted or accepted != target_exact:
             return {
                 **info,
                 "status": "major_consent_required",

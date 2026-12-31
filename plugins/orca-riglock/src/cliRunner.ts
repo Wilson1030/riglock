@@ -234,7 +234,11 @@ export function resolveCliInvocation(
   const trimmed = command.trim();
   if (!trimmed) return { command: null, prefixArgs: [], error: "CLI command is empty.", missing: true };
   const pathVal = Object.entries(env).find(([k]) => k.toUpperCase() === "PATH")?.[1] ?? "";
-  const dirs = pathVal.split(delimiter).map((d) => d.trim().replace(/^"(.*)"$/, "$1")).filter(Boolean);
+  // Only accept absolute PATH directories so cwd changes never redirect the binary.
+  const dirs = pathVal
+    .split(delimiter)
+    .map((d) => d.trim().replace(/^"(.*)"$/, "$1"))
+    .filter((d) => d.length > 0 && isAbsolute(d));
 
   if (platform === "win32") {
     const ext = extname(trimmed).toLowerCase();

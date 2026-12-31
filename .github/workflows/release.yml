@@ -124,6 +124,7 @@ jobs:
       - name: Create draft GitHub Release with verified assets
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.build-and-verify.outputs.tag }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
@@ -132,6 +133,7 @@ jobs:
             draft_flag="--draft"
           fi
           gh release create "$TAG" dist-release/* \
+            --repo "$GH_REPO" \
             --title "RigLock $TAG" \
             --generate-notes \
             $draft_flag

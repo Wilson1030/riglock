@@ -229,16 +229,17 @@ class SnapshotCommandTests(unittest.TestCase):
             self.assertFalse(res["spawned"])
             mock_spawn.assert_not_called()
 
-            # Detached selfupdate also honors RIGLOCK_NO_AUTO_UPDATE=1
+            # Detached selfupdate also honors RIGLOCK_NO_AUTO_UPDATE=1 BEFORE transport or state writes
             state_path = self.riglock_home / "update_state.json"
-            state_path.write_text(json.dumps({"update_check": True, "auto_update": True}), encoding="utf-8")
+            state_bytes = json.dumps({"update_check": True, "auto_update": True}).encode("utf-8")
+            state_path.write_bytes(state_bytes)
             fake_args = type(
                 "Args",
                 (),
                 {"method": "archive", "current_version": "0.6.0", "install_dir": str(self.root)},
             )()
             journal: dict[str, object] = {}
-            with patch("riglock.selfupdate._fetch_latest_version", return_value=("0.6.1", "github", "")), patch(
+            with patch("riglock.selfupdate._fetch_latest_version", return_value=("0.6.1", "github", "")) as mock_fetch, patch(
                 "riglock.selfupdate._install_archive_exact"
             ) as mock_inst:
                 out = _handle_auto_mode(
@@ -251,7 +252,113 @@ class SnapshotCommandTests(unittest.TestCase):
                 )
             self.assertIsNone(out)
             self.assertEqual(journal.get("last_result"), "blocked_by_env")
+            mock_fetch.assert_not_called()
+            self.assertEqual(state_path.read_bytes(), state_bytes)
             mock_inst.assert_not_called()
+
+    def test_b1_zero_temp_writes_with_toolchain_policy_and_live_wal(self) -> None:
+        repo = self.root / "b1-repo"
+        _init_git_repo(repo)
+        (repo / "bad.py").write_text("def broken(:\n    pass\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "bad.py"], check=True)
+        policy = repo / ".project" / "RISK_POLICY.json"
+        policy.parent.mkdir(parents=True, exist_ok=True)
+        policy.write_text('{"toolchain":{"require_tools":["ruff"]}}', encoding="utf-8")
+
+        db_path = repo / ".riglock" / "state.db"
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        writer = sqlite3.connect(db_path)
+        try:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("CREATE TABLE scope_claims(status, expires_at)")
+            writer.execute("INSERT INTO scope_claims VALUES (?, ?)", ("active", 9999999999.0))
+            writer.commit()
+            self.assertTrue(db_path.with_name("state.db-wal").is_file())
+            before = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in sorted(db_path.parent.iterdir())}
+
+            tracked: list[tuple[str, str]] = []
+
+            def watch(event: str, args: tuple[object, ...]) -> None:
+                if event in {"os.mkdir", "shutil.copyfile"}:
+                    tracked.append((event, str(args[0])))
+
+            sys.addaudithook(watch)
+            snap = collect_snapshot(repo, details=True)
+            after = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in sorted(db_path.parent.iterdir())}
+            self.assertEqual(snap["status"], "fail")
+            self.assertEqual(snap["coordination"]["active_claims"], 1)
+            self.assertEqual(before, after)
+            self.assertEqual(tracked, [], f"Unexpected filesystem writes during snapshot: {tracked}")
+        finally:
+            writer.close()
+
+    def test_b2_missing_head_mac_anchor_emits_unverified(self) -> None:
+        repo = self.root / "b2-repo"
+        _init_git_repo(repo)
+        (repo / "bad.py").write_text("def broken(:\n    pass\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "bad.py"], check=True)
+        events.record(repo, "chg1", True, 5.0, [])
+        check_dir = repo_state_dir(repo, self.state_root) / "checks"
+        (check_dir / "head.mac").unlink()
+
+        snap = collect_snapshot(repo, details=True)
+        self.assertEqual(snap["status"], "fail")
+        self.assertEqual(exit_code_for_snapshot_status(snap["status"]), 1)
+        self.assertEqual(snap["ledger"]["source_status"], "unverified")
+        self.assertIs(snap["ledger"]["ledger_verified"], False)
+
+    def test_b5_prerelease_blocked_and_exact_major_consent_required(self) -> None:
+        from riglock.updater import run_self_upgrade
+
+        self.assertEqual(classify_update_tier("0.6.0", "0.6.1-rc.1"), "major")
+        self.assertEqual(_classify_tier("0.6.0", "0.6.1-rc.1"), "major")
+
+        state_path = self.riglock_home / "update_state.json"
+        state_path.write_text(json.dumps({"update_check": True, "auto_update": True}), encoding="utf-8")
+        fake_args = type(
+            "Args",
+            (),
+            {"method": "npm-global", "current_version": "0.6.0", "install_dir": str(self.root)},
+        )()
+        with patch.dict(os.environ, {"RIGLOCK_NO_AUTO_UPDATE": ""}), patch(
+            "riglock.selfupdate._fetch_latest_version", return_value=("0.6.1-rc.1", "npm", "")
+        ), patch("riglock.selfupdate._install_npm_exact") as mock_inst:
+            journal: dict[str, object] = {}
+            _handle_auto_mode(
+                fake_args, self.riglock_home, self.root, state_path, {"update_check": True, "auto_update": True}, journal
+            )
+            mock_inst.assert_not_called()
+
+        for target in ("0.7.0", "1.0.0"):
+            with patch("riglock.updater.load_journal", return_value={}), patch(
+                "riglock.updater.check_for_update",
+                return_value={"status": "ok", "latest": target, "update_available": True},
+            ), patch("riglock.updater.install_version", return_value={"status": "upgraded"}) as mock_install:
+                alias = run_self_upgrade(
+                    current_version="0.6.0",
+                    yes=True,
+                    accept_major=f"{target}-rc.1",
+                    install_method="npm-global",
+                    package_root=self.root,
+                )
+                self.assertEqual(alias["status"], "major_consent_required")
+                mock_install.assert_not_called()
+
+                exact = run_self_upgrade(
+                    current_version="0.6.0",
+                    accept_major=target,
+                    install_method="npm-global",
+                    package_root=self.root,
+                )
+                self.assertEqual(exact["status"], "upgraded")
+                mock_install.assert_called_once()
+
+    def test_b7_release_workflow_sets_gh_repo(self) -> None:
+        wf = (Path(__file__).resolve().parent.parent / ".github" / "workflows" / "release.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("GH_REPO: ${{ github.repository }}", wf)
+        self.assertIn('--repo "$GH_REPO"', wf)
 
 
 if __name__ == "__main__":

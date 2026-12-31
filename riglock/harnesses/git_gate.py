@@ -3431,6 +3431,7 @@ def evaluate_staged_read_only(
     source_override: dict[str, str] | None = None,
     typecheck: bool = False,
     require_tools: Sequence[str] = (),
+    run_toolchain: bool = True,
 ) -> dict[str, Any]:
     """Shared read-only staged evaluation used by both pre-commit check and snapshot."""
     blobs = _snapshot_blobs(repo, raw, cached_diff)
@@ -3456,11 +3457,12 @@ def evaluate_staged_read_only(
     violations.extend(check_custom_diff_rules(repo, policy, ("--cached",), diff_text=cached_diff))
     enforced_packs, pack_digest = failure_packs.snapshot_pack_state(repo)
     violations.extend(_staged_failure_pack_violations(staged_files, staged_loader, enforced_packs))
-    violations.extend(_staged_toolchain_violations(
-        repo, staged_files, policy,
-        typecheck=typecheck,
-        require_tools=list(require_tools),
-    ))
+    if run_toolchain:
+        violations.extend(_staged_toolchain_violations(
+            repo, staged_files, policy,
+            typecheck=typecheck,
+            require_tools=list(require_tools),
+        ))
     checked_files = _applicable_staged_files(staged_files, added_lines, policy, enforced_packs)
     return {
         "blobs": blobs,

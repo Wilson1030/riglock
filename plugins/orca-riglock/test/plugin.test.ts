@@ -51,7 +51,7 @@ function createFakeOrca(
   workspaces: Array<{ id: string; name?: string; path: string; hostId?: string | null }>,
   initialFocusId: string | null = null,
 ) {
-  const panelHandlers = new Map<string, (input: unknown) => unknown>();
+  const panelHandlers = new Map<string, (input: unknown, ctx?: { readonly signal?: AbortSignal }) => unknown>();
   const commandHandlers = new Map<string, () => unknown>();
   const eventHandlers = new Map<string, Array<(payload: unknown) => unknown>>();
   const posted: Array<{ event: string; payload: unknown }> = [];
@@ -111,10 +111,10 @@ function createFakeOrca(
     emit: (event: string, payload: unknown) => {
       for (const h of eventHandlers.get(event) ?? []) h(payload);
     },
-    request: async (name: string, input?: unknown) => {
+    request: async (name: string, input?: unknown, ctx?: { readonly signal?: AbortSignal }) => {
       const h = panelHandlers.get(name);
       assert.ok(h, `Missing handler for ${name}`);
-      return await h(input);
+      return await h(input, ctx);
     },
     flush: () => new Promise((r) => setTimeout(r, 20)),
   };
@@ -554,27 +554,28 @@ describe("worker lifecycle, dedup, safe editor.open, and opt-in recheck", () => 
       const enabled = (await fake.request("riglock.setRecheck", { enabled: true, generation: initView.generation })) as { enabled: boolean };
       assert.equal(enabled.enabled, true);
 
+      const baseTs = Date.now() + 1000;
       // Missing workspaceListId or mismatched workspaceListId must be ignored
-      fake.emit("agent.status.changed", { state: "done", paneKey: "p0", receivedAt: 1 });
-      fake.emit("agent.status.changed", { state: "done", workspaceListId: "other-ws", paneKey: "p0", receivedAt: 2 });
+      fake.emit("agent.status.changed", { state: "done", paneKey: "p0", receivedAt: baseTs + 1 });
+      fake.emit("agent.status.changed", { state: "done", workspaceListId: "other-ws", paneKey: "p0", receivedAt: baseTs + 2 });
       await fake.flush();
       assert.equal(fake.calls.filter((c) => c.method === "notifications.show").length, 0);
 
       // Exact match -> pass -> fail triggers notif #1; duplicate ignored
-      fake.emit("agent.status.changed", { state: "done", workspaceListId: "ws-rc", paneKey: "p1", receivedAt: 10 });
-      fake.emit("agent.status.changed", { state: "done", workspaceListId: "ws-rc", paneKey: "p1", receivedAt: 10 });
+      fake.emit("agent.status.changed", { state: "done", workspaceListId: "ws-rc", paneKey: "p1", receivedAt: baseTs + 10 });
+      fake.emit("agent.status.changed", { state: "done", workspaceListId: "ws-rc", paneKey: "p1", receivedAt: baseTs + 10 });
       await fake.flush();
       // Consecutive fail -> silent
-      fake.emit("agent.status.changed", { state: "done", workspaceListId: "ws-rc", paneKey: "p1", receivedAt: 20 });
+      fake.emit("agent.status.changed", { state: "done", workspaceListId: "ws-rc", paneKey: "p1", receivedAt: baseTs + 20 });
       await fake.flush();
-      // Stale -> silent
-      fake.emit("agent.status.changed", { state: "done", workspaceListId: "ws-rc", paneKey: "p1", receivedAt: 30 });
+      // Stale -> silent and resets baseline
+      fake.emit("agent.status.changed", { state: "done", workspaceListId: "ws-rc", paneKey: "p1", receivedAt: baseTs + 30 });
       await fake.flush();
-      // Pass -> silent
-      fake.emit("agent.status.changed", { state: "done", workspaceListId: "ws-rc", paneKey: "p1", receivedAt: 40 });
+      // Pass -> silent and re-establishes baseline
+      fake.emit("agent.status.changed", { state: "done", workspaceListId: "ws-rc", paneKey: "p1", receivedAt: baseTs + 40 });
       await fake.flush();
       // Pass -> fail -> notif #2
-      fake.emit("agent.status.changed", { state: "done", workspaceListId: "ws-rc", paneKey: "p1", receivedAt: 50 });
+      fake.emit("agent.status.changed", { state: "done", workspaceListId: "ws-rc", paneKey: "p1", receivedAt: baseTs + 50 });
       await fake.flush();
 
       const notifs = fake.calls.filter((c) => c.method === "notifications.show");
@@ -588,6 +589,186 @@ describe("worker lifecycle, dedup, safe editor.open, and opt-in recheck", () => 
       const entries = await readdir(repoDir);
       assert.deepEqual(entries, []);
       deactivate();
+    } finally {
+      await rm(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("B3: advances generation on same-workspace refresh and invalidates focus synchronously while workspace.list is pending", async () => {
+    const dirA = await mkdtemp(join(tmpdir(), "riglock-b3a-"));
+    const dirB = await mkdtemp(join(tmpdir(), "riglock-b3b-"));
+    try {
+      await writeFile(join(dirA, "old.py"), "x\n", "utf8");
+      await writeFile(join(dirA, "new.py"), "y\n", "utf8");
+      let currentFile = "old.py";
+      configureWorkerForTests({
+        cliCommand: process.execPath,
+        exec: async () => ({
+          stdout: JSON.stringify(
+            makeSnapshot({
+              repo_root: dirA,
+              status: "fail",
+              violation_count: 1,
+              violations: [{ rule: "R1", path: currentFile, line: 1, message: "m", fix_hint: "" }],
+            }),
+          ),
+          stderr: "",
+          exitCode: 1,
+          timedOut: false,
+          truncated: false,
+          spawnError: null,
+        }),
+      });
+      let pendingList: Promise<unknown> | null = null;
+      const listPayload = {
+        workspaces: [
+          { id: "ws-a", name: "A", path: dirA, hostId: "local" },
+          { id: "ws-b", name: "B", path: dirB, hostId: "local" },
+        ],
+      };
+      const fake = createFakeOrca(listPayload.workspaces, "ws-a");
+      const origCall = fake.orca.host.call;
+      const wrappedOrca: OrcaWorkerLike = {
+        ...fake.orca,
+        host: {
+          has: fake.orca.host.has,
+          call: async (method, params) => {
+            if (method === "workspace.list" && pendingList) return pendingList;
+            return origCall(method, params);
+          },
+        },
+      };
+      activate(wrappedOrca);
+      const v1 = (await fake.request("riglock.refresh", { details: false })) as { generation: number };
+      currentFile = "new.py";
+      const v2 = (await fake.request("riglock.refresh", { details: false })) as { generation: number };
+      assert.ok(v2.generation > v1.generation, "same-workspace refresh must advance generation");
+
+      const staleOpen = (await fake.request("riglock.openViolation", {
+        generation: v1.generation,
+        violationIndex: 0,
+      })) as { opened: boolean };
+      assert.equal(staleOpen.opened, false);
+      assert.equal(fake.calls.filter((c) => c.method === "editor.open").length, 0);
+
+      let resolveList!: (val: unknown) => void;
+      pendingList = new Promise((r) => { resolveList = r; });
+      fake.emit("workspace.changed", { context: { workspaceId: "ws-b" } });
+      const midSwitchOpen = (await fake.request("riglock.openViolation", {
+        generation: v2.generation,
+        violationIndex: 0,
+      })) as { opened: boolean };
+      assert.equal(midSwitchOpen.opened, false);
+      assert.equal(fake.calls.filter((c) => c.method === "editor.open").length, 0);
+      resolveList(listPayload);
+      await fake.flush();
+    } finally {
+      await rm(dirA, { recursive: true, force: true });
+      await rm(dirB, { recursive: true, force: true });
+    }
+  });
+
+  it("B4: resets baseline on STALE, rejects pre-opt-in done events, and rejects relative PATH entries", async () => {
+    const repoDir = await mkdtemp(join(tmpdir(), "riglock-b4-"));
+    const relBin = await mkdtemp(join(process.cwd(), "tmp-rel-path-"));
+    try {
+      await writeFile(join(relBin, process.platform === "win32" ? "riglock.exe" : "riglock"), "stub", {
+        encoding: "utf8",
+        mode: 0o755,
+      });
+      const relDir = relBin.slice(process.cwd().length + 1);
+      const resolved = resolveCliInvocation("riglock", [], { PATH: relDir });
+      assert.equal(resolved.command, null, "relative PATH entries must be rejected");
+      assert.equal(resolved.missing, true);
+
+      const seq: Array<{ status: RigLockSnapshot["status"]; count: number; exit: number }> = [
+        { status: "pass", count: 0, exit: 0 }, // baseline
+        { status: "stale", count: 0, exit: 2 }, // clears baseline
+        { status: "fail", count: 1, exit: 1 }, // first sample after stale -> silent!
+      ];
+      let idx = 0;
+      let execCount = 0;
+      configureWorkerForTests({
+        cliCommand: process.execPath,
+        exec: async () => {
+          execCount += 1;
+          const item = seq[Math.min(idx, seq.length - 1)]!;
+          idx += 1;
+          return {
+            stdout: JSON.stringify(makeSnapshot({ repo_root: repoDir, status: item.status, violation_count: item.count })),
+            stderr: "",
+            exitCode: item.exit,
+            timedOut: false,
+            truncated: false,
+            spawnError: null,
+          };
+        },
+      });
+      const fake = createFakeOrca([{ id: "ws-b4", name: "b4", path: repoDir, hostId: "local" }], "ws-b4");
+      activate(fake.orca);
+      const initView = (await fake.request("riglock.refresh", { details: false })) as { generation: number };
+      idx = 0;
+      await fake.request("riglock.setRecheck", { enabled: true, generation: initView.generation });
+      const execAfterOptIn = execCount;
+
+      // Delayed pre-opt-in event must not trigger CLI or notification.
+      fake.emit("agent.status.changed", {
+        state: "done",
+        workspaceListId: "ws-b4",
+        paneKey: "old",
+        receivedAt: Date.now() - 60_000,
+      });
+      await fake.flush();
+      assert.equal(execCount, execAfterOptIn);
+
+      // PASS -> STALE -> FAIL must stay silent.
+      const futureTs = Date.now() + 1000;
+      fake.emit("agent.status.changed", { state: "done", workspaceListId: "ws-b4", paneKey: "p1", receivedAt: futureTs });
+      await fake.flush();
+      fake.emit("agent.status.changed", { state: "done", workspaceListId: "ws-b4", paneKey: "p1", receivedAt: futureTs + 10 });
+      await fake.flush();
+      assert.equal(fake.calls.filter((c) => c.method === "notifications.show").length, 0);
+    } finally {
+      await rm(repoDir, { recursive: true, force: true });
+      await rm(relBin, { recursive: true, force: true });
+    }
+  });
+
+  it("B6: forwards AbortSignal from panel request context into generateReport runner", async () => {
+    const repoDir = await mkdtemp(join(tmpdir(), "riglock-b6-"));
+    try {
+      let receivedSignal: AbortSignal | undefined;
+      configureWorkerForTests({
+        cliCommand: process.execPath,
+        exec: async (_cmd, _args, opts) => {
+          receivedSignal = opts.signal;
+          return {
+            stdout: JSON.stringify({ ledger_verified: true }),
+            stderr: "",
+            exitCode: 0,
+            timedOut: Boolean(opts.signal?.aborted),
+            truncated: false,
+            spawnError: null,
+          };
+        },
+      });
+      const fake = createFakeOrca([{ id: "ws-b6", name: "b6", path: repoDir, hostId: "local" }], "ws-b6");
+      activate(fake.orca);
+      const view = (await fake.request("riglock.refresh", { details: false })) as { generation: number };
+
+      const preAborted = new AbortController();
+      preAborted.abort();
+      const cancelled = (await fake.request(
+        "riglock.generateReport",
+        { generation: view.generation },
+        { signal: preAborted.signal },
+      )) as { status: string; error?: string };
+      assert.equal(cancelled.status, "unavailable");
+      assert.match(cancelled.error ?? "", /cancelled/i);
+
+      const live = new AbortController();
+      await fake.request("riglock.generateReport", { generation: view.generation }, { signal: live.signal });
+      assert.equal(receivedSignal, live.signal);
     } finally {
       await rm(repoDir, { recursive: true, force: true });
     }

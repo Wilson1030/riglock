@@ -6,8 +6,11 @@ import argparse
 import hashlib
 import json
 import sqlite3
+import struct
 import subprocess
 import time
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -16,7 +19,6 @@ from riglock.events import _check_root, _verified
 from riglock.harnesses import git_gate, tree_index
 from riglock.policy import failure_packs
 from riglock.policy.env import scrubbed_env
-from riglock.storage.store import read_state
 from riglock.tasks import claims
 
 SNAPSHOT_SCHEMA = "riglock-snapshot-v1"
@@ -142,8 +144,102 @@ def _format_violation(raw: dict[str, Any]) -> dict[str, Any]:
     return item
 
 
+def _wal_checksum(data: bytes, s0: int, s1: int, big_endian: bool) -> tuple[int, int]:
+    fmt = ">II" if big_endian else "<II"
+    for off in range(0, len(data), 8):
+        x0, x1 = struct.unpack_from(fmt, data, off)
+        s0 = (s0 + x0 + s1) & 0xFFFFFFFF
+        s1 = (s1 + x1 + s0) & 0xFFFFFFFF
+    return s0, s1
+
+
+def _overlay_wal_bytes(db_bytes: bytearray, wal_bytes: bytes) -> None:
+    """Apply committed SQLite WAL frames onto an in-memory DB buffer without disk writes."""
+    if len(wal_bytes) < 32 or len(db_bytes) < 100:
+        return
+    magic, _fmt, page_size, _ckpt, salt1, salt2, ck0, ck1 = struct.unpack_from(">IIIIIIII", wal_bytes, 0)
+    if magic not in (0x377F0682, 0x377F0683) or page_size < 512:
+        return
+    raw_db_pg = struct.unpack_from(">H", db_bytes, 16)[0]
+    db_page_size = 65536 if raw_db_pg == 1 else raw_db_pg
+    if db_page_size != page_size:
+        return
+    big_endian = magic == 0x377F0683
+    s0, s1 = _wal_checksum(wal_bytes[:24], 0, 0, big_endian)
+    if (s0, s1) != (ck0, ck1):
+        return
+    pending: dict[int, bytes] = {}
+    committed: dict[int, bytes] = {}
+    committed_pages = len(db_bytes) // page_size
+    off = 32
+    frame_len = 24 + page_size
+    while off + frame_len <= len(wal_bytes):
+        pgno, db_size, fs1, fs2, fck0, fck1 = struct.unpack_from(">IIIIII", wal_bytes, off)
+        if (fs1, fs2) != (salt1, salt2):
+            break
+        s0, s1 = _wal_checksum(wal_bytes[off : off + 8], s0, s1, big_endian)
+        page_data = wal_bytes[off + 24 : off + frame_len]
+        s0, s1 = _wal_checksum(page_data, s0, s1, big_endian)
+        if (s0, s1) != (fck0, fck1):
+            break
+        if pgno >= 1:
+            pending[pgno] = page_data
+        if db_size > 0:
+            committed.update(pending)
+            pending.clear()
+            committed_pages = db_size
+        off += frame_len
+    if committed:
+        needed = committed_pages * page_size
+        if len(db_bytes) < needed:
+            db_bytes.extend(b"\x00" * (needed - len(db_bytes)))
+        elif len(db_bytes) > needed:
+            del db_bytes[needed:]
+        for pgno, page_data in committed.items():
+            start = (pgno - 1) * page_size
+            if start + page_size <= len(db_bytes):
+                db_bytes[start : start + page_size] = page_data
+
+
+@contextmanager
+def _open_state_zero_write(db_path: Path) -> Iterator[sqlite3.Connection]:
+    """Open state.db (including live WAL frames) strictly in memory / immutable RO with zero writes."""
+    target = db_path.resolve()
+    wal = target.with_name(target.name + "-wal")
+    if not wal.exists():
+        original = target.stat()
+        with closing(sqlite3.connect(f"{target.as_uri()}?mode=ro&immutable=1", uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            yield conn
+            if wal.exists() or target.stat().st_mtime_ns != original.st_mtime_ns:
+                raise sqlite3.DatabaseError("state changed during read")
+        return
+
+    db_before = target.stat()
+    wal_before = wal.stat()
+    db_bytes = bytearray(target.read_bytes())
+    wal_bytes = wal.read_bytes()
+    db_after = target.stat()
+    wal_after = wal.stat()
+    for old, new in ((db_before, db_after), (wal_before, wal_after)):
+        if (old.st_ino, old.st_size, old.st_mtime_ns) != (new.st_ino, new.st_size, new.st_mtime_ns):
+            raise sqlite3.DatabaseError("state changed during read")
+
+    _overlay_wal_bytes(db_bytes, wal_bytes)
+    if len(db_bytes) >= 100 and db_bytes[18] == 2 and db_bytes[19] == 2:
+        db_bytes[18] = 1
+        db_bytes[19] = 1
+    with closing(sqlite3.connect(":memory:")) as conn:
+        deserialize = getattr(conn, "deserialize", None)
+        if deserialize is None:
+            raise sqlite3.OperationalError("In-memory WAL read requires Python 3.11+")
+        conn.row_factory = sqlite3.Row
+        deserialize(bytes(db_bytes))
+        yield conn
+
+
 def _collect_coordination_details(repo: Path) -> dict[str, Any]:
-    """Read-only active scope_claims and queued land_queue counts via shared root read_state()."""
+    """Read-only active scope_claims and queued land_queue counts with zero temp or sidecar writes."""
     observed_at = _utc_now()
     try:
         shared_root = claims._shared_repo_root(repo)
@@ -157,7 +253,7 @@ def _collect_coordination_details(repo: Path) -> dict[str, Any]:
                 "error": None,
             }
         now_ts = time.time()
-        with read_state(db_path) as conn:
+        with _open_state_zero_write(db_path) as conn:
             tables = {
                 str(row[0])
                 for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
@@ -207,14 +303,17 @@ def _collect_ledger_details(repo: Path) -> dict[str, Any]:
                 "event_count": 0,
                 "error": None,
             }
-        if any(name in present for name in ("events.jsonl", "failures.jsonl", "head.mac")) and "events.key" not in present:
-            return {
-                "observed_at": observed_at,
-                "source_status": "unverified",
-                "ledger_verified": False,
-                "event_count": None,
-                "error": "Missing events.key; ledger integrity cannot be verified.",
-            }
+        required = ("events.key", "events.jsonl", "failures.jsonl", "head.mac")
+        if any(name in present for name in ("events.jsonl", "failures.jsonl", "head.mac")):
+            missing = [name for name in required if name not in present]
+            if missing:
+                return {
+                    "observed_at": observed_at,
+                    "source_status": "unverified",
+                    "ledger_verified": False,
+                    "event_count": None,
+                    "error": f"Missing required signed ledger component(s): {', '.join(missing)}.",
+                }
         events, _rows, _prev = _verified(repo)
         count = len(events)
         return {
@@ -224,7 +323,7 @@ def _collect_ledger_details(repo: Path) -> dict[str, Any]:
             "event_count": count,
             "error": None,
         }
-    except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+    except (ValueError, KeyError, TypeError, json.JSONDecodeError, FileNotFoundError) as exc:
         return {
             "observed_at": observed_at,
             "source_status": "unverified",
@@ -362,7 +461,10 @@ def collect_snapshot(repo: str | Path, *, details: bool = False) -> dict[str, An
         )
 
     try:
-        eval_res = git_gate.evaluate_staged_read_only(repo_path, raw_meta, cached_diff, policy)
+        # Pure in-memory staged evaluation only: never materialize checkout-index temp directories.
+        eval_res = git_gate.evaluate_staged_read_only(
+            repo_path, raw_meta, cached_diff, policy, run_toolchain=False
+        )
     except (git_gate.GateError, OSError, subprocess.SubprocessError, ValueError) as exc:
         return _base_payload(
             repo_root,

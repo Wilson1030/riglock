@@ -75,11 +75,23 @@ function parseIsoMs(iso: string | null | undefined): number | null {
 function applyView(next: WorkerViewState | null): void {
   if (!next) return;
   const prev = read(viewAtom);
-  if (prev && prev.generation !== next.generation) {
-    set(reportAtom, null);
-    set(detailsOpenAtom, false);
-    set(detailsLoadedGenAtom, -1);
-    set(actionErrorAtom, null);
+  if (prev) {
+    const wsChanged = prev.workspaceId !== next.workspaceId || prev.repoRoot !== next.repoRoot;
+    const resultChanged =
+      prev.generation !== next.generation ||
+      prev.statusLabel !== next.statusLabel ||
+      prev.snapshot?.observed_at !== next.snapshot?.observed_at ||
+      prev.snapshot?.status !== next.snapshot?.status ||
+      prev.snapshot?.violation_count !== next.snapshot?.violation_count;
+    if (wsChanged) {
+      set(reportAtom, null);
+      set(detailsOpenAtom, false);
+      set(detailsLoadedGenAtom, -1);
+      set(actionErrorAtom, null);
+    } else if (resultChanged) {
+      set(reportAtom, null);
+      set(actionErrorAtom, null);
+    }
   }
   set(viewAtom, next);
 }
@@ -133,9 +145,11 @@ async function generateReport(): Promise<void> {
   set(reportAtom, null);
   set(actionErrorAtom, null);
   try {
-    const res = (await plugin.request("riglock.generateReport", {
-      generation: current.generation,
-    })) as ReportResult;
+    const res = (await plugin.request(
+      "riglock.generateReport",
+      { generation: current.generation },
+      { timeoutMs: 45_000 },
+    )) as ReportResult;
     set(reportAtom, res);
   } catch (err) {
     set(reportAtom, {
