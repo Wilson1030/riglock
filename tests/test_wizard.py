@@ -953,7 +953,7 @@ process.exitCode = await runNodeWizard({targetDir, host: 'generic', preset: 'gat
                 cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
             )
             self.assertEqual(res_reconf.returncode, 0, res_reconf.stderr)
-            self.assertEqual(custom_boundaries.read_text(encoding="utf-8"), custom_text)
+            self.assertEqual(custom_boundaries.read_bytes(), custom_text.encode("utf-8"))
 
     def test_node_init_non_git_orca_skips_project_dna_boundaries(self) -> None:
         node = shutil.which("node")
@@ -974,6 +974,39 @@ process.exitCode = await runNodeWizard({targetDir, host: 'generic', preset: 'gat
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertTrue((bot_home / "dept" / "manifest.json").is_file())
             self.assertFalse((bot_home / ".riglock" / "architecture_boundaries.json").exists())
+
+    def test_node_init_git_monorepo_subdir_generates_project_dna_boundaries(self) -> None:
+        node = shutil.which("node")
+        dist_entry = REPO_ROOT / "dist" / "index.js"
+        if not node or not dist_entry.is_file():
+            self.skipTest("Node or dist/index.js is unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = self._seed_dna_git_repo(root / "monorepo")
+            subdir = repo / "packages" / "app"
+            (subdir / "pkg" / "harnesses").mkdir(parents=True, exist_ok=True)
+            (subdir / "pkg" / "harnesses" / "runner.py").write_text("import os\n", encoding="utf-8", newline="\n")
+            (subdir / "pkg" / "tasks").mkdir(parents=True, exist_ok=True)
+            (subdir / "pkg" / "tasks" / "core.py").write_text("import json\n", encoding="utf-8", newline="\n")
+            subprocess.run(["git", "add", "."], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(
+                ["git", "commit", "--no-gpg-sign", "-m", "feat: add monorepo subdir package"],
+                cwd=str(repo), check=True, capture_output=True,
+            )
+            env = {**os.environ, "RIGLOCK_HMAC_KEY_FILE": str(root / "secrets" / "hmac.key")}
+            cli = [node, str(REPO_ROOT / "bin" / "riglock.js")]
+
+            res = subprocess.run(
+                [*cli, "init", "--yes", "--host", "generic", "--target-dir", str(subdir), "--no-color"],
+                cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            boundaries = subdir / ".riglock" / "architecture_boundaries.json"
+            self.assertTrue(boundaries.is_file())
+            payload = json.loads(boundaries.read_text(encoding="utf-8"))
+            rule_ids = {r["rule_id"] for r in payload["architecture_boundaries"]}
+            self.assertIn("PKG_HARNESS_NO_UPWARD_IMPORT", rule_ids)
+            self.assertIn("PKG_TASKS_NO_PRESENTATION_IMPORT", rule_ids)
 
 
 if __name__ == "__main__":
