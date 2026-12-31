@@ -170,6 +170,7 @@ function buildApplyArgs(
   ];
   if (options.dryRun) args.push("--dry-run");
   if (options.force) args.push("--force");
+  if (options.reconfigure) args.push("--reconfigure");
   if (preserveManifest) args.push("--preserve-manifest");
   return args;
 }

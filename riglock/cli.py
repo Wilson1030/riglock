@@ -301,6 +301,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_apply.add_argument("--solved-json", default=None, help="Optional pre-solved JSON string")
     p_apply.add_argument("--dry-run", action="store_true")
     p_apply.add_argument("--preserve-manifest", action="store_true", help=argparse.SUPPRESS)
+    p_apply.add_argument("--reconfigure", action="store_true", help=argparse.SUPPRESS)
     p_apply.add_argument("--force", action="store_true")
     apply_hook_group = p_apply.add_mutually_exclusive_group()
     apply_hook_group.add_argument("--with-hook", dest="install_hook", action="store_true", default=False)
@@ -925,15 +926,28 @@ def _handle_bridge_command(args: argparse.Namespace) -> int:
     return _emit_json(out)
 
 
-def _handle_init_dna(args: argparse.Namespace, out: dict[str, object]) -> None:
-    if args.command == "init" and not args.dry_run and out.get("status") != "fail":
-        try:
-            from riglock.tasks.project_dna import infer_project_dna
+def _is_init_dna_eligible(args: argparse.Namespace, out: dict[str, object]) -> bool:
+    if args.dry_run or out.get("status") == "fail":
+        return False
+    if args.command == "init":
+        return True
+    return bool(args.command == "apply" and not getattr(args, "reconfigure", False))
 
-            dna_target = Path(args.target_dir).resolve() if args.target_dir else Path.cwd()
-            out["dna"] = infer_project_dna(dna_target, write_boundaries=True, overwrite_boundaries=False)
-        except Exception as exc:
-            out["dna"] = {"status": "error", "error": str(exc)}
+
+def _handle_init_dna(args: argparse.Namespace, out: dict[str, object]) -> None:
+    if not _is_init_dna_eligible(args, out):
+        return
+    host = out.get("host") or getattr(args, "host", None)
+    raw_target = out.get("target_dir") or args.target_dir
+    dna_target = Path(str(raw_target)).resolve() if raw_target else Path.cwd()
+    if host == "orca" or not (dna_target / ".git").exists():
+        return
+    try:
+        from riglock.tasks.project_dna import infer_project_dna
+
+        out["dna"] = infer_project_dna(dna_target, write_boundaries=True, overwrite_boundaries=False)
+    except Exception as exc:
+        out["dna"] = {"status": "error", "error": str(exc)}
 
 
 def _handle_stage3_command(args: argparse.Namespace) -> int:  # // CHANGED
@@ -1363,6 +1377,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         except DispatchError as exc:
             print(json.dumps({"status": "fail", "code": exc.code, "error": str(exc)}, indent=2, ensure_ascii=False), file=sys.stderr)
             return 1
+        _handle_init_dna(args, out)
         return _emit_json(out)
 
     return 2
