@@ -1,16 +1,23 @@
-import { renderRightPanelCards } from "./cards.js";
+import { lstatSync, realpathSync } from "node:fs";
+import { isAbsolute, relative, resolve } from "node:path";
+import {
+  resolveCliInvocation,
+  runSnapshotCli,
+  runStatsHtmlReportCli,
+  type RunnerOptions,
+} from "./cliRunner.js";
+import {
+  isSafeRepoRelativePath,
+  type OpenViolationResult,
+  type ReportResult,
+  type RigLockSnapshot,
+  type SetRecheckResult,
+  type SnapshotStatus,
+  type WorkerViewState,
+} from "./protocol.js";
 import { renderStatusChip } from "./statusChip.js";
-import { SilentRefreshHook, type RefreshOutcome } from "./hooks.js";
-import type {
-  RightPanelCards,
-  StatusBarChipModel,
-  UiTone,
-} from "./types.js";
 
-type OrcaTone = "neutral" | "accent" | "success" | "warning" | "danger";
-type OrcaIcon = "check" | "error" | "warning" | "gauge" | "info";
-
-interface OrcaWorkerLike {
+export interface OrcaWorkerLike {
   readonly host: {
     call(method: string, params?: unknown): Promise<unknown>;
     has(method: string): boolean;
@@ -28,168 +35,462 @@ interface OrcaWorkerLike {
   log(message: string): void;
 }
 
-export interface WorkerViewPayload {
-  readonly chip: StatusBarChipModel;
-  readonly cards: RightPanelCards;
-  readonly refreshedAt: string;
+interface WorkspaceRow {
+  readonly id: string;
+  readonly name?: string;
+  readonly path: string;
+  readonly hostId?: string | null;
 }
 
-// CHANGED Ignore completions from an earlier focus, including A -> B -> A.
+interface CacheEntry {
+  readonly snapshot: RigLockSnapshot;
+  readonly workspaceName: string | null;
+}
+
+export interface WorkerRuntimeOptions extends RunnerOptions {
+  readonly canonicalize?: (path: string) => string | null;
+}
+
+let runtimeOpts: WorkerRuntimeOptions = {};
+
+export function configureWorkerForTests(opts: WorkerRuntimeOptions): void {
+  runtimeOpts = opts;
+}
+
 let generation = 0;
-let focusedId: string | null | undefined;
-let activeHook: SilentRefreshHook | null = null;
-let activeWorkspacePath: string | null = null;
-let lastPayload: WorkerViewPayload | null = null;
+let lookupSeq = 0;
+let focusExplicitlySet = false;
+let activeWorkspaceId: string | null = null;
+let activeWorkspaceListId: string | null = null;
+let activeWorkspaceName: string | null = null;
+let activeCanonicalRoot: string | null = null;
+let activeSnapshot: RigLockSnapshot | null = null;
+let activeHasRun = false;
+let activeFromCache = false;
+let activeCliMissing = false;
+let activeDetailsStale = false;
+let activeError: string | null = null;
+let recheckEnabled = false;
+let lastKnownGateStatus: SnapshotStatus | null = null;
+let inFlightController: AbortController | null = null;
+let inFlightPromise: Promise<WorkerViewState> | null = null;
+let recheckPending = false;
+const seenDoneEvents = new Set<string>();
+const snapshotCache = new Map<string, CacheEntry>();
 
-function mapTone(tone: UiTone): OrcaTone {
-  switch (tone) {
-    case "success":
-      return "success";
-    case "danger":
-      return "danger";
-    case "warning":
-      return "warning";
-    case "info":
-      return "accent";
-    case "muted":
-      return "neutral";
+function canonicalizeLocal(path: string): string | null {
+  if (runtimeOpts.canonicalize) return runtimeOpts.canonicalize(path);
+  try {
+    return realpathSync(path);
+  } catch {
+    return null;
   }
 }
 
-function mapIcon(status: StatusBarChipModel["status"]): OrcaIcon {
-  switch (status) {
-    case "PASS":
-      return "check";
-    case "FAIL":
-    case "BLOCKED":
-      return "error";
-    case "AUDIT_REQUIRED":
-      return "warning";
-    case "UNMEASURED":
-      return "gauge";
-  }
+function isCliAvailable(): boolean {
+  const resolved = resolveCliInvocation(
+    runtimeOpts.cliCommand ?? "riglock",
+    runtimeOpts.cliPrefixArgs ?? [],
+    runtimeOpts.env ?? process.env,
+  );
+  return resolved.command !== null;
 }
 
-function toPayload(outcome: RefreshOutcome): WorkerViewPayload {
+function buildViewState(): WorkerViewState {
+  const chip = renderStatusChip(activeSnapshot, activeHasRun);
+  const recheckEligible = Boolean(
+    activeWorkspaceId && activeCanonicalRoot && !activeCliMissing && isCliAvailable(),
+  );
   return {
-    chip: outcome.chip,
-    cards: outcome.cards,
-    refreshedAt: outcome.snapshot.refreshedAt,
+    generation,
+    workspaceId: activeWorkspaceId,
+    workspaceName: activeWorkspaceName,
+    repoRoot: activeCanonicalRoot,
+    hasRun: activeHasRun,
+    cliMissing: activeCliMissing,
+    fromCache: activeFromCache,
+    detailsStale: activeDetailsStale,
+    recheckEnabled,
+    recheckEligible,
+    statusLabel: chip.text,
+    tooltip: chip.tooltip,
+    snapshot: activeSnapshot,
+    error: activeError,
   };
 }
 
-function syncStatusBar(orca: OrcaWorkerLike, chip: StatusBarChipModel): void {
-  if (!orca.host.has("statusBar.update")) {
-    return;
+function syncUi(orca: OrcaWorkerLike): WorkerViewState {
+  const view = buildViewState();
+  const chip = renderStatusChip(activeSnapshot, activeHasRun);
+  if (orca.host.has("statusBar.update")) {
+    void orca.host
+      .call("statusBar.update", {
+        id: "status",
+        text: chip.text,
+        icon: chip.icon,
+        tone: chip.tone,
+        tooltip: chip.tooltip,
+        visible: true,
+      })
+      .catch((err: unknown) => {
+        orca.log(`statusBar.update failed: ${err instanceof Error ? err.message : String(err)}`);
+      });
   }
-  const text = chip.text.length > 64 ? `${chip.text.slice(0, 61)}...` : chip.text;
-  const tooltip = chip.tooltip.length > 256 ? `${chip.tooltip.slice(0, 253)}...` : chip.tooltip;
-  void orca.host
-    .call("statusBar.update", {
-      id: "status",
-      text,
-      icon: mapIcon(chip.status),
-      tone: mapTone(chip.tone),
-      tooltip,
-      visible: true,
-    })
-    .catch((err: unknown) => {
-      orca.log(`statusBar.update failed: ${err instanceof Error ? err.message : String(err)}`);
-    });
+  orca.panels.post("riglock.stateChanged", view);
+  return view;
 }
 
-function ensureHook(orca: OrcaWorkerLike, repoPath: string): SilentRefreshHook {
-  if (activeHook && activeWorkspacePath === repoPath) {
-    return activeHook;
+function cancelInFlight(): void {
+  if (inFlightController) {
+    inFlightController.abort();
+    inFlightController = null;
   }
-  activeHook?.dispose();
-  activeWorkspacePath = repoPath;
-  const hook = new SilentRefreshHook({
-    repoPath,
-    onUpdate: (chip, cards, snapshot) => {
-      const payload: WorkerViewPayload = {
-        chip,
-        cards,
-        refreshedAt: snapshot.refreshedAt,
-      };
-      lastPayload = payload;
-      syncStatusBar(orca, chip);
-      orca.panels.post("riglock.stateChanged", payload);
-    },
-    onError: (message) => {
-      orca.log(message);
-    },
-  });
-  activeHook = hook;
-  return hook;
+  inFlightPromise = null;
+  recheckPending = false;
 }
 
-async function resolveWorkspacePath(orca: OrcaWorkerLike): Promise<string | null> {
-  let id = focusedId;
-  if (id === undefined && orca.host.has("workspace.readContext")) {
-    const context = await orca.host.call("workspace.readContext") as { workspaceId?: string } | null;
-    id = context?.workspaceId;
+function resetToWorkspace(
+  orca: OrcaWorkerLike,
+  id: string | null,
+  name: string | null,
+  canonicalRoot: string | null,
+): void {
+  cancelInFlight();
+  generation += 1;
+  activeWorkspaceId = id;
+  activeWorkspaceListId = canonicalRoot ? id : null;
+  activeWorkspaceName = name;
+  activeCanonicalRoot = canonicalRoot;
+  recheckEnabled = false;
+  lastKnownGateStatus = null;
+  activeDetailsStale = false;
+  activeError = null;
+  activeCliMissing = false;
+  seenDoneEvents.clear();
+
+  const cached = canonicalRoot ? snapshotCache.get(canonicalRoot) : undefined;
+  if (cached) {
+    activeSnapshot = cached.snapshot;
+    activeHasRun = true;
+    activeFromCache = true;
+  } else {
+    activeSnapshot = null;
+    activeHasRun = false;
+    activeFromCache = false;
   }
-  // CHANGED Both manual and silent refresh require an explicit focus.
-  if (!id || !orca.host.has("workspace.list")) return null;
-  const result = await orca.host.call("workspace.list") as {
-    workspaces?: Array<{ id: string; path: string; hostId?: string | null }>;
+  syncUi(orca);
+}
+
+async function lookupWorkspace(orca: OrcaWorkerLike, id: string): Promise<WorkspaceRow | null> {
+  if (!orca.host.has("workspace.list")) return null;
+  try {
+    const res = (await orca.host.call("workspace.list")) as { workspaces?: WorkspaceRow[] } | null;
+    const row = res?.workspaces?.find((w) => w.id === id);
+    if (!row) return null;
+    if (row.hostId && row.hostId !== "local") return null;
+    return row;
+  } catch {
+    return null;
+  }
+}
+
+async function ensureActiveWorkspace(orca: OrcaWorkerLike): Promise<void> {
+  if (focusExplicitlySet || (activeWorkspaceId && activeCanonicalRoot)) return;
+  if (!orca.host.has("workspace.readContext")) return;
+  const seq = ++lookupSeq;
+  try {
+    const ctx = (await orca.host.call("workspace.readContext")) as { workspaceId?: string } | null;
+    if (seq !== lookupSeq) return;
+    const nextId = ctx?.workspaceId ?? null;
+    if (!nextId) return;
+    const row = await lookupWorkspace(orca, nextId);
+    if (seq !== lookupSeq) return;
+    const canonical = row ? canonicalizeLocal(row.path) : null;
+    if (nextId === activeWorkspaceId && canonical === activeCanonicalRoot) return;
+    resetToWorkspace(orca, row ? row.id : null, row?.name ?? null, canonical);
+  } catch {
+    // keep current state
+  }
+}
+
+async function runRefresh(
+  orca: OrcaWorkerLike,
+  opts: { details: boolean; fromRecheck: boolean },
+): Promise<WorkerViewState> {
+  if (!opts.fromRecheck) {
+    await ensureActiveWorkspace(orca);
+  }
+  if (!activeWorkspaceId || !activeCanonicalRoot) {
+    activeError = "No focused local workspace.";
+    return syncUi(orca);
+  }
+  if (inFlightPromise) {
+    if (opts.fromRecheck) recheckPending = true;
+    return inFlightPromise;
+  }
+
+  const runGen = generation;
+  const runRoot = activeCanonicalRoot;
+  const runWsName = activeWorkspaceName;
+  const prevStatus = lastKnownGateStatus;
+  const controller = new AbortController();
+  inFlightController = controller;
+
+  const task = (async (): Promise<WorkerViewState> => {
+    try {
+      const result = await runSnapshotCli(runRoot, {
+        ...runtimeOpts,
+        details: opts.details,
+        signal: controller.signal,
+      });
+      if (runGen !== generation || runRoot !== activeCanonicalRoot) {
+        return buildViewState();
+      }
+      const hadDetails = Boolean(activeSnapshot?.coordination || activeSnapshot?.ledger);
+      const nextSnapshot = opts.fromRecheck && hadDetails && !result.snapshot.coordination
+        ? {
+            ...result.snapshot,
+            ...(activeSnapshot?.coordination ? { coordination: activeSnapshot.coordination } : {}),
+            ...(activeSnapshot?.ledger ? { ledger: activeSnapshot.ledger } : {}),
+          }
+        : result.snapshot;
+
+      activeSnapshot = nextSnapshot;
+      activeHasRun = true;
+      activeFromCache = false;
+      activeCliMissing = result.cliMissing;
+      activeError = result.error;
+      activeDetailsStale = opts.fromRecheck ? hadDetails : false;
+      snapshotCache.set(runRoot, { snapshot: nextSnapshot, workspaceName: runWsName });
+
+      if (result.cliMissing && recheckEnabled) {
+        recheckEnabled = false;
+      }
+
+      const nextStatus = nextSnapshot.status;
+      if (nextStatus === "idle" || nextStatus === "pass" || nextStatus === "fail") {
+        lastKnownGateStatus = nextStatus;
+      }
+
+      if (
+        opts.fromRecheck &&
+        recheckEnabled &&
+        (prevStatus === "idle" || prevStatus === "pass") &&
+        nextStatus === "fail" &&
+        orca.host.has("notifications.show")
+      ) {
+        const label = runWsName || "Workspace";
+        void orca.host
+          .call("notifications.show", {
+            title: "RigLock Check Failed",
+            body: `${label}: ${nextSnapshot.violation_count} staged violation(s).`,
+          })
+          .catch(() => undefined);
+      }
+
+      return syncUi(orca);
+    } finally {
+      if (inFlightController === controller) {
+        inFlightController = null;
+        inFlightPromise = null;
+      }
+      if (recheckPending && recheckEnabled && runGen === generation) {
+        recheckPending = false;
+        void runRefresh(orca, { details: false, fromRecheck: true });
+      }
+    }
+  })();
+
+  inFlightPromise = task;
+  return task;
+}
+
+function validateSafeOpenPath(canonicalRoot: string, relPath: string): string | null {
+  if (!isSafeRepoRelativePath(relPath)) return null;
+  const candidate = resolve(canonicalRoot, relPath);
+  try {
+    const lst = lstatSync(candidate);
+    if (lst.isSymbolicLink() || !lst.isFile()) return null;
+    const realTarget = realpathSync(candidate);
+    const rel = relative(canonicalRoot, realTarget);
+    if (!rel || rel.startsWith("..") || isAbsolute(rel)) return null;
+    return relPath.replace(/\\/g, "/");
+  } catch {
+    return null;
+  }
+}
+
+async function handleOpenViolation(
+  orca: OrcaWorkerLike,
+  input: unknown,
+): Promise<OpenViolationResult> {
+  const req = (input && typeof input === "object" ? input : {}) as {
+    generation?: unknown;
+    violationIndex?: unknown;
   };
-  const row = result?.workspaces?.find((w) => w.id === id);
-  return row && (!row.hostId || row.hostId === "local") ? row.path : null;
+  if (typeof req.generation !== "number" || req.generation !== generation) {
+    return { opened: false, error: "Stale view generation; refresh before opening files." };
+  }
+  if (!activeWorkspaceId || !activeCanonicalRoot || !activeSnapshot) {
+    return { opened: false, error: "No active verified snapshot." };
+  }
+  const idx = req.violationIndex;
+  if (typeof idx !== "number" || !Number.isInteger(idx) || idx < 0 || idx >= activeSnapshot.violations.length) {
+    return { opened: false, error: "Invalid violation index." };
+  }
+  const violation = activeSnapshot.violations[idx];
+  if (!violation?.path) {
+    return { opened: false, error: "Violation has no repo-relative file path." };
+  }
+  const safePath = validateSafeOpenPath(activeCanonicalRoot, violation.path);
+  if (!safePath) {
+    return { opened: false, error: "Refusing to open unsafe, missing, directory, or symlink-escaped path." };
+  }
+  if (req.generation !== generation || !activeWorkspaceId) {
+    return { opened: false, error: "Workspace focus changed before opening file." };
+  }
+  if (!orca.host.has("editor.open")) {
+    return { opened: false, error: "editor.open host API unavailable." };
+  }
+  await orca.host.call("editor.open", { workspaceId: activeWorkspaceId, path: safePath });
+  return { opened: true };
 }
 
-function emptyView(): WorkerViewPayload {
-  const snapshot = SilentRefreshHook.fallbackSnapshot("", "Waiting for focused workspace.");
-  const chip = renderStatusChip(snapshot.check);
-  return toPayload({ snapshot, chip, cards: renderRightPanelCards(snapshot) });
+async function handleGenerateReport(input: unknown): Promise<ReportResult> {
+  const req = (input && typeof input === "object" ? input : {}) as { generation?: unknown };
+  if (typeof req.generation !== "number" || req.generation !== generation) {
+    return { status: "unavailable", error: "Stale view generation; refresh first." };
+  }
+  if (!activeWorkspaceId || !activeCanonicalRoot) {
+    return { status: "unavailable", error: "No focused local workspace." };
+  }
+  const runGen = generation;
+  const runRoot = activeCanonicalRoot;
+  const res = await runStatsHtmlReportCli(runRoot, runtimeOpts);
+  if (runGen !== generation || runRoot !== activeCanonicalRoot) {
+    return { status: "unavailable", error: "Workspace changed while generating report." };
+  }
+  return res;
 }
 
-function clearView(orca: OrcaWorkerLike): WorkerViewPayload {
-  activeHook?.dispose();
-  activeHook = null;
-  lastPayload = emptyView();
-  syncStatusBar(orca, lastPayload.chip);
-  orca.panels.post("riglock.stateChanged", lastPayload);
-  return lastPayload;
+async function handleSetRecheck(
+  orca: OrcaWorkerLike,
+  input: unknown,
+): Promise<SetRecheckResult> {
+  const req = (input && typeof input === "object" ? input : {}) as {
+    enabled?: unknown;
+    generation?: unknown;
+  };
+  if (typeof req.generation !== "number" || req.generation !== generation) {
+    return { enabled: recheckEnabled, error: "Stale view generation." };
+  }
+  const wantEnabled = Boolean(req.enabled);
+  if (!wantEnabled) {
+    recheckEnabled = false;
+    recheckPending = false;
+    syncUi(orca);
+    return { enabled: false };
+  }
+  if (!activeWorkspaceId || !activeCanonicalRoot || !activeWorkspaceListId) {
+    return { enabled: false, error: "No focused local workspace." };
+  }
+  if (activeCliMissing || !isCliAvailable()) {
+    return { enabled: false, error: "Compatible RigLock CLI is unavailable." };
+  }
+  recheckEnabled = true;
+  seenDoneEvents.clear();
+  syncUi(orca);
+  await runRefresh(orca, { details: false, fromRecheck: false });
+  return { enabled: recheckEnabled };
+}
+
+function recordDoneEvent(key: string): boolean {
+  if (seenDoneEvents.has(key)) return false;
+  if (seenDoneEvents.size >= 100) {
+    const first = seenDoneEvents.values().next().value;
+    if (first !== undefined) seenDoneEvents.delete(first);
+  }
+  seenDoneEvents.add(key);
+  return true;
 }
 
 export default function activate(orca: OrcaWorkerLike): void {
-  const triggerRefresh = async (): Promise<WorkerViewPayload> => {
-    const current = generation;
-    const repoPath = await resolveWorkspacePath(orca).catch(() => null);
-    if (current !== generation) return lastPayload ?? emptyView();
-    if (!repoPath) return clearView(orca);
-    const hook = ensureHook(orca, repoPath);
-    const outcome = await hook.refresh();
-    return hook === activeHook ? toPayload(outcome) : lastPayload ?? emptyView();
-  };
+  // Zero CLI on activate/idle/focus switch/panel open.
+  orca.panels.handle("riglock.getState", () => buildViewState());
+  orca.panels.handle("riglock.refresh", (input: unknown) => {
+    const details = Boolean((input && typeof input === "object" ? input : {}) && (input as { details?: unknown }).details);
+    return runRefresh(orca, { details, fromRecheck: false });
+  });
+  orca.panels.handle("riglock.openViolation", (input: unknown) => handleOpenViolation(orca, input));
+  orca.panels.handle("riglock.generateReport", (input: unknown) => handleGenerateReport(input));
+  orca.panels.handle("riglock.setRecheck", (input: unknown) => handleSetRecheck(orca, input));
 
-  orca.panels.handle("riglock.getState", () => lastPayload ?? triggerRefresh());
-  orca.panels.handle("riglock.refresh", () => triggerRefresh());
-  orca.commands.register("refresh", async () => (await triggerRefresh()).chip.text);
-
-  orca.events.on("workspace.changed", (event) => {
-    const context = (event as { context?: { workspaceId?: string } } | null)?.context;
-    focusedId = context?.workspaceId ?? null;
-    generation++;
-    clearView(orca);
-    if (focusedId) void triggerRefresh().catch((err: unknown) => orca.log(String(err)));
+  orca.commands.register("refresh", async () => {
+    const view = await runRefresh(orca, { details: false, fromRecheck: false });
+    return view.statusLabel;
   });
 
-  orca.events.on("agent.status.changed", (event) => {
-    const state = (event as { state?: unknown } | null)?.state;
-    if (state === "done" && activeHook) {
-      activeHook.triggerSilent();
+  orca.events.on("workspace.changed", (event: unknown) => {
+    focusExplicitlySet = true;
+    const ctx = (event as { context?: { workspaceId?: string | null } } | null)?.context;
+    const nextId = ctx?.workspaceId ?? null;
+    const seq = ++lookupSeq;
+    if (!nextId) {
+      if (activeWorkspaceId === null && activeCanonicalRoot === null) return;
+      resetToWorkspace(orca, null, null, null);
+      return;
     }
+    void lookupWorkspace(orca, nextId).then((row) => {
+      if (seq !== lookupSeq) return;
+      if (!row) {
+        if (activeWorkspaceId === null && activeCanonicalRoot === null) return;
+        resetToWorkspace(orca, null, null, null);
+        return;
+      }
+      const nextCanonical = canonicalizeLocal(row.path);
+      if (nextId === activeWorkspaceId && nextCanonical === activeCanonicalRoot) {
+        // Dedup same-workspace terminal open/close/rename events.
+        return;
+      }
+      resetToWorkspace(orca, row.id, row.name ?? null, nextCanonical);
+    });
+  });
+
+  orca.events.on("agent.status.changed", (event: unknown) => {
+    if (!recheckEnabled || !activeWorkspaceListId || !activeCanonicalRoot) return;
+    const payload = (event && typeof event === "object" ? event : {}) as {
+      state?: unknown;
+      workspaceListId?: unknown;
+      paneKey?: unknown;
+      receivedAt?: unknown;
+    };
+    if (payload.state !== "done") return;
+    if (typeof payload.workspaceListId !== "string" || payload.workspaceListId !== activeWorkspaceListId) {
+      return;
+    }
+    const dedupKey = `${String(payload.paneKey ?? "")}:${String(payload.receivedAt ?? "")}`;
+    if (!recordDoneEvent(dedupKey)) return;
+    void runRefresh(orca, { details: false, fromRecheck: true });
   });
 }
 
 export function deactivate(): void {
-  generation++;
-  focusedId = undefined;
-  activeHook?.dispose();
-  activeHook = null;
-  activeWorkspacePath = null;
-  lastPayload = null;
+  cancelInFlight();
+  generation += 1;
+  lookupSeq += 1;
+  focusExplicitlySet = false;
+  activeWorkspaceId = null;
+  activeWorkspaceListId = null;
+  activeWorkspaceName = null;
+  activeCanonicalRoot = null;
+  activeSnapshot = null;
+  activeHasRun = false;
+  activeFromCache = false;
+  activeCliMissing = false;
+  activeDetailsStale = false;
+  activeError = null;
+  recheckEnabled = false;
+  lastKnownGateStatus = null;
+  seenDoneEvents.clear();
+  snapshotCache.clear();
 }
