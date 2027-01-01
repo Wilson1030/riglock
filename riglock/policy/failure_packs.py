@@ -290,20 +290,25 @@ def evaluate_pack_on_text(pack_id: str, rel_path: str, text: str) -> list[dict[s
     return hits
 
 
-def _parse_pack_modes(raw: bytes) -> dict[str, str]:
+def _parse_pack_modes(raw: bytes, *, strict: bool = False) -> dict[str, str]:
     state = {pid: BUILTIN_PACKS[pid].default_mode for pid in sorted(BUILTIN_PACKS)}
     try:
         decoded = json.loads(raw.decode("utf-8"))
     except (json.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError):
+        if strict:
+            raise
         return state
-    if isinstance(decoded, Mapping):
-        inner = decoded.get("packs")
-        packs: Mapping[Any, Any] = inner if isinstance(inner, Mapping) else decoded
-        for pid, mode in packs.items():
-            key = str(pid).strip().lower()
-            val = str(mode).strip().lower()
-            if key in state and val in {"shadow", "enforce"}:
-                state[key] = val
+    if not isinstance(decoded, Mapping):
+        if strict:
+            raise ValueError("Failure pack configuration must be a JSON object.")
+        return state
+    inner = decoded.get("packs")
+    packs: Mapping[Any, Any] = inner if isinstance(inner, Mapping) else decoded
+    for pid, mode in packs.items():
+        key = str(pid).strip().lower()
+        val = str(mode).strip().lower()
+        if key in state and val in {"shadow", "enforce"}:
+            state[key] = val
     return state
 
 
@@ -336,11 +341,13 @@ def save_pack_state(repo: str | Path, state: Mapping[str, str]) -> Path:
 def snapshot_pack_state(repo: str | Path) -> tuple[tuple[str, ...], str]:
     """Atomically read ``.riglock/packs.json`` once and return ``(enforced_ids, digest)``."""
     state_path = Path(repo).expanduser().resolve() / PACK_STATE_REL
-    if not state_path.is_file():
+    if not state_path.exists() and not state_path.is_symlink():
         return (), "absent"
+    if not state_path.is_file() or state_path.is_symlink():
+        return (), "unreadable"
     try:
         raw = state_path.read_bytes()
-        state = _parse_pack_modes(raw)
+        state = _parse_pack_modes(raw, strict=True)
     except (OSError, json.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError):
         return (), "unreadable"
     enforced = tuple(pid for pid, mode in sorted(state.items()) if mode == "enforce")
@@ -353,14 +360,8 @@ def enforced_pack_ids(repo: str | Path) -> tuple[str, ...]:
 
 
 def pack_state_digest(repo: str | Path) -> str:
-    """Return a deterministic content digest of ``.riglock/packs.json`` (or ``absent``)."""
-    state_path = Path(repo).expanduser().resolve() / PACK_STATE_REL
-    if not state_path.is_file():
-        return "absent"
-    try:
-        return hashlib.sha256(state_path.read_bytes()).hexdigest()
-    except OSError:
-        return "unreadable"
+    """Return a deterministic content digest of ``.riglock/packs.json`` (or ``absent``/``unreadable``)."""
+    return snapshot_pack_state(repo)[1]
 
 
 def pack_matches_path(pack_ids: Sequence[str], rel_path: str) -> bool:

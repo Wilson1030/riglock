@@ -158,6 +158,29 @@ class TestNodeCliParity(unittest.TestCase):
                 f"Unexpected {cmd} --help header: {first_line!r}",
             )
 
+    def test_node_cli_snapshot_ignores_workspace_riglock_shadow(self) -> None:
+        node_bin = self._require_node_dist()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "untrusted"
+            repo.mkdir()
+            _init_temp_git_repo(repo)
+            shadow = repo / "riglock"
+            shadow.mkdir()
+            (shadow / "__init__.py").write_text("raise RuntimeError('SHADOWED_FROM_CWD')\n", encoding="utf-8")
+            (shadow / "__main__.py").write_text("raise RuntimeError('SHADOWED_FROM_CWD')\n", encoding="utf-8")
+            proc = subprocess.run(
+                [node_bin, str(BIN_RIGLOCK_JS), "snapshot", "--repo", ".", "--json"],
+                cwd=str(repo),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["status"], "idle")
+            self.assertEqual(Path(payload["repo_root"]).resolve(), repo.resolve())
+
     def test_node_cli_policy_authorize_preserves_hmac_key_file(self) -> None:
         node_bin = self._require_node_dist()
         with tempfile.TemporaryDirectory() as repo_tmp, tempfile.TemporaryDirectory() as key_tmp:

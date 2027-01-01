@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { lstat, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import {
@@ -27,8 +27,10 @@ const SAFE_ENV_KEYS = new Set([
   "USER", "USERNAME", "LOGNAME", "SHELL", "PWD", "RIGLOCK_HOME",
   "RIGLOCK_TASK_STATE_ROOT", "PED_TASK_STATE_ROOT", "RIGLOCK_NO_UPDATE_CHECK",
   "RIGLOCK_NO_UPDATE", "RIGLOCK_NO_AUTO_UPDATE", "RIGLOCK_DISABLE_AUTO_UPDATE",
+  "RIGLOCK_HMAC_KEY_FILE", "PED_HMAC_KEY_FILE",
   "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "NO_COLOR", "CI",
 ]);
+const HMAC_KEY_FILE_ENV_KEYS = new Set(["RIGLOCK_HMAC_KEY_FILE", "PED_HMAC_KEY_FILE"]);
 const SECRET_PREFIXES = [
   "AWS_", "OPENAI_", "ANTHROPIC_", "GEMINI_", "DEEPSEEK_", "XAI_", "GROK_",
   "AZURE_OPENAI_", "GOOGLE_API_", "RIGLOCK_HMAC_", "HF_TOKEN", "GITHUB_TOKEN",
@@ -42,8 +44,10 @@ export function buildScrubbedEnv(source: NodeJS.ProcessEnv = process.env): NodeJ
   for (const [key, value] of Object.entries(source)) {
     if (value === undefined) continue;
     const upper = key.toUpperCase();
-    if (SECRET_PREFIXES.some((p) => upper.startsWith(p))) continue;
-    if (SECRET_SUFFIXES.some((s) => upper.endsWith(s))) continue;
+    if (!HMAC_KEY_FILE_ENV_KEYS.has(upper)) {
+      if (SECRET_PREFIXES.some((p) => upper.startsWith(p))) continue;
+      if (SECRET_SUFFIXES.some((s) => upper.endsWith(s))) continue;
+    }
     if (SAFE_ENV_KEYS.has(upper) || upper.startsWith("LC_")) {
       env[key] = value;
     }
@@ -79,31 +83,51 @@ export type CommandExecutor = (
   options: ExecOptions,
 ) => Promise<ExecResult>;
 
-function terminateTree(pid: number | undefined): void {
-  if (!pid || pid <= 0) return;
+function isDir(p: string): boolean {
+  try { return statSync(p).isDirectory(); } catch { return false; }
+}
+
+function trustedCwdForCli(resolved: ResolvedCli): string {
+  const firstPrefix = resolved.prefixArgs[0];
+  if (firstPrefix && isAbsolute(firstPrefix)) {
+    const dir = dirname(firstPrefix);
+    if (isDir(dir)) return dir;
+  }
+  if (resolved.command && isAbsolute(resolved.command)) {
+    const dir = dirname(resolved.command);
+    if (isDir(dir)) return dir;
+  }
+  return tmpdir();
+}
+
+function terminateTree(pid: number | undefined): Promise<void> {
+  if (!pid || pid <= 0) return Promise.resolve();
   if (process.platform === "win32") {
-    try {
-      const k = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
-        stdio: "ignore", shell: false, windowsHide: true,
-      });
-      k.on("error", () => undefined);
-      k.unref();
-    } catch {
-      // ignore
-    }
-    return;
+    return new Promise((done) => {
+      try {
+        const k = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+          stdio: "ignore", shell: false, windowsHide: true,
+        });
+        k.on("error", () => done());
+        k.on("close", () => done());
+        k.unref();
+      } catch {
+        done();
+      }
+    });
   }
   try {
     process.kill(-pid, "SIGKILL");
   } catch {
     // ignore
   }
+  return Promise.resolve();
 }
 
 export const defaultExecutor: CommandExecutor = (command, args, options) =>
   new Promise((resolvePromise) => {
-    let stdout = "";
-    let stderr = "";
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
     let outBytes = 0;
     let errBytes = 0;
     let settled = false;
@@ -111,13 +135,23 @@ export const defaultExecutor: CommandExecutor = (command, args, options) =>
     let truncated = false;
     let cleanupTimer: ReturnType<typeof setTimeout> | undefined;
 
-    const finish = (res: ExecResult): void => {
+    const getStdout = (): string => Buffer.concat(stdoutChunks).toString("utf8");
+    const getStderr = (): string => Buffer.concat(stderrChunks).toString("utf8");
+
+    const finish = (code: number | null, spawnError: string | null): void => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
       if (cleanupTimer) clearTimeout(cleanupTimer);
       options.signal?.removeEventListener("abort", onAbort);
-      resolvePromise(res);
+      resolvePromise({
+        stdout: getStdout(),
+        stderr: getStderr(),
+        exitCode: code,
+        timedOut,
+        truncated,
+        spawnError,
+      });
     };
 
     const child = spawn(command, [...args], {
@@ -131,13 +165,25 @@ export const defaultExecutor: CommandExecutor = (command, args, options) =>
 
     const killChild = (): void => {
       if (settled || cleanupTimer) return;
-      terminateTree(child.pid);
-      try { child.kill("SIGKILL"); } catch { /* ignore */ }
+      const killPromise = terminateTree(child.pid);
+      if (process.platform === "win32") {
+        void killPromise.finally(() => {
+          try { child.kill("SIGKILL"); } catch { /* ignore */ }
+        });
+      } else {
+        try { child.kill("SIGKILL"); } catch { /* ignore */ }
+      }
       cleanupTimer = setTimeout(() => {
         child.stdout?.destroy();
         child.stderr?.destroy();
         child.unref();
-        finish({ stdout, stderr, exitCode: null, timedOut: true, truncated, spawnError: null });
+        const safety = new Promise<void>((r) => {
+          const t = setTimeout(r, 2_000);
+          t.unref();
+        });
+        void Promise.race([killPromise, safety]).finally(() => {
+          finish(null, null);
+        });
       }, TIMEOUT_CLEANUP_GRACE_MS);
       cleanupTimer.unref();
     };
@@ -163,21 +209,21 @@ export const defaultExecutor: CommandExecutor = (command, args, options) =>
         return;
       }
       outBytes += chunk.length;
-      stdout += chunk.toString("utf8");
+      stdoutChunks.push(chunk);
     });
 
     child.stderr?.on("data", (chunk: Buffer) => {
       if (errBytes >= options.maxOutputBytes) return;
       const slice = chunk.subarray(0, options.maxOutputBytes - errBytes);
       errBytes += slice.length;
-      stderr += slice.toString("utf8");
+      stderrChunks.push(slice);
     });
 
     child.on("error", (err) => {
-      finish({ stdout, stderr, exitCode: null, timedOut, truncated, spawnError: err.message });
+      finish(null, err.message);
     });
     child.on("close", (code) => {
-      finish({ stdout, stderr, exitCode: code, timedOut, truncated, spawnError: null });
+      finish(code, null);
     });
   });
 
@@ -297,7 +343,7 @@ export async function runSnapshotCli(
   if (options.details) args.push("--details");
   const exec = options.exec ?? defaultExecutor;
   const res = await exec(resolved.command, args, {
-    cwd: repoRoot,
+    cwd: trustedCwdForCli(resolved),
     env,
     timeoutMs: options.timeoutMs ?? SNAPSHOT_TIMEOUT_MS,
     maxOutputBytes: MAX_OUTPUT_BYTES,
@@ -315,7 +361,7 @@ export async function runSnapshotCli(
     const err = `Failed to run riglock: ${sanitizeText(res.spawnError)}`;
     return { snapshot: makeUnavailableSnapshot(repoRoot, err), error: err, cliMissing: /ENOENT/i.test(res.spawnError) };
   }
-  const parsed = parseSnapshotJson(res.stdout, res.exitCode, repoRoot);
+  const parsed = parseSnapshotJson(res.stdout, res.exitCode, repoRoot, repoRoot);
   return { snapshot: parsed.snapshot, error: parsed.error, cliMissing: false };
 }
 
@@ -334,7 +380,7 @@ export async function runStatsHtmlReportCli(
     const args = [...resolved.prefixArgs, "stats", "--repo", repoRoot, "--json", "--html", htmlPath];
     const exec = options.exec ?? defaultExecutor;
     const res = await exec(resolved.command, args, {
-      cwd: repoRoot,
+      cwd: trustedCwdForCli(resolved),
       env,
       timeoutMs: options.timeoutMs ?? REPORT_TIMEOUT_MS,
       maxOutputBytes: MAX_OUTPUT_BYTES,
@@ -363,6 +409,13 @@ export async function runStatsHtmlReportCli(
     }
     if (res.exitCode !== 0 || parsed.ledger_verified !== true) {
       return { status: "unavailable", error: `Report failed integrity gate (exit=${String(res.exitCode)}).` };
+    }
+    const st = await lstat(htmlPath);
+    if (!st.isFile() || st.isSymbolicLink()) {
+      return { status: "unavailable", error: "Generated HTML report is not a regular file." };
+    }
+    if (st.size >= MAX_REPORT_BRIDGE_BYTES) {
+      return { status: "too_large", error: "Generated HTML report exceeds the 1 MiB Orca bridge limit." };
     }
     const html = await readFile(htmlPath, "utf8");
     const response: ReportResult = { status: "ok", html, filename: "riglock-report.html" };

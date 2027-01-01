@@ -26,6 +26,7 @@ import {
   INSTALL_RELEASE_URL,
   type OpenViolationResult,
   type ReportResult,
+  type SetRecheckResult,
   type SnapshotStatus,
   type SourceStatus,
   type WorkerViewState,
@@ -38,6 +39,7 @@ const detailsLoadedGenAtom = atom<number>(-1);
 const actionErrorAtom = atom<string | null>(null);
 const reportLoadingAtom = atom<boolean>(false);
 const reportAtom = atom<ReportResult | null>(null);
+let panelFocusSeq = 0;
 
 function statusTone(status: SnapshotStatus): Tone {
   switch (status) {
@@ -76,6 +78,9 @@ function applyView(next: WorkerViewState | null): void {
   if (!next) return;
   const prev = read(viewAtom);
   if (prev) {
+    if (next.generation < prev.generation) {
+      return;
+    }
     const wsChanged = prev.workspaceId !== next.workspaceId || prev.repoRoot !== next.repoRoot;
     const resultChanged =
       prev.generation !== next.generation ||
@@ -84,7 +89,9 @@ function applyView(next: WorkerViewState | null): void {
       prev.snapshot?.status !== next.snapshot?.status ||
       prev.snapshot?.violation_count !== next.snapshot?.violation_count;
     if (wsChanged) {
+      panelFocusSeq += 1;
       set(reportAtom, null);
+      set(reportLoadingAtom, false);
       set(detailsOpenAtom, false);
       set(detailsLoadedGenAtom, -1);
       set(actionErrorAtom, null);
@@ -103,7 +110,9 @@ async function refresh(withDetails?: boolean): Promise<void> {
   try {
     const next = (await plugin.request("riglock.refresh", { details })) as WorkerViewState;
     applyView(next);
-    if (details && next) {
+    const active = read(viewAtom);
+    const hasDetails = Boolean(next?.snapshot?.coordination || next?.snapshot?.ledger);
+    if (details && next && hasDetails && active && next.generation === active.generation) {
       set(detailsLoadedGenAtom, next.generation);
     }
   } catch (err) {
@@ -141,6 +150,9 @@ async function openViolation(violationIndex: number): Promise<void> {
 async function generateReport(): Promise<void> {
   const current = read(viewAtom);
   if (!current) return;
+  const reqFocusSeq = panelFocusSeq;
+  const reqWsId = current.workspaceId;
+  const reqRoot = current.repoRoot;
   set(reportLoadingAtom, true);
   set(reportAtom, null);
   set(actionErrorAtom, null);
@@ -150,14 +162,34 @@ async function generateReport(): Promise<void> {
       { generation: current.generation },
       { timeoutMs: 45_000 },
     )) as ReportResult;
+    const latest = read(viewAtom);
+    if (
+      reqFocusSeq !== panelFocusSeq ||
+      !latest ||
+      latest.workspaceId !== reqWsId ||
+      latest.repoRoot !== reqRoot
+    ) {
+      return;
+    }
     set(reportAtom, res);
   } catch (err) {
+    const latest = read(viewAtom);
+    if (
+      reqFocusSeq !== panelFocusSeq ||
+      !latest ||
+      latest.workspaceId !== reqWsId ||
+      latest.repoRoot !== reqRoot
+    ) {
+      return;
+    }
     set(reportAtom, {
       status: "unavailable",
       error: err instanceof Error ? err.message : String(err),
     });
   } finally {
-    set(reportLoadingAtom, false);
+    if (reqFocusSeq === panelFocusSeq) {
+      set(reportLoadingAtom, false);
+    }
   }
 }
 
@@ -180,10 +212,13 @@ async function setRecheck(enabled: boolean): Promise<void> {
   if (!current) return;
   set(actionErrorAtom, null);
   try {
-    await plugin.request("riglock.setRecheck", {
+    const res = (await plugin.request("riglock.setRecheck", {
       enabled,
       generation: current.generation,
-    });
+    })) as SetRecheckResult | undefined;
+    if (res?.error) {
+      set(actionErrorAtom, res.error);
+    }
   } catch (err) {
     set(actionErrorAtom, err instanceof Error ? err.message : String(err));
   }

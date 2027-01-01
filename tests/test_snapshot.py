@@ -359,6 +359,240 @@ class SnapshotCommandTests(unittest.TestCase):
         )
         self.assertIn("GH_REPO: ${{ github.repository }}", wf)
         self.assertIn('--repo "$GH_REPO"', wf)
+        self.assertIn("ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}", wf)
+        self.assertIn("--verify-tag", wf)
+        self.assertIn("--draft", wf)
+        self.assertIn("refs/tags/{tag}", wf)
+        self.assertNotIn("draft_flag=", wf)
+
+    def test_cr1_manual_dispatch_tag_ref_validation_semantics(self) -> None:
+        repo = self.root / "tag-repo"
+        _init_git_repo(repo)
+        subprocess.run(["git", "-C", str(repo), "branch", "v0.6.0-branch"], check=True)
+        branch_only = subprocess.run(
+            ["git", "-C", str(repo), "show-ref", "--verify", "--quiet", "refs/tags/v0.6.0-branch"],
+            check=False,
+        )
+        self.assertNotEqual(branch_only.returncode, 0)
+        missing_tag = subprocess.run(
+            ["git", "-C", str(repo), "show-ref", "--verify", "--quiet", "refs/tags/v9.9.9"],
+            check=False,
+        )
+        self.assertNotEqual(missing_tag.returncode, 0)
+        subprocess.run(["git", "-C", str(repo), "tag", "v0.6.0"], check=True)
+        real_tag = subprocess.run(
+            ["git", "-C", str(repo), "show-ref", "--verify", "--quiet", "refs/tags/v0.6.0"],
+            check=False,
+        )
+        self.assertEqual(real_tag.returncode, 0)
+
+    def test_p1_2_subdirectory_root_mismatch_returns_unavailable(self) -> None:
+        repo = self.root / "parent-repo"
+        _init_git_repo(repo)
+        sub = repo / "sub"
+        sub.mkdir()
+        (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "a.py"], check=True)
+        snap = collect_snapshot(sub)
+        self.assertEqual(snap["status"], "unavailable")
+        self.assertEqual(exit_code_for_snapshot_status(snap["status"]), 2)
+        self.assertIn("not the git repository root", snap["unavailable_reason"] or "")
+
+    def test_p1_4_corrupt_packs_json_and_drift_never_pass(self) -> None:
+        repo = self.root / "corrupt-packs-repo"
+        _init_git_repo(repo)
+        (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "a.py"], check=True)
+        packs_file = repo / ".riglock" / "packs.json"
+        packs_file.parent.mkdir(parents=True, exist_ok=True)
+        for bad_content in ("{", "[]", '"str"'):
+            packs_file.write_text(bad_content, encoding="utf-8")
+            snap = collect_snapshot(repo)
+            self.assertEqual(snap["status"], "unavailable", f"content={bad_content!r}")
+            self.assertEqual(exit_code_for_snapshot_status(snap["status"]), 2)
+
+        packs_file.write_text('{"schema":"riglock-packs-v1","packs":{}}', encoding="utf-8")
+        from typing import Any
+        from riglock.harnesses import git_gate
+
+        real_eval = git_gate.evaluate_staged_read_only
+
+        def drifting_eval(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            res: dict[str, Any] = real_eval(*args, **kwargs)
+            res["pack_digest"] = "0" * 64
+            return res
+
+        with patch("riglock.harnesses.git_gate.evaluate_staged_read_only", side_effect=drifting_eval):
+            drifted = collect_snapshot(repo)
+        self.assertEqual(drifted["status"], "stale")
+        self.assertEqual(exit_code_for_snapshot_status(drifted["status"]), 2)
+
+    def test_cr10_pytest_ini_dotfile_is_applicable(self) -> None:
+        repo = self.root / "dotpytest-repo"
+        _init_git_repo(repo)
+        (repo / ".pytest.ini").write_text("[pytest]\naddopts = -q\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", ".pytest.ini"], check=True)
+        snap = collect_snapshot(repo)
+        self.assertEqual(snap["status"], "pass")
+        self.assertEqual(snap["staged_files"], 1)
+        self.assertEqual(snap["checked_files"], 1)
+
+    def test_cr12_missing_git_returns_unavailable_json_exit_2(self) -> None:
+        repo = self.root / "nogit-repo"
+        _init_git_repo(repo)
+        with patch.dict(os.environ, {"PATH": ""}, clear=False):
+            snap = collect_snapshot(repo)
+        self.assertEqual(snap["status"], "unavailable")
+        self.assertEqual(exit_code_for_snapshot_status(snap["status"]), 2)
+        self.assertTrue(snap["unavailable_reason"])
+
+        with patch("riglock.tasks.gate_snapshot._git_readonly", side_effect=subprocess.TimeoutExpired(["git"], 10)):
+            snap_to = collect_snapshot(repo)
+        self.assertEqual(snap_to["status"], "unavailable")
+        self.assertEqual(exit_code_for_snapshot_status(snap_to["status"]), 2)
+
+    def test_cr13_nonce_check_zero_write_and_fails_closed(self) -> None:
+        from riglock import dispatch
+        from riglock.policy.authorization import issue_authorization_ticket, verify_authorization_ticket
+
+        repo = self.root / "nonce-repo"
+        _init_git_repo(repo)
+        test_file = repo / "tests" / "test_demo.py"
+        test_file.parent.mkdir(parents=True, exist_ok=True)
+        test_file.write_text("def test_ok():\n    assert 1 == 1\n    assert 2 == 2\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "tests/test_demo.py"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "add test"], check=True, capture_output=True)
+
+        key_file = self.root / "hmac.key"
+        dispatch.ensure_hmac_key(key_file)
+        ticket = issue_authorization_ticket(
+            repo, paths=["tests/test_demo.py"], scope="test_edit", key_file=key_file
+        )
+        test_file.write_text("def test_ok():\n    assert 1 == 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "tests/test_demo.py"], check=True)
+
+        nonces_db = repo / ".git" / "riglock" / "nonces.db"
+        store = StateStore(nonces_db)
+        self.assertFalse(store.is_nonce_consumed(ticket["nonce"]))
+        nonce_dir = nonces_db.parent
+        before_files = {p.name: p.read_bytes() for p in sorted(nonce_dir.iterdir())}
+        before_mtime = nonce_dir.stat().st_mtime_ns
+
+        with patch.dict(os.environ, {"RIGLOCK_HMAC_KEY_FILE": str(key_file)}):
+            with patch("riglock.storage.store.StateStore", side_effect=AssertionError("StateStore must not be constructed")):
+                snap = collect_snapshot(repo)
+        self.assertEqual(snap["status"], "pass")
+        self.assertEqual(nonce_dir.stat().st_mtime_ns, before_mtime)
+        self.assertEqual({p.name: p.read_bytes() for p in sorted(nonce_dir.iterdir())}, before_files)
+
+        # Consuming the nonce blocks subsequent non-consuming verification
+        self.assertTrue(store.consume_nonce(ticket["nonce"]))
+        ok, reason = verify_authorization_ticket(
+            repo, ["tests/test_demo.py"], scope="test_edit", key_file=key_file, consume=False
+        )
+        self.assertFalse(ok)
+        self.assertIn("consumed", reason.lower())
+
+        # Corrupt nonce DB must fail closed (never default to authorized)
+        nonces_db.write_bytes(b"corrupt sqlite bytes")
+        ok_bad, reason_bad = verify_authorization_ticket(
+            repo, ["tests/test_demo.py"], scope="test_edit", key_file=key_file, consume=False
+        )
+        self.assertFalse(ok_bad)
+        self.assertIn("unreadable", reason_bad.lower())
+
+    def test_cr14_pure_deletion_counts_staged_file(self) -> None:
+        repo = self.root / "delete-repo"
+        _init_git_repo(repo)
+        subprocess.run(["git", "-C", str(repo), "rm", "README.md"], check=True, capture_output=True)
+        snap = collect_snapshot(repo)
+        self.assertEqual(snap["status"], "unavailable")
+        self.assertEqual(snap["staged_files"], 1)
+        self.assertEqual(snap["checked_files"], 0)
+        self.assertIn("1 file(s)", snap["unavailable_reason"] or "")
+
+    def test_p2_corrupt_wal_and_shared_root_timeout_isolated(self) -> None:
+        repo = self.root / "wal-corrupt-repo"
+        _init_git_repo(repo)
+        (repo / "ok.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "ok.py"], check=True)
+        db_path = repo / ".riglock" / "state.db"
+        store = StateStore(db_path)
+        claims._ensure_table(store)
+        wal_path = db_path.with_name("state.db-wal")
+        wal_path.write_bytes(b"\xde\xad\xbe\xef" + b"\x00" * 64)
+
+        snap = collect_snapshot(repo, details=True)
+        self.assertEqual(snap["status"], "pass")
+        self.assertEqual(snap["coordination"]["source_status"], "error")
+
+        with patch("riglock.tasks.claims._shared_repo_root", side_effect=subprocess.TimeoutExpired(["git"], 15)):
+            snap_to = collect_snapshot(repo, details=True)
+        self.assertEqual(snap_to["status"], "pass")
+        self.assertEqual(snap_to["coordination"]["source_status"], "error")
+
+    def test_cr11_selfupdate_auto_opt_out_zero_writes(self) -> None:
+        from riglock.selfupdate import main as selfupdate_main
+
+        iso_home = self.root / "iso-home"
+        iso_home.mkdir()
+        with patch.dict(
+            os.environ,
+            {"RIGLOCK_HOME": str(iso_home), "RIGLOCK_NO_AUTO_UPDATE": "1"},
+            clear=False,
+        ):
+            rc = selfupdate_main(
+                ["--current-version", "0.6.0", "--install-dir", str(self.root), "--method", "archive", "--mode", "auto"]
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(list(iso_home.iterdir()), [])
+
+    def test_p2_protocol_offer_binding_and_semver_parity(self) -> None:
+        from riglock.selfupdate import _is_stable_semver, _parse_semver_key
+        from riglock.updater import is_newer_version, is_stable_semver, parse_semver_key, run_self_upgrade
+
+        # Leading zeros rejected identically in both modules
+        for bad in ("01.0.0", "0.06.0", "0.6.01", "0.6.1-01"):
+            self.assertIsNone(parse_semver_key(bad), bad)
+            self.assertIsNone(_parse_semver_key(bad), bad)
+        self.assertFalse(is_stable_semver("0.06.0"))
+        self.assertFalse(_is_stable_semver("0.06.0"))
+
+        # Prerelease ordering parity
+        ordered = ["0.6.1-alpha", "0.6.1-alpha.1", "0.6.1-alpha.beta", "0.6.1-beta", "0.6.1-beta.2", "0.6.1-beta.11", "0.6.1-rc.1", "0.6.1"]
+        for i in range(len(ordered) - 1):
+            a, b = ordered[i], ordered[i + 1]
+            self.assertTrue(is_newer_version(b, a), f"{b} > {a}")
+            self.assertTrue(_parse_semver_key(b) > _parse_semver_key(a), f"selfupdate {b} > {a}")  # type: ignore[operator]
+        self.assertEqual(classify_update_tier("0.6.1-rc.1", "0.6.1"), "major")
+        self.assertEqual(_classify_tier("0.6.1-rc.1", "0.6.1"), "major")
+
+        # Protocol entry MUST enforce exact offer match even for patch-tier latest
+        with patch("riglock.updater.load_journal", return_value={"major_offer": {"version": "0.6.1"}}), patch(
+            "riglock.updater.check_for_update",
+            return_value={"status": "ok", "latest": "0.6.2", "update_available": True},
+        ), patch("riglock.updater.install_version") as mock_install:
+            res = run_self_upgrade(
+                current_version="0.6.0",
+                from_protocol="riglock://upgrade",
+                install_method="npm-global",
+                package_root=self.root,
+            )
+            self.assertEqual(res["status"], "major_consent_required")
+            mock_install.assert_not_called()
+
+        # Non-JSON maybe_notify_update does not write journal when RIGLOCK_NO_AUTO_UPDATE=1
+        journal_path = self.riglock_home / "updater_journal.json"
+        orig_journal = json.dumps({"agent_notice": "riglock_updated: 0.5.0 -> 0.6.0"}).encode("utf-8")
+        journal_path.write_bytes(orig_journal)
+        with patch.dict(
+            os.environ,
+            {"CI": "", "GITHUB_ACTIONS": "", "PYTEST_CURRENT_TEST": "", "RIGLOCK_NO_AUTO_UPDATE": "1"},
+        ):
+            import io
+
+            maybe_notify_update(interactive_tty=False, stream=io.StringIO())
+        self.assertEqual(journal_path.read_bytes(), orig_journal)
 
 
 if __name__ == "__main__":

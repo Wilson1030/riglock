@@ -1,5 +1,5 @@
 import { lstatSync, realpathSync } from "node:fs";
-import { isAbsolute, relative, resolve } from "node:path";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import {
   resolveCliInvocation,
   runSnapshotCli,
@@ -15,7 +15,7 @@ import {
   type SnapshotStatus,
   type WorkerViewState,
 } from "./protocol.js";
-import { renderStatusChip } from "./statusChip.js";
+import { renderStatusChip, type StatusChipUpdate } from "./statusChip.js";
 
 export interface OrcaWorkerLike {
   readonly host: {
@@ -47,7 +47,8 @@ interface WorkspaceRow {
 
 interface CacheEntry {
   readonly snapshot: RigLockSnapshot;
-  readonly workspaceName: string | null;
+  readonly detailsStale: boolean;
+  readonly cliMissing: boolean;
 }
 
 export interface WorkerRuntimeOptions extends RunnerOptions {
@@ -80,6 +81,10 @@ let recheckEnabledAt = 0;
 let lastKnownGateStatus: SnapshotStatus | null = null;
 let inFlightController: AbortController | null = null;
 let inFlightPromise: Promise<WorkerViewState> | null = null;
+let inFlightHasDetails = false;
+let pendingDetailsPromise: Promise<WorkerViewState> | null = null;
+let resolvePendingDetails: ((v: WorkerViewState) => void) | null = null;
+let detailsPending = false;
 let recheckPending = false;
 const seenDoneEvents = new Set<string>();
 const snapshotCache = new Map<string, CacheEntry>();
@@ -102,12 +107,15 @@ function isCliAvailable(): boolean {
   return resolved.command !== null && isAbsolute(resolved.command);
 }
 
-function buildViewState(): WorkerViewState {
-  const chip = renderStatusChip(activeSnapshot, activeHasRun);
+function buildViewStateWithChip(): { view: WorkerViewState; chip: StatusChipUpdate } {
+  const chip = renderStatusChip(activeSnapshot, activeHasRun, {
+    fromCache: activeFromCache,
+    cliMissing: activeCliMissing,
+  });
   const recheckEligible = Boolean(
     activeWorkspaceId && activeCanonicalRoot && !activeCliMissing && isCliAvailable(),
   );
-  return {
+  const view: WorkerViewState = {
     generation,
     workspaceId: activeWorkspaceId,
     workspaceName: activeWorkspaceName,
@@ -123,11 +131,15 @@ function buildViewState(): WorkerViewState {
     snapshot: activeSnapshot,
     error: activeError,
   };
+  return { view, chip };
+}
+
+function buildViewState(): WorkerViewState {
+  return buildViewStateWithChip().view;
 }
 
 function syncUi(orca: OrcaWorkerLike): WorkerViewState {
-  const view = buildViewState();
-  const chip = renderStatusChip(activeSnapshot, activeHasRun);
+  const { view, chip } = buildViewStateWithChip();
   if (orca.host.has("statusBar.update")) {
     void orca.host
       .call("statusBar.update", {
@@ -146,13 +158,25 @@ function syncUi(orca: OrcaWorkerLike): WorkerViewState {
   return view;
 }
 
+function settlePendingDetails(fallback: WorkerViewState): void {
+  if (resolvePendingDetails) {
+    const fn = resolvePendingDetails;
+    resolvePendingDetails = null;
+    pendingDetailsPromise = null;
+    fn(fallback);
+  }
+}
+
 function cancelInFlight(): void {
   if (inFlightController) {
     inFlightController.abort();
     inFlightController = null;
   }
   inFlightPromise = null;
+  inFlightHasDetails = false;
+  detailsPending = false;
   recheckPending = false;
+  settlePendingDetails(buildViewState());
 }
 
 function resetToWorkspace(
@@ -182,6 +206,8 @@ function resetToWorkspace(
     activeSnapshot = cached.snapshot;
     activeHasRun = true;
     activeFromCache = true;
+    activeDetailsStale = cached.detailsStale;
+    activeCliMissing = cached.cliMissing;
   } else {
     activeSnapshot = null;
     activeHasRun = false;
@@ -193,9 +219,14 @@ function resetToWorkspace(
 async function lookupWorkspace(orca: OrcaWorkerLike, id: string): Promise<WorkspaceRow | null> {
   if (!orca.host.has("workspace.list")) return null;
   try {
-    const res = (await orca.host.call("workspace.list")) as { workspaces?: WorkspaceRow[] } | null;
-    const row = res?.workspaces?.find((w) => w.id === id);
-    if (!row) return null;
+    const res = (await orca.host.call("workspace.list")) as {
+      workspaces?: WorkspaceRow[];
+      truncated?: boolean;
+    } | null;
+    if (res?.truncated) return null;
+    const matches = (res?.workspaces ?? []).filter((w) => w.id === id);
+    if (matches.length !== 1) return null;
+    const row = matches[0]!;
     if (row.hostId && row.hostId !== "local") return null;
     return row;
   } catch {
@@ -234,6 +265,15 @@ async function runRefresh(
     return syncUi(orca);
   }
   if (inFlightPromise) {
+    if (opts.details && !inFlightHasDetails) {
+      detailsPending = true;
+      if (!pendingDetailsPromise) {
+        pendingDetailsPromise = new Promise<WorkerViewState>((r) => {
+          resolvePendingDetails = r;
+        });
+      }
+      return pendingDetailsPromise;
+    }
     if (opts.fromRecheck) recheckPending = true;
     return inFlightPromise;
   }
@@ -245,6 +285,7 @@ async function runRefresh(
   const prevStatus = lastKnownGateStatus;
   const controller = new AbortController();
   inFlightController = controller;
+  inFlightHasDetails = opts.details;
 
   const task = (async (): Promise<WorkerViewState> => {
     try {
@@ -273,7 +314,11 @@ async function runRefresh(
       activeCliMissing = result.cliMissing;
       activeError = result.error;
       activeDetailsStale = opts.fromRecheck ? hadDetails : false;
-      snapshotCache.set(runRoot, { snapshot: nextSnapshot, workspaceName: runWsName });
+      snapshotCache.set(runRoot, {
+        snapshot: nextSnapshot,
+        detailsStale: activeDetailsStale,
+        cliMissing: activeCliMissing,
+      });
 
       if (result.cliMissing && recheckEnabled) {
         recheckEnabled = false;
@@ -306,19 +351,40 @@ async function runRefresh(
 
       return syncUi(orca);
     } finally {
-      if (inFlightController === controller) {
-        inFlightController = null;
-        inFlightPromise = null;
-      }
-      if (
+      const wantDetailsFollowUp =
+        detailsPending &&
+        !opts.details &&
+        runFocusGen === focusGeneration &&
+        runRoot === activeCanonicalRoot &&
+        !focusTransitionPending;
+      const wantRecheckFollowUp =
+        !wantDetailsFollowUp &&
         recheckPending &&
         recheckEnabled &&
         runFocusGen === focusGeneration &&
         runRoot === activeCanonicalRoot &&
-        !focusTransitionPending
-      ) {
+        !focusTransitionPending;
+      if (inFlightController === controller) {
+        inFlightController = null;
+        inFlightPromise = null;
+        inFlightHasDetails = false;
+      }
+      if (wantDetailsFollowUp) {
+        detailsPending = false;
+        recheckPending = false;
+        const resolveWaiter = resolvePendingDetails;
+        resolvePendingDetails = null;
+        pendingDetailsPromise = null;
+        const followUp = runRefresh(orca, { details: true, fromRecheck: false });
+        if (resolveWaiter) {
+          void followUp.then(resolveWaiter);
+        }
+      } else if (wantRecheckFollowUp) {
         recheckPending = false;
         void runRefresh(orca, { details: false, fromRecheck: true });
+      } else if (detailsPending) {
+        detailsPending = false;
+        settlePendingDetails(buildViewState());
       }
     }
   })();
@@ -335,7 +401,7 @@ function validateSafeOpenPath(canonicalRoot: string, relPath: string): string | 
     if (lst.isSymbolicLink() || !lst.isFile()) return null;
     const realTarget = realpathSync(candidate);
     const rel = relative(canonicalRoot, realTarget);
-    if (!rel || rel.startsWith("..") || isAbsolute(rel)) return null;
+    if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
     return relPath.replace(/\\/g, "/");
   } catch {
     return null;
@@ -392,10 +458,10 @@ async function handleGenerateReport(
   if (requestSignal?.aborted) {
     return { status: "unavailable", error: "Report cancelled." };
   }
-  const runGen = generation;
+  const runFocusGen = focusGeneration;
   const runRoot = activeCanonicalRoot;
   const res = await runStatsHtmlReportCli(runRoot, { ...runtimeOpts, signal: requestSignal });
-  if (runGen !== generation || runRoot !== activeCanonicalRoot) {
+  if (runFocusGen !== focusGeneration || runRoot !== activeCanonicalRoot) {
     return { status: "unavailable", error: "Workspace changed while generating report." };
   }
   return res;
@@ -448,7 +514,9 @@ export default function activate(orca: OrcaWorkerLike): void {
   // Zero CLI on activate/idle/focus switch/panel open.
   orca.panels.handle("riglock.getState", () => buildViewState());
   orca.panels.handle("riglock.refresh", (input: unknown) => {
-    const details = Boolean((input && typeof input === "object" ? input : {}) && (input as { details?: unknown }).details);
+    const details = Boolean(
+      input && typeof input === "object" && (input as { details?: unknown }).details,
+    );
     return runRefresh(orca, { details, fromRecheck: false });
   });
   orca.panels.handle("riglock.openViolation", (input: unknown) => handleOpenViolation(orca, input));

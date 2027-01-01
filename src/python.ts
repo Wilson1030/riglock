@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { dirname, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -94,8 +94,60 @@ function collectDetectedApiKeyNames(source: NodeJS.ProcessEnv): string[] {
   );
 }
 
-export function buildPythonEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+const TRUSTED_CWD_COMMANDS = new Set(["snapshot", "stats"]);
+const PATH_VALUE_FLAGS = new Set(["--repo", "--html", "--telemetry", "--log-dir"]);
+
+function sanitizePythonPath(raw: string | undefined): string {
   const sep = process.platform === "win32" ? ";" : ":";
+  const extras = (raw ?? "")
+    .split(delimiter)
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0 && isAbsolute(entry) && entry !== PACKAGE_ROOT);
+  return [PACKAGE_ROOT, ...extras].join(sep);
+}
+
+function resolveArgsForTrustedCwd(args: string[], callerCwd: string): string[] {
+  const out: string[] = [];
+  let hasRepo = false;
+  let hasHelp = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i]!;
+    if (token === "-h" || token === "--help") {
+      hasHelp = true;
+      out.push(token);
+      continue;
+    }
+    const eqIdx = token.indexOf("=");
+    if (eqIdx !== -1) {
+      const flag = token.slice(0, eqIdx);
+      const val = token.slice(eqIdx + 1);
+      if (PATH_VALUE_FLAGS.has(flag)) {
+        if (flag === "--repo") hasRepo = true;
+        out.push(`${flag}=${val ? resolve(callerCwd, val) : val}`);
+        continue;
+      }
+      out.push(token);
+      continue;
+    }
+    if (PATH_VALUE_FLAGS.has(token) && i + 1 < args.length) {
+      if (token === "--repo") hasRepo = true;
+      const next = args[i + 1]!;
+      out.push(token, next ? resolve(callerCwd, next) : next);
+      i += 1;
+      continue;
+    }
+    out.push(token);
+  }
+  if (!hasRepo && !hasHelp) {
+    out.push("--repo", callerCwd);
+  }
+  return out;
+}
+
+export function buildPythonEnv(
+  source: NodeJS.ProcessEnv = process.env,
+  options?: { readonly pinPackageRootOnly?: boolean },
+): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(source)) {
     if (value === undefined) continue;
@@ -112,9 +164,10 @@ export function buildPythonEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.
     PYTHONUTF8: "1",
     PYTHONIOENCODING: "utf-8",
     PYTHONDONTWRITEBYTECODE: "1",
-    PYTHONPATH: source.PYTHONPATH
-      ? `${PACKAGE_ROOT}${sep}${source.PYTHONPATH}`
-      : PACKAGE_ROOT,
+    PYTHONSAFEPATH: "1",
+    PYTHONPATH: options?.pinPackageRootOnly
+      ? PACKAGE_ROOT
+      : sanitizePythonPath(source.PYTHONPATH),
   };
 }
 
@@ -152,8 +205,15 @@ export function findPython(): PythonCandidate {
 
 export function runRiglock(args: string[]): { status: number; stdout: string; stderr: string } {
   const py = findPython();
-  const env = args[0] === "detect" ? buildDetectPythonEnv() : buildPythonEnv();
-  const res = spawnSync(py.cmd, [...py.prefixArgs, "-B", "-m", "riglock", ...args], {
+  const cmd = args[0] ?? "";
+  const useTrustedCwd = TRUSTED_CWD_COMMANDS.has(cmd);
+  const env =
+    cmd === "detect"
+      ? buildDetectPythonEnv()
+      : buildPythonEnv(process.env, { pinPackageRootOnly: useTrustedCwd });
+  const finalArgs = useTrustedCwd ? resolveArgsForTrustedCwd(args, process.cwd()) : args;
+  const res = spawnSync(py.cmd, [...py.prefixArgs, "-B", "-m", "riglock", ...finalArgs], {
+    cwd: useTrustedCwd ? PACKAGE_ROOT : undefined,
     encoding: "utf-8",
     env,
     stdio: ["ignore", "pipe", "pipe"],

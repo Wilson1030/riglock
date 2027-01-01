@@ -3399,17 +3399,15 @@ def _applicable_staged_files(
         import static_quality_gate  # type: ignore[no-redef]
     compiled_rules = compile_custom_diff_rules(policy)
     comment_noise_on = bool(policy.get("comment_noise", True))
-    runner_cfg_names = {"pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini", "conftest.py"}
     applicable: list[str] = []
     for rel in staged_files:
         norm = normalize_posix_path(rel)
-        base = Path(norm).name.lower()
         has_added = bool(added_lines.get(norm))
         if norm.endswith(".py"):
             applicable.append(norm)
         elif is_anti_gaming_test_file(norm):
             applicable.append(norm)
-        elif base in runner_cfg_names:
+        elif _is_test_runner_config_file(norm):
             applicable.append(norm)
         elif comment_noise_on and has_added and norm.endswith(static_quality_gate.COMMENT_SCAN_SUFFIXES):
             applicable.append(norm)

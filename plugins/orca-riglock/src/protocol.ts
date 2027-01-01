@@ -150,31 +150,92 @@ function parseViolation(raw: unknown): SnapshotViolation | null {
   };
 }
 
-function parseCoordination(raw: unknown): CoordinationDetails | undefined {
-  if (!isRecord(raw)) return undefined;
-  if (typeof raw.observed_at !== "string" || !VALID_SOURCE_STATUSES.has(String(raw.source_status))) {
-    return undefined;
+function isNonNegativeSafeInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function normalizeRootForCompare(p: string): string {
+  const normalized = p.replace(/\\/g, "/").replace(/\/+$/, "");
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+function parseCoordination(raw: unknown): { value: CoordinationDetails | undefined; error: string | null } {
+  if (raw === undefined) return { value: undefined, error: null };
+  if (!isRecord(raw)) return { value: undefined, error: "Invalid coordination details object." };
+  const statusStr = String(raw.source_status);
+  if (typeof raw.observed_at !== "string" || !VALID_SOURCE_STATUSES.has(statusStr)) {
+    return { value: undefined, error: "Invalid coordination details status or timestamp." };
+  }
+  const sourceStatus = statusStr as SourceStatus;
+  const activeClaims = raw.active_claims;
+  const queuedLand = raw.queued_land;
+  if (activeClaims !== null && !isNonNegativeSafeInt(activeClaims)) {
+    return { value: undefined, error: "Invalid coordination active_claims count." };
+  }
+  if (queuedLand !== null && !isNonNegativeSafeInt(queuedLand)) {
+    return { value: undefined, error: "Invalid coordination queued_land count." };
+  }
+  if (sourceStatus === "ok" && (activeClaims === null || queuedLand === null || (activeClaims === 0 && queuedLand === 0))) {
+    return { value: undefined, error: "Contradictory coordination details for source_status='ok'." };
+  }
+  if (sourceStatus === "empty" && ((activeClaims ?? 0) !== 0 || (queuedLand ?? 0) !== 0)) {
+    return { value: undefined, error: "Contradictory coordination details for source_status='empty'." };
+  }
+  if ((sourceStatus === "error" || sourceStatus === "missing") && (activeClaims !== null || queuedLand !== null)) {
+    return { value: undefined, error: `Contradictory coordination counts for source_status='${sourceStatus}'.` };
   }
   return {
-    observed_at: raw.observed_at,
-    source_status: raw.source_status as SourceStatus,
-    active_claims: typeof raw.active_claims === "number" ? raw.active_claims : null,
-    queued_land: typeof raw.queued_land === "number" ? raw.queued_land : null,
-    error: typeof raw.error === "string" ? sanitizeText(raw.error) : null,
+    value: {
+      observed_at: raw.observed_at,
+      source_status: sourceStatus,
+      active_claims: activeClaims,
+      queued_land: queuedLand,
+      error: typeof raw.error === "string" ? sanitizeText(raw.error) : null,
+    },
+    error: null,
   };
 }
 
-function parseLedger(raw: unknown): LedgerDetails | undefined {
-  if (!isRecord(raw)) return undefined;
-  if (typeof raw.observed_at !== "string" || !VALID_SOURCE_STATUSES.has(String(raw.source_status))) {
-    return undefined;
+function parseLedger(raw: unknown): { value: LedgerDetails | undefined; error: string | null } {
+  if (raw === undefined) return { value: undefined, error: null };
+  if (!isRecord(raw)) return { value: undefined, error: "Invalid ledger details object." };
+  const statusStr = String(raw.source_status);
+  if (typeof raw.observed_at !== "string" || !VALID_SOURCE_STATUSES.has(statusStr)) {
+    return { value: undefined, error: "Invalid ledger details status or timestamp." };
+  }
+  const sourceStatus = statusStr as SourceStatus;
+  const ledgerVerified = raw.ledger_verified;
+  if (ledgerVerified !== null && typeof ledgerVerified !== "boolean") {
+    return { value: undefined, error: "Invalid ledger_verified flag." };
+  }
+  const eventCount = raw.event_count;
+  if (eventCount !== null && !isNonNegativeSafeInt(eventCount)) {
+    return { value: undefined, error: "Invalid ledger event_count." };
+  }
+  if (sourceStatus === "ok" && (ledgerVerified !== true || eventCount === null || eventCount < 1)) {
+    return { value: undefined, error: "Contradictory ledger details for source_status='ok'." };
+  }
+  if (sourceStatus === "empty" && (ledgerVerified !== true || (eventCount ?? 0) !== 0)) {
+    return { value: undefined, error: "Contradictory ledger details for source_status='empty'." };
+  }
+  if (sourceStatus === "unverified" && ledgerVerified !== false) {
+    return { value: undefined, error: "Contradictory ledger details for source_status='unverified'." };
+  }
+  if (sourceStatus === "error" && ledgerVerified === true) {
+    return { value: undefined, error: "Contradictory ledger details for source_status='error'." };
+  }
+  if (sourceStatus === "missing" && ledgerVerified !== null) {
+    return { value: undefined, error: "Contradictory ledger details for source_status='missing'." };
   }
   return {
-    observed_at: raw.observed_at,
-    source_status: raw.source_status as SourceStatus,
-    ledger_verified: typeof raw.ledger_verified === "boolean" ? raw.ledger_verified : null,
-    event_count: typeof raw.event_count === "number" ? raw.event_count : null,
-    error: typeof raw.error === "string" ? sanitizeText(raw.error) : null,
+    value: {
+      observed_at: raw.observed_at,
+      source_status: sourceStatus,
+      ledger_verified: ledgerVerified,
+      event_count: eventCount,
+      error: typeof raw.error === "string" ? sanitizeText(raw.error) : null,
+    },
+    error: null,
   };
 }
 
@@ -182,6 +243,7 @@ export function parseSnapshotJson(
   stdout: string,
   exitCode: number | null,
   fallbackRepo: string,
+  expectedRoot?: string,
 ): { snapshot: RigLockSnapshot; error: string | null } {
   const trimmed = stdout.trim();
   if (!trimmed) {
@@ -217,13 +279,45 @@ export function parseSnapshotJson(
     typeof raw.observed_at !== "string" ||
     typeof raw.unborn_head !== "boolean" ||
     raw.scope !== "staged" ||
-    typeof raw.staged_files !== "number" ||
-    typeof raw.checked_files !== "number" ||
-    typeof raw.violation_count !== "number" ||
-    typeof raw.remaining_violations !== "number" ||
+    !isNonNegativeSafeInt(raw.staged_files) ||
+    !isNonNegativeSafeInt(raw.checked_files) ||
+    !isNonNegativeSafeInt(raw.violation_count) ||
+    !isNonNegativeSafeInt(raw.remaining_violations) ||
     !Array.isArray(raw.violations)
   ) {
-    const err = "Snapshot JSON is missing required riglock-snapshot-v1 fields.";
+    const err = "Snapshot JSON is missing required or valid riglock-snapshot-v1 fields.";
+    return { snapshot: makeUnavailableSnapshot(fallbackRepo, err), error: err };
+  }
+  if (expectedRoot && normalizeRootForCompare(raw.repo_root) !== normalizeRootForCompare(expectedRoot)) {
+    const err = `Snapshot repo_root mismatch: expected '${expectedRoot}', got '${raw.repo_root}'.`;
+    return { snapshot: makeUnavailableSnapshot(fallbackRepo, err), error: err };
+  }
+  const stagedFiles = raw.staged_files;
+  const checkedFiles = raw.checked_files;
+  const violationCount = raw.violation_count;
+  const remainingViolations = raw.remaining_violations;
+  if (checkedFiles > stagedFiles) {
+    const err = `Contradictory snapshot counts: checked_files (${checkedFiles}) > staged_files (${stagedFiles}).`;
+    return { snapshot: makeUnavailableSnapshot(fallbackRepo, err), error: err };
+  }
+  if (raw.violations.length > MAX_VIOLATIONS) {
+    const err = `Snapshot contains ${raw.violations.length} violations (max ${MAX_VIOLATIONS}).`;
+    return { snapshot: makeUnavailableSnapshot(fallbackRepo, err), error: err };
+  }
+  if (raw.violations.length + remainingViolations !== violationCount) {
+    const err = "Contradictory violation counts: violations.length + remaining_violations != violation_count.";
+    return { snapshot: makeUnavailableSnapshot(fallbackRepo, err), error: err };
+  }
+  if (status === "pass" && (checkedFiles < 1 || violationCount !== 0)) {
+    const err = "Contradictory PASS snapshot: requires checked_files >= 1 and violation_count === 0.";
+    return { snapshot: makeUnavailableSnapshot(fallbackRepo, err), error: err };
+  }
+  if (status === "idle" && (stagedFiles !== 0 || checkedFiles !== 0 || violationCount !== 0)) {
+    const err = "Contradictory IDLE snapshot: requires staged_files === 0, checked_files === 0, violation_count === 0.";
+    return { snapshot: makeUnavailableSnapshot(fallbackRepo, err), error: err };
+  }
+  if (status === "fail" && violationCount < 1) {
+    const err = "Contradictory FAIL snapshot: requires violation_count >= 1.";
     return { snapshot: makeUnavailableSnapshot(fallbackRepo, err), error: err };
   }
   const violations: SnapshotViolation[] = [];
@@ -235,8 +329,16 @@ export function parseSnapshotJson(
     }
     violations.push(parsed);
   }
-  const coordination = parseCoordination(raw.coordination);
-  const ledger = parseLedger(raw.ledger);
+  const coordParsed = parseCoordination(raw.coordination);
+  if (coordParsed.error) {
+    return { snapshot: makeUnavailableSnapshot(fallbackRepo, coordParsed.error), error: coordParsed.error };
+  }
+  const ledgerParsed = parseLedger(raw.ledger);
+  if (ledgerParsed.error) {
+    return { snapshot: makeUnavailableSnapshot(fallbackRepo, ledgerParsed.error), error: ledgerParsed.error };
+  }
+  const coordination = coordParsed.value;
+  const ledger = ledgerParsed.value;
   return {
     snapshot: {
       schema: SNAPSHOT_SCHEMA,
@@ -247,12 +349,12 @@ export function parseSnapshotJson(
       staged_fingerprint: typeof raw.staged_fingerprint === "string" ? raw.staged_fingerprint : null,
       policy_fingerprint: typeof raw.policy_fingerprint === "string" ? raw.policy_fingerprint : null,
       scope: "staged",
-      staged_files: raw.staged_files,
-      checked_files: raw.checked_files,
+      staged_files: stagedFiles,
+      checked_files: checkedFiles,
       status,
-      violation_count: raw.violation_count,
+      violation_count: violationCount,
       violations,
-      remaining_violations: raw.remaining_violations,
+      remaining_violations: remainingViolations,
       unavailable_reason:
         typeof raw.unavailable_reason === "string" ? sanitizeText(raw.unavailable_reason) : null,
       ...(coordination ? { coordination } : {}),

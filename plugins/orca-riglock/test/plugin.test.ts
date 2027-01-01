@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
   buildScrubbedEnv,
+  defaultExecutor,
   resolveCliInvocation,
   runSnapshotCli,
   runStatsHtmlReportCli,
@@ -122,17 +123,26 @@ function createFakeOrca(
 
 describe("protocol parser & safety helpers", () => {
   it("parses all valid statuses matching exit codes and rejects mismatches", () => {
-    const valid: Array<[RigLockSnapshot["status"], number]> = [
-      ["idle", 0],
-      ["pass", 0],
-      ["fail", 1],
-      ["stale", 2],
-      ["unavailable", 2],
+    const valid: Array<[Partial<RigLockSnapshot>, number]> = [
+      [{ status: "idle", staged_files: 0, checked_files: 0 }, 0],
+      [{ status: "pass", staged_files: 1, checked_files: 1 }, 0],
+      [
+        {
+          status: "fail",
+          staged_files: 1,
+          checked_files: 1,
+          violation_count: 1,
+          violations: [{ rule: "R1", path: "a.py", line: 1, message: "m", fix_hint: "" }],
+        },
+        1,
+      ],
+      [{ status: "stale", staged_files: 1, checked_files: 1 }, 2],
+      [{ status: "unavailable", staged_files: 0, checked_files: 0 }, 2],
     ];
-    for (const [status, exitCode] of valid) {
-      const parsed = parseSnapshotJson(JSON.stringify(makeSnapshot({ status })), exitCode, "/fb");
+    for (const [overrides, exitCode] of valid) {
+      const parsed = parseSnapshotJson(JSON.stringify(makeSnapshot(overrides)), exitCode, "/fb");
       assert.equal(parsed.error, null);
-      assert.equal(parsed.snapshot.status, status);
+      assert.equal(parsed.snapshot.status, overrides.status);
     }
 
     const mismatch = parseSnapshotJson(JSON.stringify(makeSnapshot({ status: "pass" })), 1, "/fb");
@@ -160,12 +170,15 @@ describe("protocol parser & safety helpers", () => {
     assert.equal(INSTALL_RELEASE_URL, "https://github.com/Wilson1030/riglock/releases/tag/v0.6.0");
   });
 
-  it("scrubs secrets and enforces no-auto-update env vars", () => {
+  it("scrubs secrets, retains key-file paths, and enforces no-auto-update env vars", () => {
     const env = buildScrubbedEnv({
       PATH: "/usr/bin",
       OPENAI_API_KEY: "sk-secret",
       GITHUB_TOKEN: "ghp_secret",
       MY_CUSTOM_SECRET: "nope",
+      RIGLOCK_HMAC_SECRET: "nope",
+      RIGLOCK_HMAC_KEY_FILE: "/etc/riglock/hmac.key",
+      PED_HMAC_KEY_FILE: "/etc/ped/hmac.key",
       LANG: "en_US.UTF-8",
     });
     assert.equal(env.PATH, "/usr/bin");
@@ -173,9 +186,83 @@ describe("protocol parser & safety helpers", () => {
     assert.equal(env.OPENAI_API_KEY, undefined);
     assert.equal(env.GITHUB_TOKEN, undefined);
     assert.equal(env.MY_CUSTOM_SECRET, undefined);
+    assert.equal(env.RIGLOCK_HMAC_SECRET, undefined);
+    assert.equal(env.RIGLOCK_HMAC_KEY_FILE, "/etc/riglock/hmac.key");
+    assert.equal(env.PED_HMAC_KEY_FILE, "/etc/ped/hmac.key");
     assert.equal(env.RIGLOCK_NO_UPDATE_CHECK, "1");
     assert.equal(env.RIGLOCK_NO_AUTO_UPDATE, "1");
     assert.equal(env.PYTHONDONTWRITEBYTECODE, "1");
+  });
+
+  it("rejects contradictory PASS payloads, repo_root mismatches, and contradictory details", () => {
+    const wrongRoot = parseSnapshotJson(
+      JSON.stringify(makeSnapshot({ repo_root: "/repo/other" })),
+      0,
+      "/repo/demo",
+      "/repo/demo",
+    );
+    assert.equal(wrongRoot.snapshot.status, "unavailable");
+    assert.match(wrongRoot.error ?? "", /repo_root mismatch/);
+
+    const zeroCheckedPass = parseSnapshotJson(
+      JSON.stringify(makeSnapshot({ status: "pass", staged_files: 0, checked_files: 0 })),
+      0,
+      "/repo/demo",
+      "/repo/demo",
+    );
+    assert.equal(zeroCheckedPass.snapshot.status, "unavailable");
+
+    const checkedGtStaged = parseSnapshotJson(
+      JSON.stringify(makeSnapshot({ status: "pass", staged_files: 1, checked_files: 2 })),
+      0,
+      "/repo/demo",
+      "/repo/demo",
+    );
+    assert.equal(checkedGtStaged.snapshot.status, "unavailable");
+
+    const idleNonZero = parseSnapshotJson(
+      JSON.stringify(makeSnapshot({ status: "idle", staged_files: 1, checked_files: 0 })),
+      0,
+      "/repo/demo",
+      "/repo/demo",
+    );
+    assert.equal(idleNonZero.snapshot.status, "unavailable");
+
+    const failZeroViol = parseSnapshotJson(
+      JSON.stringify(makeSnapshot({ status: "fail", violation_count: 0 })),
+      1,
+      "/repo/demo",
+      "/repo/demo",
+    );
+    assert.equal(failZeroViol.snapshot.status, "unavailable");
+
+    const badLedger = parseSnapshotJson(
+      JSON.stringify(
+        makeSnapshot({
+          status: "pass",
+          ledger: {
+            observed_at: "2026-12-31T15:00:00Z",
+            source_status: "ok",
+            ledger_verified: false,
+            event_count: 1,
+            error: null,
+          },
+        }),
+      ),
+      0,
+      "/repo/demo",
+      "/repo/demo",
+    );
+    assert.equal(badLedger.snapshot.status, "unavailable");
+    assert.match(badLedger.error ?? "", /Contradictory ledger/);
+
+    const badRemaining = parseSnapshotJson(
+      JSON.stringify(makeSnapshot({ status: "fail", violation_count: 2, remaining_violations: 0 })),
+      1,
+      "/repo/demo",
+      "/repo/demo",
+    );
+    assert.equal(badRemaining.snapshot.status, "unavailable");
   });
 
   it("resolves Windows .cmd shim without shell and fails closed without backing script", async () => {
@@ -239,7 +326,7 @@ describe("cliRunner snapshot and HTML report", () => {
       exec: async (_cmd, args) => {
         seenArgs.push(args);
         return {
-          stdout: JSON.stringify(makeSnapshot({ status: "idle", staged_files: 0, checked_files: 0 })),
+          stdout: JSON.stringify(makeSnapshot({ repo_root: "/repo", status: "idle", staged_files: 0, checked_files: 0 })),
           stderr: "",
           exitCode: 0,
           timedOut: false,
@@ -257,7 +344,7 @@ describe("cliRunner snapshot and HTML report", () => {
       exec: async (_cmd, args) => {
         seenArgs.push(args);
         return {
-          stdout: JSON.stringify(makeSnapshot({ status: "pass" })),
+          stdout: JSON.stringify(makeSnapshot({ repo_root: "/repo", status: "pass" })),
           stderr: "",
           exitCode: 0,
           timedOut: false,
@@ -537,6 +624,7 @@ describe("worker lifecycle, dedup, safe editor.open, and opt-in recheck", () => 
                 violations: item.count
                   ? [{ rule: "R1", path: "secret/path.py", line: 1, message: "m", fix_hint: "" }]
                   : [],
+                remaining_violations: Math.max(0, item.count - 1),
               }),
             ),
             stderr: "",
@@ -695,7 +783,16 @@ describe("worker lifecycle, dedup, safe editor.open, and opt-in recheck", () => 
           const item = seq[Math.min(idx, seq.length - 1)]!;
           idx += 1;
           return {
-            stdout: JSON.stringify(makeSnapshot({ repo_root: repoDir, status: item.status, violation_count: item.count })),
+            stdout: JSON.stringify(
+              makeSnapshot({
+                repo_root: repoDir,
+                status: item.status,
+                violation_count: item.count,
+                violations: item.count
+                  ? [{ rule: "R1", path: "a.py", line: 1, message: "m", fix_hint: "" }]
+                  : [],
+              }),
+            ),
             stderr: "",
             exitCode: item.exit,
             timedOut: false,
@@ -774,6 +871,38 @@ describe("worker lifecycle, dedup, safe editor.open, and opt-in recheck", () => 
     }
   });
 
+  it("preserves multibyte UTF-8 characters split across stdout chunks and uses trusted cwd", async () => {
+    const script =
+      "const b = Buffer.from('src/你好.py', 'utf8');" +
+      "process.stdout.write(b.subarray(0, 5));" +
+      "setTimeout(() => process.stdout.write(b.subarray(5)), 10);";
+    const res = await defaultExecutor(process.execPath, ["-e", script], {
+      cwd: tmpdir(),
+      timeoutMs: 5_000,
+      maxOutputBytes: 1024,
+    });
+    assert.equal(res.exitCode, 0);
+    assert.equal(res.stdout, "src/你好.py");
+
+    let seenCwd = "";
+    const fakeRepo = "/untrusted/workspace/path";
+    await runSnapshotCli(fakeRepo, {
+      cliCommand: process.execPath,
+      exec: async (_cmd, _args, opts) => {
+        seenCwd = opts.cwd;
+        return {
+          stdout: JSON.stringify(makeSnapshot({ repo_root: fakeRepo, status: "idle", staged_files: 0, checked_files: 0 })),
+          stderr: "",
+          exitCode: 0,
+          timedOut: false,
+          truncated: false,
+          spawnError: null,
+        };
+      },
+    });
+    assert.notEqual(seenCwd, fakeRepo);
+  });
+
   it("R1: coalesced recheckPending triggers exactly 1 follow-up on same workspace and 0 if focus switched mid-flight", async () => {
     const dirA = await mkdtemp(join(tmpdir(), "riglock-r1a-"));
     const dirB = await mkdtemp(join(tmpdir(), "riglock-r1b-"));
@@ -783,15 +912,17 @@ describe("worker lifecycle, dedup, safe editor.open, and opt-in recheck", () => 
       let execCount = 0;
       configureWorkerForTests({
         cliCommand: process.execPath,
-        exec: async (_cmd, _args, opts) => {
+        exec: async (_cmd, args) => {
           execCount += 1;
           if (gate) await gate;
+          const repoArg = args[args.indexOf("--repo") + 1] ?? dirA;
           return {
             stdout: JSON.stringify(
               makeSnapshot({
-                repo_root: opts.cwd,
+                repo_root: repoArg,
                 status: execCount === 4 ? "fail" : "pass",
                 violation_count: execCount === 4 ? 1 : 0,
+                violations: execCount === 4 ? [{ rule: "R1", path: "a.py", line: 1, message: "m", fix_hint: "" }] : [],
               }),
             ),
             stderr: "",
@@ -842,6 +973,182 @@ describe("worker lifecycle, dedup, safe editor.open, and opt-in recheck", () => 
       await p2;
       await fake.flush();
       assert.equal(execCount - beforeSwitch, 1, "mid-flight focus switch must suppress coalesced follow-up");
+    } finally {
+      await rm(dirA, { recursive: true, force: true });
+      await rm(dirB, { recursive: true, force: true });
+    }
+  });
+
+  it("Step 1-4 regressions: ambiguous host IDs, details coalescing, cache markers, ..valid.py, and report focus guard", async () => {
+    const dirA = await mkdtemp(join(tmpdir(), "riglock-reg-a-"));
+    const dirB = await mkdtemp(join(tmpdir(), "riglock-reg-b-"));
+    try {
+      await writeFile(join(dirA, "..valid.py"), "x = 1\n", "utf8");
+
+      // P1-2: ambiguous duplicate ID rejected in both orderings and truncated=true rejected
+      for (const rows of [
+        [
+          { id: "dup", name: "A", path: dirA, hostId: "local" },
+          { id: "dup", name: "A-remote", path: dirB, hostId: "ssh:box" },
+        ],
+        [
+          { id: "dup", name: "A-remote", path: dirB, hostId: "ssh:box" },
+          { id: "dup", name: "A", path: dirA, hostId: "local" },
+        ],
+      ]) {
+        const dupFake = createFakeOrca(rows, "dup");
+        activate(dupFake.orca);
+        const view = (await dupFake.request("riglock.refresh", { details: false })) as { error: string | null };
+        assert.match(view.error ?? "", /No focused local workspace/);
+        deactivate();
+      }
+      {
+        const truncFake = createFakeOrca([{ id: "ws-t", name: "T", path: dirA, hostId: "local" }], "ws-t");
+        const origCall = truncFake.orca.host.call;
+        const wrappedOrca: OrcaWorkerLike = {
+          ...truncFake.orca,
+          host: {
+            has: truncFake.orca.host.has,
+            call: async (method, params) => {
+              if (method === "workspace.list") {
+                return { workspaces: [{ id: "ws-t", name: "T", path: dirA, hostId: "local" }], truncated: true };
+              }
+              return origCall(method, params);
+            },
+          },
+        };
+        activate(wrappedOrca);
+        const view = (await truncFake.request("riglock.refresh", { details: false })) as { error: string | null };
+        assert.match(view.error ?? "", /No focused local workspace/);
+        deactivate();
+      }
+
+      // CR#6: coalesced details=true queues 1 follow-up with --details
+      const seenDetails: boolean[] = [];
+      let releaseFirst!: () => void;
+      const firstGate = new Promise<void>((r) => { releaseFirst = r; });
+      configureWorkerForTests({
+        cliCommand: process.execPath,
+        exec: async (_cmd, args) => {
+          const hasDetails = args.includes("--details");
+          seenDetails.push(hasDetails);
+          if (seenDetails.length === 1) await firstGate;
+          return {
+            stdout: JSON.stringify(
+              makeSnapshot({
+                repo_root: args[args.indexOf("--repo") + 1] ?? dirA,
+                status: "fail",
+                violation_count: 1,
+                violations: [{ rule: "R1", path: "..valid.py", line: 1, message: "m", fix_hint: "" }],
+                ...(hasDetails
+                  ? {
+                      coordination: {
+                        observed_at: "2026-12-31T15:00:00Z",
+                        source_status: "empty",
+                        active_claims: 0,
+                        queued_land: 0,
+                        error: null,
+                      },
+                    }
+                  : {}),
+              }),
+            ),
+            stderr: "",
+            exitCode: 1,
+            timedOut: false,
+            truncated: false,
+            spawnError: null,
+          };
+        },
+      });
+      const fake = createFakeOrca(
+        [
+          { id: "ws-a", name: "A", path: dirA, hostId: "local" },
+          { id: "ws-b", name: "B", path: dirB, hostId: "local" },
+        ],
+        "ws-a",
+      );
+      activate(fake.orca);
+      const pNoDet = fake.request("riglock.refresh", { details: false });
+      await fake.flush();
+      const pDet = fake.request("riglock.refresh", { details: true }) as Promise<{ snapshot: RigLockSnapshot; generation: number }>;
+      releaseFirst();
+      await pNoDet;
+      const detView = await pDet;
+      assert.deepEqual(seenDetails, [false, true]);
+      assert.equal(detView.snapshot.coordination?.source_status, "empty");
+
+      // CR#8: ..valid.py inside repo root is allowed by openViolation
+      const openDotDot = (await fake.request("riglock.openViolation", {
+        generation: detView.generation,
+        violationIndex: 0,
+      })) as { opened: boolean };
+      assert.equal(openDotDot.opened, true);
+
+      // CR#7: background recheck marks detailsStale, survives A->B->A cache round trip
+      await fake.request("riglock.setRecheck", { enabled: true, generation: detView.generation });
+      await fake.request("riglock.refresh", { details: true });
+      fake.emit("agent.status.changed", {
+        state: "done",
+        workspaceListId: "ws-a",
+        paneKey: "p1",
+        receivedAt: Date.now() + 1000,
+      });
+      await fake.flush();
+      const beforeSwitch = (await fake.request("riglock.getState")) as { detailsStale: boolean };
+      assert.equal(beforeSwitch.detailsStale, true);
+      fake.emit("workspace.changed", { context: { workspaceId: "ws-b" } });
+      await fake.flush();
+      fake.emit("workspace.changed", { context: { workspaceId: "ws-a" } });
+      await fake.flush();
+      const afterSwitch = (await fake.request("riglock.getState")) as {
+        detailsStale: boolean;
+        fromCache: boolean;
+        statusLabel: string;
+      };
+      assert.equal(afterSwitch.fromCache, true);
+      assert.equal(afterSwitch.detailsStale, true);
+      assert.match(afterSwitch.statusLabel, /\[CACHED\]/);
+
+      // Cached PASS chip is never fresh green success
+      const cachedChip = renderStatusChip(makeSnapshot({ status: "pass" }), true, { fromCache: true });
+      assert.equal(cachedChip.tone, "neutral");
+      assert.match(cachedChip.text, /\[CACHED\]/);
+      const missingChip = renderStatusChip(makeSnapshot({ status: "pass" }), true, { cliMissing: true });
+      assert.equal(missingChip.tone, "warning");
+      assert.equal(missingChip.text, "RigLock: UNAVAILABLE");
+
+      // CR#9: same-workspace refresh during report generation keeps report ok; switch discards
+      let releaseReport!: () => void;
+      const repGate = new Promise<void>((r) => { releaseReport = r; });
+      configureWorkerForTests({
+        cliCommand: process.execPath,
+        exec: async (_cmd, args) => {
+          if (args.includes("stats")) {
+            await repGate;
+            const htmlPath = args[args.indexOf("--html") + 1] ?? "";
+            await writeFile(htmlPath, "<html>report</html>", "utf8");
+            return { stdout: JSON.stringify({ ledger_verified: true }), stderr: "", exitCode: 0, timedOut: false, truncated: false, spawnError: null };
+          }
+          return {
+            stdout: JSON.stringify(makeSnapshot({ repo_root: dirA, status: "pass" })),
+            stderr: "",
+            exitCode: 0,
+            timedOut: false,
+            truncated: false,
+            spawnError: null,
+          };
+        },
+      });
+      const rInit = (await fake.request("riglock.refresh", { details: false })) as { generation: number };
+      const repPromise = fake.request("riglock.generateReport", { generation: rInit.generation }) as Promise<{ status: string }>;
+      await fake.flush();
+      await fake.request("riglock.refresh", { details: false });
+      releaseReport();
+      const repRes = await repPromise;
+      assert.equal(repRes.status, "ok");
+
+      deactivate();
     } finally {
       await rm(dirA, { recursive: true, force: true });
       await rm(dirB, { recursive: true, force: true });

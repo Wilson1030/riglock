@@ -24,7 +24,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -42,14 +42,22 @@ jobs:
         env:
           INPUT_TAG: ${{ inputs.tag || '' }}
           REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           python -B - <<'PY'
-          import json, os, re, tomllib
+          import json, os, re, subprocess, tomllib
           from pathlib import Path
 
           tag = (os.environ.get("INPUT_TAG") or os.environ["REF_NAME"]).strip()
           if not re.fullmatch(r"v\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", tag):
               raise SystemExit(f"Invalid release tag format: {tag!r}")
+          if os.environ.get("EVENT_NAME") == "workflow_dispatch":
+              check_ref = subprocess.run(
+                  ["git", "show-ref", "--verify", "--quiet", f"refs/tags/{tag}"],
+                  check=False,
+              )
+              if check_ref.returncode != 0:
+                  raise SystemExit(f"Manual dispatch tag does not resolve to refs/tags/{tag}")
           expected = tag[1:]
 
           pkg_ver = json.loads(Path("package.json").read_text(encoding="utf-8"))["version"]
@@ -126,14 +134,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.build-and-verify.outputs.tag }}
-          EVENT_NAME: ${{ github.event_name }}
         run: |
-          draft_flag="--draft"
-          if [ "$EVENT_NAME" = "push" ]; then
-            draft_flag="--draft"
-          fi
           gh release create "$TAG" dist-release/* \
             --repo "$GH_REPO" \
             --title "RigLock $TAG" \
             --generate-notes \
-            $draft_flag
+            --verify-tag \
+            --draft
