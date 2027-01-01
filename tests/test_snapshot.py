@@ -193,6 +193,8 @@ class SnapshotCommandTests(unittest.TestCase):
 
         env = os.environ.copy()
         env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent)
+        env["RIGLOCK_NO_UPDATE_CHECK"] = "1"
+        env["RIGLOCK_NO_AUTO_UPDATE"] = "1"
         proc = subprocess.run(
             [sys.executable, "-B", "-m", "riglock", "stats", "--repo", str(repo), "--json"],
             capture_output=True,
@@ -834,6 +836,32 @@ class SnapshotCommandTests(unittest.TestCase):
         self.assertEqual(big_snap["status"], "unavailable")
         self.assertEqual(big_snap["checked_files"], 0)
         self.assertEqual(exit_code_for_snapshot_status(big_snap["status"]), 2)
+
+        # CRLF raw staged blob >512 KiB (532,000 bytes -> 456,000 after CRLF->LF) must stay skipped
+        subprocess.run(["git", "-C", str(repo), "config", "core.autocrlf", "false"], check=True)
+        (repo / ".gitattributes").write_text("ui.tsx -text\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", ".gitattributes"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "gitattributes"], check=True, capture_output=True)
+        ui.write_bytes(b"// hi\r\n" * 76000)
+        subprocess.run(["git", "-C", str(repo), "add", "ui.tsx"], check=True)
+        raw_sz = int(
+            subprocess.run(
+                ["git", "-C", str(repo), "cat-file", "-s", ":ui.tsx"],
+                capture_output=True, text=True, check=True,
+            ).stdout.strip()
+        )
+        self.assertEqual(raw_sz, 532000)
+        crlf_snap = collect_snapshot(repo)
+        self.assertEqual(crlf_snap["status"], "unavailable")
+        self.assertEqual(crlf_snap["checked_files"], 0)
+        self.assertEqual(exit_code_for_snapshot_status(crlf_snap["status"]), 2)
+
+        # Exactly 512 KiB (524,288 bytes) ASCII blob remains scannable -> pass
+        ui.write_bytes(b"a" * (512 * 1024))
+        subprocess.run(["git", "-C", str(repo), "add", "ui.tsx"], check=True)
+        exact_snap = collect_snapshot(repo)
+        self.assertEqual(exact_snap["status"], "pass")
+        self.assertEqual(exact_snap["checked_files"], 1)
 
         # NUL-containing pack-only staged file must also produce checked_files=0 -> unavailable
         ui.write_bytes(b"export const x = 1;\x00\n")

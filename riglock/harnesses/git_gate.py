@@ -3265,6 +3265,7 @@ def _staged_failure_pack_violations(
     pack_ids: Sequence[str],
     *,
     scanned_paths: set[str] | None = None,
+    raw_size_loader: Callable[[str], int] | None = None,
 ) -> list[dict[str, Any]]:
     """Evaluate enforced Failure Packs against staged git index blob contents."""
     if not pack_ids:
@@ -3273,9 +3274,12 @@ def _staged_failure_pack_violations(
     for rel in staged_files:
         if not failure_packs.pack_matches_path(pack_ids, rel):
             continue
-        text = source_loader(rel).replace("\r\n", "\n")
-        if not failure_packs.is_scannable_text(text):
+        if raw_size_loader is not None and raw_size_loader(rel) > failure_packs.MAX_PACK_SCAN_BYTES:
             continue
+        raw_text = source_loader(rel)
+        if not failure_packs.is_scannable_text(raw_text):
+            continue
+        text = raw_text.replace("\r\n", "\n")
         if scanned_paths is not None:
             scanned_paths.add(normalize_posix_path(rel))
         for hit in failure_packs.evaluate_enabled_packs_on_text(pack_ids, rel, text):
@@ -3466,8 +3470,16 @@ def evaluate_staged_read_only(
     enforced_packs, pack_digest = failure_packs.snapshot_pack_state(repo)
     eval_packs = failure_packs.enforced_pack_ids(repo) if pack_digest == "unreadable" else enforced_packs
     scanned_pack_paths: set[str] = set()
+
+    def _raw_blob_size(rel: str) -> int:
+        return int(git(repo, "cat-file", "-s", blobs[rel]).stdout.strip())
+
     violations.extend(_staged_failure_pack_violations(
-        staged_files, staged_loader, eval_packs, scanned_paths=scanned_pack_paths,
+        staged_files,
+        staged_loader,
+        eval_packs,
+        scanned_paths=scanned_pack_paths,
+        raw_size_loader=_raw_blob_size if source_override is None else None,
     ))
     if run_toolchain:
         violations.extend(_staged_toolchain_violations(
