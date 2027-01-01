@@ -228,7 +228,7 @@ def acquire_lock(lock_path: Path) -> Iterator[bool]:
     acquired = False
     try:
         fh.seek(0)
-        if fh.tell() == 0:
+        if os.fstat(fh.fileno()).st_size == 0:
             fh.write(b"0")
             fh.flush()
         fh.seek(0)
@@ -306,8 +306,8 @@ def _fetch_release_versions(current_version: str) -> dict[str, Any]:
     try:
         data = json.loads(_http_get_bytes(NPM_LATEST_URL, timeout=CHECK_TIMEOUT_SECONDS, user_agent=ua).decode("utf-8"))
         ver = str(data.get("version") or "").strip().lstrip("vV")
-        if _parse_semver(ver) is not None:
-            patch_ver = ver if (_is_stable_semver(ver) and _classify_tier(current_version, ver) == "minor") else None
+        if _is_stable_semver(ver):
+            patch_ver = ver if _classify_tier(current_version, ver) == "minor" else None
             return {
                 "source": "npm",
                 "latest_stable": ver,

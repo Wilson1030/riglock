@@ -4,6 +4,7 @@ import { lstat, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import {
+  buildRigLockCliArgs,
   getManagedAppDir,
   getRigLockHome,
   isValidRigLockAppDir,
@@ -96,6 +97,7 @@ function isDir(p: string): boolean {
 }
 
 function trustedCwdForCli(resolved: ResolvedCli): string {
+  if (resolved.appRoot && isDir(resolved.appRoot)) return resolved.appRoot;
   const firstPrefix = resolved.prefixArgs[0];
   if (firstPrefix && isAbsolute(firstPrefix)) {
     const dir = dirname(firstPrefix);
@@ -278,6 +280,7 @@ export interface ResolvedCli {
   readonly error: string | null;
   readonly missing: boolean;
   readonly source?: "env" | "managed" | "path" | "explicit";
+  readonly appRoot?: string;
 }
 
 function findExecutableOnPath(
@@ -363,7 +366,7 @@ export function resolveCliInvocation(
     // Priority 1: RIGLOCK_APP_DIR env override
     const envAppDir = (env.RIGLOCK_APP_DIR ?? "").trim();
     const resolveForAppDir = (appDir: string, source: "env" | "managed"): ResolvedCli => {
-      const initPy = join(resolve(appDir), "init.py");
+      const absRoot = resolve(appDir);
       const py = resolvePythonCommandOnPath(pythonOverride ?? probePythonSync(env, platform), dirs, platform);
       if (!py) {
         return {
@@ -376,10 +379,11 @@ export function resolveCliInvocation(
       }
       return {
         command: py.command,
-        prefixArgs: [...py.prefixArgs, "-B", initPy],
+        prefixArgs: buildRigLockCliArgs(absRoot, py.prefixArgs),
         error: null,
         missing: false,
         source,
+        appRoot: absRoot,
       };
     };
 

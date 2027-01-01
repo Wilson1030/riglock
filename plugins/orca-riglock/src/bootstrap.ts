@@ -1,16 +1,14 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import {
-  closeSync,
   existsSync,
   mkdirSync,
-  openSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
-  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import http from "node:http";
@@ -40,8 +38,74 @@ const MAX_REDIRECTS = 5;
 const REQUEST_TIMEOUT_MS = 30_000;
 const CHECK_TIMEOUT_MS = 5_000;
 const HEALTH_CHECK_TIMEOUT_MS = 10_000;
-const LOCK_STALE_MS = 10 * 60 * 1000;
+const LOCK_ACQUIRE_TIMEOUT_MS = 5_000;
 const RETRY_DELAYS_MS = [50, 100, 150, 200, 250] as const;
+
+export const RIGLOCK_MODULE_BOOTSTRAP =
+  "import runpy, sys; root = sys.argv.pop(1); sys.path.insert(0, root); runpy.run_module('riglock', run_name='__main__')" as const;
+
+export function buildRigLockCliArgs(
+  installRoot: string,
+  pythonPrefixArgs: readonly string[],
+  cliArgs: readonly string[] = [],
+): string[] {
+  return [
+    ...pythonPrefixArgs,
+    "-X",
+    "utf8",
+    "-I",
+    "-B",
+    "-c",
+    RIGLOCK_MODULE_BOOTSTRAP,
+    resolve(installRoot),
+    ...cliArgs,
+  ];
+}
+
+const UPDATER_LOCK_HOLDER_SCRIPT = [
+  "import os, sys",
+  "target = sys.argv[1]",
+  "os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)",
+  "fh = open(target, 'a+b')",
+  "locked = False",
+  "try:",
+  "    fh.seek(0)",
+  "    if os.fstat(fh.fileno()).st_size == 0:",
+  "        fh.write(b'0')",
+  "        fh.flush()",
+  "    fh.seek(0)",
+  "    if sys.platform == 'win32':",
+  "        import msvcrt",
+  "        try:",
+  "            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)",
+  "            locked = True",
+  "        except OSError:",
+  "            locked = False",
+  "    else:",
+  "        import fcntl",
+  "        try:",
+  "            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)",
+  "            locked = True",
+  "        except (BlockingIOError, OSError):",
+  "            locked = False",
+  "    sys.stdout.write('LOCKED\\n' if locked else 'BUSY\\n')",
+  "    sys.stdout.flush()",
+  "    if locked:",
+  "        sys.stdin.read()",
+  "finally:",
+  "    if locked:",
+  "        try:",
+  "            fh.seek(0)",
+  "            if sys.platform == 'win32':",
+  "                import msvcrt",
+  "                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)",
+  "            else:",
+  "                import fcntl",
+  "                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)",
+  "        except OSError:",
+  "            pass",
+  "    fh.close()",
+].join("\n");
 
 const ALLOWED_HTTPS_HOSTS = new Set([
   "api.github.com",
@@ -163,7 +227,40 @@ export function getManagedAppDir(riglockHome: string): string {
 
 export function isValidRigLockAppDir(dir: string): boolean {
   if (!dir) return false;
-  return isFile(join(dir, "init.py")) && isFile(join(dir, "riglock", "__init__.py"));
+  return isFile(join(dir, "riglock", "__init__.py")) && isFile(join(dir, "riglock", "__main__.py"));
+}
+
+function canonicalizeDeepestExisting(targetPath: string): string {
+  const abs = resolve(targetPath);
+  const tail: string[] = [];
+  let cursor = abs;
+  while (true) {
+    if (existsSync(cursor)) {
+      try {
+        const real = realpathSync.native(cursor);
+        return tail.length > 0 ? join(real, ...tail.reverse()) : real;
+      } catch {
+        return abs;
+      }
+    }
+    const parent = dirname(cursor);
+    if (parent === cursor) return abs;
+    const rel = relative(parent, cursor);
+    if (rel) tail.push(rel);
+    cursor = parent;
+  }
+}
+
+export function findEnclosingGitRoot(targetPath: string): string | null {
+  let cursor = canonicalizeDeepestExisting(targetPath);
+  while (true) {
+    if (existsSync(join(cursor, ".git"))) {
+      return cursor;
+    }
+    const parent = dirname(cursor);
+    if (parent === cursor) return null;
+    cursor = parent;
+  }
 }
 
 export function isManagedInstall(dir: string): boolean {
@@ -362,14 +459,27 @@ export async function probePython(
   for (const candidate of candidates) {
     const res = await runQuickProcess(
       candidate.command,
-      [...candidate.prefixArgs, "-B", "-c", "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)"],
+      [
+        ...candidate.prefixArgs,
+        "-X",
+        "utf8",
+        "-I",
+        "-B",
+        "-c",
+        "import sys; sys.exit(1) if sys.version_info < (3, 10) else sys.stdout.write(sys.executable)",
+      ],
       env,
       3_000,
     );
     if (res.exitCode === 0 && !res.error) {
-      cachedPython = candidate;
+      const resolvedExe = res.stdout.trim();
+      const found: PythonInvocation =
+        resolvedExe && isAbsolute(resolvedExe) && isFile(resolvedExe)
+          ? { command: resolvedExe, prefixArgs: [] }
+          : candidate;
+      cachedPython = found;
       cachedPythonEnvKey = envKey;
-      return candidate;
+      return found;
     }
   }
   cachedPython = null;
@@ -396,100 +506,136 @@ function sleepMs(ms: number): Promise<void> {
   });
 }
 
-function isPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    return code === "EPERM";
-  }
-}
-
-interface LockHandle {
+export interface UpdaterLockHandle {
   readonly path: string;
-  readonly token: string;
+  release(): Promise<void>;
 }
 
-function tryAcquireFileLock(lockPath: string): LockHandle | null {
-  mkdirSync(dirname(lockPath), { recursive: true });
-  const token = randomUUID();
-  const payload = JSON.stringify({ pid: process.pid, at: Date.now(), token });
+/**
+ * Acquire the unified cross-process OS advisory lock on `lockPath`
+ * (msvcrt.locking on Windows, fcntl.flock on POSIX) so Node and Python
+ * (`riglock/updater.py`, `riglock/selfupdate.py`) are strictly mutually exclusive.
+ */
+export async function acquireUpdaterLock(
+  lockPath: string,
+  python: PythonInvocation,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<UpdaterLockHandle | null> {
+  const absLock = resolve(lockPath);
+  mkdirSync(dirname(absLock), { recursive: true });
+  return new Promise<UpdaterLockHandle | null>((done) => {
+    let settled = false;
+    let locked = false;
+    let stdoutBuf = "";
+    let childExited = false;
+    let exitWaiters: Array<() => void> = [];
 
-  const tryCreate = (target: string): LockHandle | null => {
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      try {
-        const fd = openSync(target, "wx");
-        try {
-          writeFileSync(fd, payload, "utf8");
-        } finally {
-          closeSync(fd);
-        }
-        return { path: target, token };
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException)?.code;
-        if (code !== "EEXIST") return null;
-        let content = "";
-        try {
-          content = readFileSync(target, "utf8").trim();
-        } catch {
-          return null;
-        }
-        let parsed: { pid?: unknown; at?: unknown } | null = null;
-        try {
-          const obj = JSON.parse(content) as unknown;
-          if (typeof obj === "object" && obj !== null && !Array.isArray(obj)) {
-            parsed = obj as { pid?: unknown; at?: unknown };
+    const cleanupStreams = (): void => {
+      try { child.stdin?.destroy(); } catch { /* ignore */ }
+      try { child.stdout?.destroy(); } catch { /* ignore */ }
+      try { child.stderr?.destroy(); } catch { /* ignore */ }
+      try { child.unref(); } catch { /* ignore */ }
+    };
+
+    const finishAcquire = (handle: UpdaterLockHandle | null): void => {
+      if (settled) return;
+      settled = true;
+      if (acquireTimer) clearTimeout(acquireTimer);
+      if (!handle) {
+        cleanupStreams();
+      }
+      done(handle);
+    };
+
+    const child = spawn(
+      python.command,
+      [...python.prefixArgs, "-X", "utf8", "-I", "-B", "-c", UPDATER_LOCK_HOLDER_SCRIPT, absLock],
+      {
+        env,
+        stdio: ["pipe", "pipe", "pipe"],
+        shell: false,
+        windowsHide: true,
+      },
+    );
+    child.stderr?.resume();
+
+    let busyPendingClose = false;
+
+    const release = async (): Promise<void> => {
+      if (childExited) {
+        cleanupStreams();
+        return;
+      }
+      await new Promise<void>((resolveRelease) => {
+        const killTimer = setTimeout(() => {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // ignore
           }
-        } catch {
-          parsed = null;
-        }
-        if (!parsed) {
-          // Non-JSON lockfile (e.g. Python updater.py persistent "0" file); use companion lockfile
-          // so we never unlink Python's advisory-locked file.
-          return null;
-        }
-        const pid = typeof parsed.pid === "number" ? parsed.pid : -1;
-        const at = typeof parsed.at === "number" ? parsed.at : 0;
-        const stale = !isPidAlive(pid) || Date.now() - at > LOCK_STALE_MS;
-        if (!stale) return null;
+          cleanupStreams();
+          resolveRelease();
+        }, 2_000);
+        killTimer.unref();
+        exitWaiters.push(() => {
+          clearTimeout(killTimer);
+          cleanupStreams();
+          resolveRelease();
+        });
         try {
-          unlinkSync(target);
+          child.stdin?.end();
         } catch {
-          return null;
+          clearTimeout(killTimer);
+          cleanupStreams();
+          resolveRelease();
+        }
+      });
+    };
+
+    const acquireTimer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      finishAcquire(null);
+    }, LOCK_ACQUIRE_TIMEOUT_MS);
+    acquireTimer.unref();
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (settled || busyPendingClose) return;
+      stdoutBuf += chunk.toString("utf8");
+      const nl = stdoutBuf.indexOf("\n");
+      if (nl < 0) return;
+      const verdict = stdoutBuf.slice(0, nl).trim();
+      if (verdict === "LOCKED") {
+        locked = true;
+        finishAcquire({ path: absLock, release });
+      } else {
+        busyPendingClose = true;
+        try {
+          child.stdin?.end();
+        } catch {
+          // ignore
         }
       }
-    }
-    return null;
-  };
+    });
 
-  const primary = tryCreate(lockPath);
-  if (primary) return primary;
+    child.on("error", () => {
+      finishAcquire(null);
+    });
 
-  // Check whether primary lockPath is Python's persistent marker file ("0" or empty)
-  try {
-    const content = readFileSync(lockPath, "utf8").trim();
-    const isJson = content.startsWith("{");
-    if (!isJson) {
-      return tryCreate(`${lockPath}.node`);
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
-function releaseFileLock(handle: LockHandle): void {
-  try {
-    const raw = readFileSync(handle.path, "utf8");
-    const parsed = JSON.parse(raw) as { token?: unknown };
-    if (parsed.token === handle.token) {
-      unlinkSync(handle.path);
-    }
-  } catch {
-    // ignore
-  }
+    child.on("close", () => {
+      childExited = true;
+      const waiters = exitWaiters;
+      exitWaiters = [];
+      cleanupStreams();
+      for (const fn of waiters) fn();
+      if (!locked) {
+        finishAcquire(null);
+      }
+    });
+  });
 }
 
 export class BootstrapError extends Error {
@@ -769,6 +915,8 @@ function extractZipSafe(archiveBytes: Buffer, destDir: string): void {
   let cursor = cdOffset;
   let fileCount = 0;
   let totalBytes = 0;
+  const seenFiles = new Set<string>();
+  const seenDirs = new Set<string>();
 
   for (let i = 0; i < totalEntries; i += 1) {
     if (cursor + 46 > archiveBytes.length || archiveBytes.readUInt32LE(cursor) !== 0x02014b50) {
@@ -812,11 +960,20 @@ function extractZipSafe(archiveBytes: Buffer, destDir: string): void {
     if (!validated) continue;
 
     const isDirectory = rawName.endsWith("/") || rawName.endsWith("\\");
+    const collisionKey = validated.toLowerCase();
     const targetPath = assertInsideDir(absDest, validated);
     if (isDirectory) {
+      if (seenFiles.has(collisionKey)) {
+        throw new BootstrapError("archive_invalid", `Duplicate archive entry path: ${rawName}`);
+      }
+      seenDirs.add(collisionKey);
       mkdirSync(targetPath, { recursive: true });
       continue;
     }
+    if (seenFiles.has(collisionKey) || seenDirs.has(collisionKey)) {
+      throw new BootstrapError("archive_invalid", `Duplicate archive entry path: ${rawName}`);
+    }
+    seenFiles.add(collisionKey);
 
     fileCount += 1;
     if (fileCount > MAX_ARCHIVE_FILES) {
@@ -900,6 +1057,8 @@ function extractTarGzSafe(archiveBytes: Buffer, destDir: string): void {
   let fileCount = 0;
   let totalBytes = 0;
   let gnuLongName: string | null = null;
+  const seenFiles = new Set<string>();
+  const seenDirs = new Set<string>();
 
   while (offset + 512 <= tarBytes.length) {
     const header = tarBytes.subarray(offset, offset + 512);
@@ -945,11 +1104,20 @@ function extractTarGzSafe(archiveBytes: Buffer, destDir: string): void {
     }
     if (!validated) continue;
 
+    const collisionKey = validated.toLowerCase();
     const targetPath = assertInsideDir(absDest, validated);
     if (typeFlag === "5") {
+      if (seenFiles.has(collisionKey)) {
+        throw new BootstrapError("archive_invalid", `Duplicate archive entry path: ${rawName}`);
+      }
+      seenDirs.add(collisionKey);
       mkdirSync(targetPath, { recursive: true });
       continue;
     }
+    if (seenFiles.has(collisionKey) || seenDirs.has(collisionKey)) {
+      throw new BootstrapError("archive_invalid", `Duplicate archive entry path: ${rawName}`);
+    }
+    seenFiles.add(collisionKey);
 
     fileCount += 1;
     if (fileCount > MAX_ARCHIVE_FILES) {
@@ -1005,15 +1173,12 @@ async function defaultHealthCheck(
   expectedVersion: string,
   env: NodeJS.ProcessEnv,
 ): Promise<HealthCheckerResult> {
-  const initPy = join(appDir, "init.py");
+  const args = buildRigLockCliArgs(appDir, python.prefixArgs, ["--version"]);
   const res = await runQuickProcess(
     python.command,
-    [...python.prefixArgs, "-B", initPy, "--version"],
+    args,
     {
       ...env,
-      PYTHONUTF8: "1",
-      PYTHONIOENCODING: "utf-8",
-      PYTHONDONTWRITEBYTECODE: "1",
       RIGLOCK_NO_UPDATE_CHECK: "1",
       RIGLOCK_NO_AUTO_UPDATE: "1",
     },
@@ -1086,27 +1251,51 @@ export async function installCoreArchive(
   const pythonProbeFn = options.pythonProbe ?? ((e, p) => probePython(e, p, true));
   const healthCheckFn = options.healthCheck ?? defaultHealthCheck;
 
+  const gitRoot = findEnclosingGitRoot(riglockHome);
+  if (gitRoot) {
+    return {
+      ok: false,
+      errorCode: "io_error",
+      errorDetail: `Refusing to write managed RigLock files inside a Git working tree (${gitRoot}).`,
+    };
+  }
+
+  const checkUnmanagedTargets = (): string | null => {
+    if (existsSync(appDir) && !isManagedInstall(appDir)) {
+      return "Refusing to modify unmarked ~/.riglock/app directory.";
+    }
+    if (existsSync(backupDir) && !isManagedInstall(backupDir)) {
+      return "Refusing to overwrite unmarked ~/.riglock/app.prev directory.";
+    }
+    if (existsSync(tempBackupDir) && !isManagedInstall(tempBackupDir)) {
+      return "Refusing to remove unmarked ~/.riglock/.app.prev.tmp directory.";
+    }
+    return null;
+  };
+
+  const preflightErr = checkUnmanagedTargets();
+  if (preflightErr) {
+    return { ok: false, errorCode: "io_error", errorDetail: preflightErr };
+  }
+
   const python = await pythonProbeFn(env, platform);
   if (!python) {
     return { ok: false, errorCode: "health_check_failed", errorDetail: "Python 3.10+ is required." };
   }
 
-  const lock = tryAcquireFileLock(join(riglockHome, "updater.lock"));
+  const lock = await acquireUpdaterLock(join(riglockHome, "updater.lock"), python, env);
   if (!lock) {
     return { ok: false, errorCode: "io_error", errorDetail: "Another RigLock update is already in progress." };
   }
 
   const stageRoot = join(riglockHome, `.stage-${randomUUID()}`);
-  const hadExistingApp = existsSync(appDir);
-  if (hadExistingApp && !isManagedInstall(appDir) && isValidRigLockAppDir(appDir)) {
-    releaseFileLock(lock);
-    return {
-      ok: false,
-      errorCode: "io_error",
-      errorDetail: "Refusing to overwrite an unmanaged ~/.riglock/app directory.",
-    };
+  const lockedErr = checkUnmanagedTargets();
+  if (lockedErr) {
+    await lock.release();
+    return { ok: false, errorCode: "io_error", errorDetail: lockedErr };
   }
 
+  const hadExistingApp = existsSync(appDir);
   const previousVersion = hadExistingApp ? readInstalledVersion(appDir) : null;
 
   try {
@@ -1155,7 +1344,7 @@ export async function installCoreArchive(
       return {
         ok: false,
         errorCode: "archive_invalid",
-        errorDetail: "Verified archive is missing init.py or riglock/__init__.py.",
+        errorDetail: "Verified archive is missing riglock/__init__.py or riglock/__main__.py.",
       };
     }
 
@@ -1163,6 +1352,13 @@ export async function installCoreArchive(
 
     // Atomic swap with Windows AV retry backoff + rollback on failure
     if (existsSync(tempBackupDir)) {
+      if (!isManagedInstall(tempBackupDir)) {
+        return {
+          ok: false,
+          errorCode: "io_error",
+          errorDetail: "Refusing to remove unmarked ~/.riglock/.app.prev.tmp directory.",
+        };
+      }
       rmSync(tempBackupDir, { recursive: true, force: true });
     }
     let movedOldToTemp = false;
@@ -1174,7 +1370,7 @@ export async function installCoreArchive(
       await renameWithRetry(payloadDir, appDir);
     } catch (err) {
       try {
-        if (existsSync(appDir) && movedOldToTemp) {
+        if (existsSync(appDir) && movedOldToTemp && isManagedInstall(appDir)) {
           rmSync(appDir, { recursive: true, force: true });
         }
         if (movedOldToTemp && existsSync(tempBackupDir)) {
@@ -1190,10 +1386,13 @@ export async function installCoreArchive(
       };
     }
 
-    // Rotate .app.prev.tmp -> app.prev so rollback is available
+    // Rotate .app.prev.tmp -> app.prev so rollback is available (only overwriting managed backups)
     if (movedOldToTemp && existsSync(tempBackupDir)) {
       try {
         if (existsSync(backupDir)) {
+          if (!isManagedInstall(backupDir)) {
+            throw new Error("Unmarked app.prev directory appeared during swap.");
+          }
           rmSync(backupDir, { recursive: true, force: true });
         }
         await renameWithRetry(tempBackupDir, backupDir);
@@ -1202,12 +1401,28 @@ export async function installCoreArchive(
       }
     }
 
-    // Post-install health check; rollback to app.prev on failure
-    const health = await healthCheckFn(python, appDir, ver, env);
+    // Post-install health check; rollback to previous managed app on failure OR rejection
+    let health: HealthCheckerResult;
+    try {
+      health = await healthCheckFn(python, appDir, ver, env);
+    } catch (err) {
+      health = {
+        ok: false,
+        output: "",
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
     if (!health.ok) {
-      const rollbackSrc = existsSync(backupDir) ? backupDir : existsSync(tempBackupDir) ? tempBackupDir : null;
+      const rollbackSrc =
+        existsSync(backupDir) && isManagedInstall(backupDir)
+          ? backupDir
+          : existsSync(tempBackupDir) && isManagedInstall(tempBackupDir)
+            ? tempBackupDir
+            : null;
       try {
-        rmSync(appDir, { recursive: true, force: true });
+        if (existsSync(appDir) && isManagedInstall(appDir)) {
+          rmSync(appDir, { recursive: true, force: true });
+        }
         if (movedOldToTemp && rollbackSrc) {
           await renameWithRetry(rollbackSrc, appDir);
         }
@@ -1241,7 +1456,7 @@ export async function installCoreArchive(
     return { ok: true, version: ver, appDir, sha256: expectedSha };
   } finally {
     rmSync(stageRoot, { recursive: true, force: true });
-    releaseFileLock(lock);
+    await lock.release();
   }
 }
 
@@ -1358,13 +1573,38 @@ export async function ensureRigLockReady(options: BootstrapOptions = {}): Promis
     );
   }
 
-  // Priority 4: Auto-bootstrap (unless opted out)
+  // Priority 4: Auto-bootstrap (unless opted out or target inside a Git working tree)
   if (!options.force && isAutoBootstrapBlocked(env)) {
     return notify(
       makeBootstrapState({
         phase: "disabled",
         installSource: "none",
         message: "Auto-bootstrap disabled by RIGLOCK_NO_AUTO_BOOTSTRAP=1.",
+      }),
+    );
+  }
+
+  const gitRoot = findEnclosingGitRoot(riglockHome);
+  if (gitRoot) {
+    return notify(
+      makeBootstrapState({
+        phase: "disabled",
+        installSource: "none",
+        errorCode: "io_error",
+        errorDetail: `Refusing to write managed RigLock files inside a Git working tree (${gitRoot}).`,
+        message: "Auto-bootstrap disabled inside Git working tree.",
+      }),
+    );
+  }
+
+  if (existsSync(managedDir) && !isManagedInstall(managedDir)) {
+    return notify(
+      makeBootstrapState({
+        phase: "error",
+        installSource: "none",
+        errorCode: "io_error",
+        errorDetail: "Refusing to modify unmarked ~/.riglock/app directory.",
+        message: "Unmarked ~/.riglock/app exists; refusing to overwrite.",
       }),
     );
   }
@@ -1445,6 +1685,17 @@ export async function runCoreAutoSync(options: BootstrapOptions = {}): Promise<C
   const nowSec = nowMs / 1000;
 
   if (mode === "off" || isAutoUpdateBlocked(env)) {
+    return {
+      action: "skipped",
+      currentVersion: null,
+      targetVersion: null,
+      upgradeOffer: null,
+      errorCode: null,
+      errorDetail: null,
+    };
+  }
+
+  if (findEnclosingGitRoot(riglockHome)) {
     return {
       action: "skipped",
       currentVersion: null,

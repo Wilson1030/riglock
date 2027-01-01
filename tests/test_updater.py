@@ -545,6 +545,27 @@ class TestUpdaterCLI(unittest.TestCase):
                 with patch("subprocess.Popen", side_effect=AssertionError("Popen must not be called")):
                     self.assertFalse(spawn_background_updater(current_version="0.6.0", method="archive", mode="auto"))
 
+    def test_npm_fallback_rejects_prerelease_as_latest_stable(self) -> None:
+        from riglock.selfupdate import _fetch_release_versions
+        from riglock.updater import NPM_LATEST_URL, fetch_release_versions
+
+        def fake_get(url: str, timeout: float = 1.5, user_agent: str = "") -> bytes:
+            if url == NPM_LATEST_URL:
+                return json.dumps({"version": "0.7.0-rc.1"}).encode("utf-8")
+            return b"[]"
+
+        with patch("riglock.updater._http_get_bytes", side_effect=fake_get):
+            u_res = fetch_release_versions(current_version="0.6.0")
+        self.assertIsNone(u_res["latest_stable"])
+        self.assertIsNone(u_res["latest_patch"])
+        self.assertEqual(u_res["source"], "none")
+
+        with patch("riglock.selfupdate._http_get_bytes", side_effect=fake_get):
+            s_res = _fetch_release_versions("0.6.0")
+        self.assertIsNone(s_res["latest_stable"])
+        self.assertIsNone(s_res["latest_patch"])
+        self.assertEqual(s_res["source"], "none")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,19 +1,25 @@
 import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { deflateRawSync, gzipSync } from "node:zlib";
 import {
   GITHUB_RELEASES_API,
   MANAGED_MARKER,
   MANAGED_MARKER_VALUE,
+  RIGLOCK_MODULE_BOOTSTRAP,
+  acquireUpdaterLock,
+  buildRigLockCliArgs,
   clearPythonProbeCache,
   ensureRigLockReady,
   extractArchiveSafe,
+  findEnclosingGitRoot,
   installCoreArchive,
+  probePython,
   runCoreAutoSync,
   selectReleaseVersions,
 } from "../src/bootstrap.js";
@@ -1680,6 +1686,7 @@ function makeFakeReleaseArchive(version: string, platform: NodeJS.Platform): { n
   const files = [
     { name: `riglock-${tag}/init.py`, content: `# riglock ${version}\n` },
     { name: `riglock-${tag}/riglock/__init__.py`, content: `__version__ = "${version}"\n` },
+    { name: `riglock-${tag}/riglock/__main__.py`, content: "import sys\nprint(f'riglock {__version__}')\n" },
   ];
   const ext = platform === "win32" ? "zip" : "tar.gz";
   const name = `riglock-${tag}.${ext}`;
@@ -1688,9 +1695,18 @@ function makeFakeReleaseArchive(version: string, platform: NodeJS.Platform): { n
   return { name, bytes, sums };
 }
 
+async function getRealPythonForTests() {
+  const py = await probePython(process.env, process.platform, false);
+  assert.ok(py, "Python 3.10+ is required to run unmocked lock and release tests");
+  return py;
+}
+
+const REPO_ROOT_FOR_TESTS = resolve(process.cwd(), "..", "..");
+
 describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync", () => {
   afterEach(() => {
     clearPythonProbeCache();
+    configureWorkerForTests({});
     deactivate();
   });
 
@@ -1704,16 +1720,16 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
       await mkdir(join(envDir, "riglock"), { recursive: true });
       await mkdir(join(managedDir, "riglock"), { recursive: true });
       await mkdir(pathDir, { recursive: true });
-      await writeFile(join(envDir, "init.py"), "# env\n", "utf8");
       await writeFile(join(envDir, "riglock", "__init__.py"), '__version__ = "0.6.0"\n', "utf8");
-      await writeFile(join(managedDir, "init.py"), "# managed\n", "utf8");
+      await writeFile(join(envDir, "riglock", "__main__.py"), "# cli\n", "utf8");
       await writeFile(join(managedDir, "riglock", "__init__.py"), '__version__ = "0.6.0"\n', "utf8");
+      await writeFile(join(managedDir, "riglock", "__main__.py"), "# cli\n", "utf8");
       const fakePy = join(pathDir, process.platform === "win32" ? "python3.exe" : "python3");
       const fakeRiglock = join(pathDir, process.platform === "win32" ? "riglock.exe" : "riglock");
       await writeFile(fakePy, "#!/bin/sh\n", { mode: 0o755 });
       await writeFile(fakeRiglock, "#!/bin/sh\n", { mode: 0o755 });
 
-      // 1. RIGLOCK_APP_DIR wins
+      // 1. RIGLOCK_APP_DIR wins and uses isolated riglock module entrypoint (NOT init.py)
       const r1 = resolveCliInvocation(
         "riglock",
         [],
@@ -1723,7 +1739,8 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
       );
       assert.equal(r1.source, "env");
       assert.equal(r1.command, fakePy);
-      assert.deepEqual(r1.prefixArgs, ["-B", join(envDir, "init.py")]);
+      assert.equal(r1.appRoot, envDir);
+      assert.deepEqual(r1.prefixArgs, ["-X", "utf8", "-I", "-B", "-c", RIGLOCK_MODULE_BOOTSTRAP, envDir]);
 
       // 2. Managed ~/.riglock/app wins over PATH
       const r2 = resolveCliInvocation(
@@ -1735,7 +1752,8 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
       );
       assert.equal(r2.source, "managed");
       assert.equal(r2.command, fakePy);
-      assert.deepEqual(r2.prefixArgs, ["-B", join(managedDir, "init.py")]);
+      assert.equal(r2.appRoot, managedDir);
+      assert.deepEqual(r2.prefixArgs, ["-X", "utf8", "-I", "-B", "-c", RIGLOCK_MODULE_BOOTSTRAP, managedDir]);
 
       // 3. PATH wins when env + managed absent
       const emptyHome = join(root, "empty-home");
@@ -1777,6 +1795,7 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
   });
 
   it("bootstraps both .zip (win32) and .tar.gz (POSIX) with SHA-256 verification and marker", async () => {
+    const realPy = await getRealPythonForTests();
     for (const plat of ["win32", "linux"] as const) {
       const home = await mkCanonicalTemp(`riglock-boot-${plat}-`);
       try {
@@ -1786,7 +1805,7 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
           env: { RIGLOCK_HOME: home, PATH: "" },
           platform: plat,
           riglockHome: home,
-          pythonProbe: async () => ({ command: "python3", prefixArgs: [] }),
+          pythonProbe: async () => realPy,
           healthCheck: async (_py, _app, expected) => ({ ok: true, output: `riglock ${expected}` }),
           onProgress: (s) => statuses.push(s.phase),
           fetcher: async (url) => {
@@ -1820,6 +1839,7 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
   });
 
   it("fails closed on tampered SHA-256 and cleans up staging directory", async () => {
+    const realPy = await getRealPythonForTests();
     const home = await mkCanonicalTemp("riglock-badsha-");
     try {
       const archive = makeFakeReleaseArchive("0.6.1", process.platform);
@@ -1827,7 +1847,7 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
       const res = await installCoreArchive("0.6.1", {
         env: { RIGLOCK_HOME: home },
         riglockHome: home,
-        pythonProbe: async () => ({ command: "python3", prefixArgs: [] }),
+        pythonProbe: async () => realPy,
         healthCheck: async () => ({ ok: true, output: "riglock 0.6.1" }),
         fetcher: async (url) => (url.endsWith("SHA256SUMS.txt") ? badSums : archive.bytes),
       });
@@ -1841,7 +1861,7 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
     }
   });
 
-  it("rejects zip-slip traversal and symlinks in ZIP and TAR.GZ archives", async () => {
+  it("rejects zip-slip traversal, symlinks, hardlinks, and duplicate entries in ZIP and TAR.GZ", async () => {
     const root = await mkCanonicalTemp("riglock-slip-");
     try {
       const slipZip = buildSyntheticZip([{ name: "../evil.py", content: "boom" }]);
@@ -1853,6 +1873,18 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
       const driveZip = buildSyntheticZip([{ name: "C:/Windows/evil.py", content: "boom" }]);
       assert.throws(() => extractArchiveSafe(driveZip, "drv.zip", join(root, "z3")), /Unsafe ZIP/);
 
+      const dupZipExact = buildSyntheticZip([
+        { name: "riglock/a.py", content: "first" },
+        { name: "riglock/a.py", content: "second" },
+      ]);
+      assert.throws(() => extractArchiveSafe(dupZipExact, "dup1.zip", join(root, "z4")), /Duplicate archive entry/);
+
+      const dupZipCase = buildSyntheticZip([
+        { name: "riglock/init.py", content: "first" },
+        { name: "riglock/INIT.PY", content: "second" },
+      ]);
+      assert.throws(() => extractArchiveSafe(dupZipCase, "dup2.zip", join(root, "z5")), /Duplicate archive entry/);
+
       const slipTar = buildSyntheticTarGz([{ name: "riglock/../../evil.py", content: "boom" }]);
       assert.throws(() => extractArchiveSafe(slipTar, "bad.tar.gz", join(root, "t1")), /Unsafe TAR/);
 
@@ -1861,45 +1893,74 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
 
       const hardTar = buildSyntheticTarGz([{ name: "riglock/hard", content: "", typeFlag: "1" }]);
       assert.throws(() => extractArchiveSafe(hardTar, "hard.tar.gz", join(root, "t3")), /symlink\/hardlink/);
+
+      const dupTarExact = buildSyntheticTarGz([
+        { name: "riglock/a.py", content: "first" },
+        { name: "riglock/a.py", content: "second" },
+      ]);
+      assert.throws(() => extractArchiveSafe(dupTarExact, "dup1.tar.gz", join(root, "t4")), /Duplicate archive entry/);
+
+      const dupTarCase = buildSyntheticTarGz([
+        { name: "riglock/init.py", content: "first" },
+        { name: "riglock/INIT.PY", content: "second" },
+      ]);
+      assert.throws(() => extractArchiveSafe(dupTarCase, "dup2.tar.gz", join(root, "t5")), /Duplicate archive entry/);
+
+      const fileDirCollisionZip = buildSyntheticZip([
+        { name: "riglock/item/", content: "" },
+        { name: "riglock/item", content: "file" },
+      ]);
+      assert.throws(() => extractArchiveSafe(fileDirCollisionZip, "col.zip", join(root, "z6")), /Duplicate archive entry/);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
   });
 
-  it("performs atomic swap and rolls back to app.prev on failed post-install health check", async () => {
-    const home = await mkCanonicalTemp("riglock-rb-");
-    try {
-      const appDir = join(home, "app");
-      await mkdir(join(appDir, "riglock"), { recursive: true });
-      await writeFile(join(appDir, "init.py"), "# old 0.6.0\n", "utf8");
-      await writeFile(join(appDir, "riglock", "__init__.py"), '__version__ = "0.6.0"\n', "utf8");
-      await writeFile(join(appDir, MANAGED_MARKER), MANAGED_MARKER_VALUE, "utf8");
+  it("performs atomic swap and rolls back to app.prev on failed OR rejected post-install health check", async () => {
+    const realPy = await getRealPythonForTests();
+    for (const mode of ["ok_false", "rejected"] as const) {
+      const home = await mkCanonicalTemp(`riglock-rb-${mode}-`);
+      try {
+        const appDir = join(home, "app");
+        await mkdir(join(appDir, "riglock"), { recursive: true });
+        await writeFile(join(appDir, "init.py"), "# old 0.6.0\n", "utf8");
+        await writeFile(join(appDir, "riglock", "__init__.py"), '__version__ = "0.6.0"\n', "utf8");
+        await writeFile(join(appDir, "riglock", "__main__.py"), "# old cli\n", "utf8");
+        await writeFile(join(appDir, MANAGED_MARKER), MANAGED_MARKER_VALUE, "utf8");
 
-      const badArchive = makeFakeReleaseArchive("0.6.1", process.platform);
-      const res = await installCoreArchive("0.6.1", {
-        env: { RIGLOCK_HOME: home },
-        riglockHome: home,
-        pythonProbe: async () => ({ command: "python3", prefixArgs: [] }),
-        healthCheck: async () => ({ ok: false, output: "ImportError: boom", error: "broken" }),
-        fetcher: async (url) => (url.endsWith("SHA256SUMS.txt") ? badArchive.sums : badArchive.bytes),
-      });
+        const badArchive = makeFakeReleaseArchive("0.6.1", process.platform);
+        const res = await installCoreArchive("0.6.1", {
+          env: { RIGLOCK_HOME: home },
+          riglockHome: home,
+          pythonProbe: async () => realPy,
+          healthCheck:
+            mode === "ok_false"
+              ? async () => ({ ok: false, output: "ImportError: boom", error: "broken" })
+              : async () => {
+                  throw new Error("health check rejected");
+                },
+          fetcher: async (url) => (url.endsWith("SHA256SUMS.txt") ? badArchive.sums : badArchive.bytes),
+        });
 
-      assert.equal(res.ok, false);
-      if (!res.ok) assert.equal(res.errorCode, "health_check_failed");
-      assert.match(readFileSync(join(appDir, "init.py"), "utf8"), /old 0\.6\.0/);
-      assert.match(readFileSync(join(appDir, "riglock", "__init__.py"), "utf8"), /0\.6\.0/);
-    } finally {
-      await rm(home, { recursive: true, force: true });
+        assert.equal(res.ok, false);
+        if (!res.ok) assert.equal(res.errorCode, "health_check_failed");
+        assert.match(readFileSync(join(appDir, "init.py"), "utf8"), /old 0\.6\.0/);
+        assert.match(readFileSync(join(appDir, "riglock", "__init__.py"), "utf8"), /0\.6\.0/);
+      } finally {
+        await rm(home, { recursive: true, force: true });
+      }
     }
   });
 
   it("handles 24h patch auto-sync vs cross-minor prompt, mode=all, and opt-out env vars", async () => {
+    const realPy = await getRealPythonForTests();
     const home = await mkCanonicalTemp("riglock-sync-");
     try {
       const appDir = join(home, "app");
       await mkdir(join(appDir, "riglock"), { recursive: true });
       await writeFile(join(appDir, "init.py"), "# 0.6.0\n", "utf8");
       await writeFile(join(appDir, "riglock", "__init__.py"), '__version__ = "0.6.0"\n', "utf8");
+      await writeFile(join(appDir, "riglock", "__main__.py"), "# cli\n", "utf8");
       await writeFile(join(appDir, MANAGED_MARKER), MANAGED_MARKER_VALUE, "utf8");
 
       const releasesJson = Buffer.from(
@@ -1936,7 +1997,7 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
         riglockHome: home,
         autoUpdateMode: "patch",
         nowMs: 1_700_000_000_000,
-        pythonProbe: async () => ({ command: "python3", prefixArgs: [] }),
+        pythonProbe: async () => realPy,
         healthCheck: async (_py, _app, expected) => ({ ok: true, output: `riglock ${expected}` }),
         fetcher: async (url) => {
           if (url === GITHUB_RELEASES_API) return releasesJson;
@@ -1958,7 +2019,7 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
         riglockHome: home,
         autoUpdateMode: "all",
         nowMs: 1_700_000_005_000,
-        pythonProbe: async () => ({ command: "python3", prefixArgs: [] }),
+        pythonProbe: async () => realPy,
         healthCheck: async (_py, _app, expected) => ({ ok: true, output: `riglock ${expected}` }),
         fetcher: async (url) => {
           if (url === GITHUB_RELEASES_API) throw new Error("should hit 24h cache");
@@ -1985,6 +2046,7 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
   });
 
   it("worker activate triggers non-blocking bootstrap and live status bar updates", async () => {
+    const realPy = await getRealPythonForTests();
     const home = await mkCanonicalTemp("riglock-wboot-");
     try {
       const archive = makeFakeReleaseArchive("0.6.1", process.platform);
@@ -1994,7 +2056,7 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
         coreSyncDelayMs: 60_000,
         bootstrap: {
           riglockHome: home,
-          pythonProbe: async () => ({ command: "python3", prefixArgs: [] }),
+          pythonProbe: async () => realPy,
           healthCheck: async (_py, _app, expected) => ({ ok: true, output: `riglock ${expected}` }),
           fetcher: async (url) => {
             if (url === GITHUB_RELEASES_API) {
@@ -2012,10 +2074,10 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
       assert.ok(immediate.bootstrap);
 
       // Wait briefly for fire-and-forget bootstrap to settle
-      for (let i = 0; i < 40; i += 1) {
+      for (let i = 0; i < 60; i += 1) {
         const cur = (await fake.request("riglock.getState")) as { bootstrap?: { phase: string; version: string | null } };
         if (cur.bootstrap?.phase === "ready") break;
-        await new Promise((r) => setTimeout(r, 20));
+        await new Promise((r) => setTimeout(r, 25));
       }
       const settled = (await fake.request("riglock.getState")) as { bootstrap?: { phase: string; version: string | null } };
       assert.equal(settled.bootstrap?.phase, "ready");
@@ -2025,6 +2087,277 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
         .map((c) => String((c.params as { text?: string })?.text ?? ""));
       assert.ok(statusTexts.some((t) => t.includes("Installing v0.6.1")));
       deactivate();
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it("AUDIT P0: unmocked real release archives (.zip and .tar.gz) bootstrap and run snapshot/stats isolated from decoy cwd", async () => {
+    const realPy = await getRealPythonForTests();
+    const root = await mkCanonicalTemp("riglock-real-e2e-");
+    try {
+      const releaseDir = join(root, "dist-rel");
+      const targetRepo = join(root, "target-repo");
+      const decoyCwd = join(root, "decoy-cwd");
+      await mkdir(targetRepo, { recursive: true });
+      await mkdir(join(decoyCwd, "riglock"), { recursive: true });
+      await writeFile(join(decoyCwd, "riglock", "__init__.py"), "raise SystemExit(99)\n", "utf8");
+      await writeFile(join(decoyCwd, "riglock", "__main__.py"), "print('DECOY'); raise SystemExit(99)\n", "utf8");
+
+      const initGit = spawnSync("git", ["init", targetRepo], { encoding: "utf8" });
+      assert.equal(initGit.status, 0, initGit.stderr);
+
+      const buildRes = spawnSync(
+        realPy.command,
+        [...realPy.prefixArgs, "-B", join(REPO_ROOT_FOR_TESTS, "scripts", "build_release.py"), "--output-dir", releaseDir, "--check"],
+        { cwd: REPO_ROOT_FOR_TESTS, encoding: "utf8" },
+      );
+      assert.equal(buildRes.status, 0, buildRes.stderr || buildRes.stdout);
+
+      const version = JSON.parse(readFileSync(join(REPO_ROOT_FOR_TESTS, "package.json"), "utf8")).version as string;
+      const sumsBytes = readFileSync(join(releaseDir, "SHA256SUMS.txt"));
+
+      for (const plat of ["win32", "linux"] as const) {
+        const home = join(root, `home-${plat}`);
+        await mkdir(home, { recursive: true });
+        const ext = plat === "win32" ? "zip" : "tar.gz";
+        const archName = `riglock-v${version}.${ext}`;
+        const archBytes = readFileSync(join(releaseDir, archName));
+
+        // NO healthCheck stub! Exercises the real isolated riglock CLI health check.
+        const state = await ensureRigLockReady({
+          env: { RIGLOCK_HOME: home, PATH: "" },
+          platform: plat,
+          riglockHome: home,
+          targetVersion: version,
+          pythonProbe: async () => realPy,
+          fetcher: async (url) => {
+            if (url.endsWith("SHA256SUMS.txt")) return sumsBytes;
+            if (url.endsWith(archName)) return archBytes;
+            throw new Error(`unexpected URL ${url}`);
+          },
+        });
+        assert.equal(state.phase, "ready", `${plat}: ${state.errorCode} ${state.errorDetail}`);
+        assert.equal(state.version, version);
+
+        const appDir = join(home, "app");
+        for (const cliArgs of [
+          ["snapshot", "--repo", targetRepo, "--json"],
+          ["stats", "--repo", targetRepo, "--json"],
+        ]) {
+          const proc = spawnSync(realPy.command, buildRigLockCliArgs(appDir, realPy.prefixArgs, cliArgs), {
+            cwd: decoyCwd,
+            env: {
+              ...process.env,
+              PYTHONPATH: decoyCwd,
+              RIGLOCK_HOME: home,
+              RIGLOCK_NO_UPDATE_CHECK: "1",
+              RIGLOCK_NO_AUTO_UPDATE: "1",
+            },
+            encoding: "utf8",
+          });
+          assert.equal(proc.status, 0, `${plat} ${cliArgs.join(" ")} failed: ${proc.stderr}\n${proc.stdout}`);
+          assert.doesNotMatch(proc.stdout, /DECOY/);
+          const parsed = JSON.parse(proc.stdout) as Record<string, unknown>;
+          if (cliArgs[0] === "snapshot") {
+            assert.equal(parsed.schema, "riglock-snapshot-v1");
+          }
+        }
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("AUDIT P0: unmarked partial app, app.prev, and .app.prev.tmp survive untouched on install, failure, and retry", async () => {
+    const realPy = await getRealPythonForTests();
+    const home = await mkCanonicalTemp("riglock-unmarked-");
+    try {
+      const appDir = join(home, "app");
+      const prevDir = join(home, "app.prev");
+      const tmpPrevDir = join(home, ".app.prev.tmp");
+      await mkdir(appDir, { recursive: true });
+      await mkdir(prevDir, { recursive: true });
+      await mkdir(tmpPrevDir, { recursive: true });
+      await writeFile(join(appDir, "user.txt"), "keep-app", "utf8");
+      await writeFile(join(prevDir, "user.txt"), "keep-prev", "utf8");
+      await writeFile(join(tmpPrevDir, "user.txt"), "keep-tmp", "utf8");
+
+      const archive = makeFakeReleaseArchive("0.6.1", process.platform);
+      const fetcher = async (url: string) => (url.endsWith("SHA256SUMS.txt") ? archive.sums : archive.bytes);
+
+      // 1. Partial unmarked app stops immediately
+      const r1 = await installCoreArchive("0.6.1", { env: { RIGLOCK_HOME: home }, riglockHome: home, pythonProbe: async () => realPy, fetcher });
+      assert.equal(r1.ok, false);
+      assert.equal(readFileSync(join(appDir, "user.txt"), "utf8"), "keep-app");
+      assert.equal(readFileSync(join(prevDir, "user.txt"), "utf8"), "keep-prev");
+      assert.equal(readFileSync(join(tmpPrevDir, "user.txt"), "utf8"), "keep-tmp");
+
+      // 2. Retry via ensureRigLockReady also preserves all three unmarked dirs
+      const r2 = await ensureRigLockReady({
+        env: { RIGLOCK_HOME: home, PATH: "" },
+        riglockHome: home,
+        pythonProbe: async () => realPy,
+        fetcher,
+        force: true,
+      });
+      assert.equal(r2.phase, "error");
+      assert.equal(readFileSync(join(appDir, "user.txt"), "utf8"), "keep-app");
+      assert.equal(readFileSync(join(prevDir, "user.txt"), "utf8"), "keep-prev");
+      assert.equal(readFileSync(join(tmpPrevDir, "user.txt"), "utf8"), "keep-tmp");
+
+      // 3. Even if app IS removed, unmarked app.prev still blocks install and survives
+      await rm(appDir, { recursive: true, force: true });
+      const r3 = await installCoreArchive("0.6.1", { env: { RIGLOCK_HOME: home }, riglockHome: home, pythonProbe: async () => realPy, fetcher });
+      assert.equal(r3.ok, false);
+      assert.equal(existsSync(appDir), false);
+      assert.equal(readFileSync(join(prevDir, "user.txt"), "utf8"), "keep-prev");
+      assert.equal(readFileSync(join(tmpPrevDir, "user.txt"), "utf8"), "keep-tmp");
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it("AUDIT P1: refuses to write managed files or locks when RIGLOCK_HOME is inside a Git working tree", async () => {
+    const realPy = await getRealPythonForTests();
+    const repoDir = await mkCanonicalTemp("riglock-gitguard-");
+    try {
+      const init = spawnSync("git", ["init", repoDir], { encoding: "utf8" });
+      assert.equal(init.status, 0, init.stderr);
+      const insideHome = join(repoDir, ".riglock");
+      assert.ok(findEnclosingGitRoot(insideHome));
+
+      let fetchCalls = 0;
+      const fetcher = async () => {
+        fetchCalls += 1;
+        throw new Error("must not fetch when target is inside Git repo");
+      };
+
+      const bootState = await ensureRigLockReady({
+        env: { RIGLOCK_HOME: insideHome, PATH: "" },
+        riglockHome: insideHome,
+        pythonProbe: async () => realPy,
+        fetcher,
+        force: true,
+      });
+      assert.equal(bootState.phase, "disabled");
+      assert.equal(fetchCalls, 0);
+      assert.equal(existsSync(insideHome), false);
+
+      const instRes = await installCoreArchive("0.6.1", {
+        env: { RIGLOCK_HOME: insideHome },
+        riglockHome: insideHome,
+        pythonProbe: async () => realPy,
+        fetcher,
+      });
+      assert.equal(instRes.ok, false);
+      assert.equal(existsSync(insideHome), false);
+
+      const syncRes = await runCoreAutoSync({
+        env: { RIGLOCK_HOME: insideHome, CI: "", GITHUB_ACTIONS: "", PYTEST_CURRENT_TEST: "" },
+        riglockHome: insideHome,
+        autoUpdateMode: "all",
+        fetcher,
+      });
+      assert.equal(syncRes.action, "skipped");
+      assert.equal(existsSync(insideHome), false);
+
+      const fake = createFakeOrca([], null);
+      configureWorkerForTests({
+        env: { RIGLOCK_HOME: insideHome, PATH: "", CI: "", GITHUB_ACTIONS: "", PYTEST_CURRENT_TEST: "" },
+        coreSyncDelayMs: 10,
+        bootstrap: { riglockHome: insideHome, pythonProbe: async () => realPy, fetcher },
+      });
+      activate(fake.orca);
+      await new Promise((r) => setTimeout(r, 60));
+      deactivate();
+
+      const status = spawnSync("git", ["-C", repoDir, "status", "--porcelain"], { encoding: "utf8" });
+      assert.equal(status.status, 0);
+      assert.equal(status.stdout.trim(), "", "git working tree must remain completely clean");
+    } finally {
+      await rm(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("AUDIT P1: Node and Python updater.lock are mutually exclusive in both directions without clobbering lock content", async () => {
+    const realPy = await getRealPythonForTests();
+    const home = await mkCanonicalTemp("riglock-lock-");
+    try {
+      const lockPath = join(home, "updater.lock");
+      await writeFile(lockPath, "SENTINEL", "utf8");
+
+      // Direction A: Node holds lock -> Python acquire_updater_lock() returns False and preserves content
+      const nodeLock = await acquireUpdaterLock(lockPath, realPy, process.env);
+      assert.ok(nodeLock, "Node should acquire free lock");
+      try {
+        const pyCheckWhileLocked = spawnSync(
+          realPy.command,
+          [
+            ...realPy.prefixArgs,
+            "-X",
+            "utf8",
+            "-I",
+            "-B",
+            "-c",
+            "import pathlib, sys; sys.path.insert(0, sys.argv[1]); from riglock.updater import acquire_updater_lock\nwith acquire_updater_lock(pathlib.Path(sys.argv[2])) as got:\n    print('ACQUIRED' if got else 'BLOCKED')",
+            REPO_ROOT_FOR_TESTS,
+            lockPath,
+          ],
+          { encoding: "utf8" },
+        );
+        assert.equal(pyCheckWhileLocked.status, 0, pyCheckWhileLocked.stderr);
+        assert.equal(pyCheckWhileLocked.stdout.trim(), "BLOCKED");
+      } finally {
+        await nodeLock.release();
+      }
+      assert.equal(readFileSync(lockPath, "utf8"), "SENTINEL");
+
+      // Direction B: Python holds lock -> Node acquireUpdaterLock() returns null and preserves content
+      const pyHolder = spawn(
+        realPy.command,
+        [
+          ...realPy.prefixArgs,
+          "-X",
+          "utf8",
+          "-I",
+          "-B",
+          "-c",
+          "import pathlib, sys; sys.path.insert(0, sys.argv[1]); from riglock.updater import acquire_updater_lock\nwith acquire_updater_lock(pathlib.Path(sys.argv[2])) as got:\n    sys.stdout.write('HELD\\n' if got else 'FAIL\\n'); sys.stdout.flush(); sys.stdin.read()",
+          REPO_ROOT_FOR_TESTS,
+          lockPath,
+        ],
+        { stdio: ["pipe", "pipe", "pipe"] },
+      );
+      pyHolder.stderr.resume();
+      const pyHolderClosed = new Promise<void>((r) => {
+        pyHolder.once("close", () => r());
+      });
+      try {
+        await new Promise<void>((resolveReady, rejectReady) => {
+          let buf = "";
+          pyHolder.stdout.on("data", (c: Buffer) => {
+            buf += c.toString("utf8");
+            if (buf.includes("HELD")) resolveReady();
+            else if (buf.includes("FAIL")) rejectReady(new Error("Python holder failed to lock"));
+          });
+          pyHolder.once("error", rejectReady);
+        });
+
+        const contested = await acquireUpdaterLock(lockPath, realPy, process.env);
+        assert.equal(contested, null, "Node MUST be blocked while Python holds updater.lock");
+      } finally {
+        pyHolder.stdin.end();
+        pyHolder.stdout.resume();
+        await pyHolderClosed;
+      }
+      assert.equal(readFileSync(lockPath, "utf8"), "SENTINEL");
+
+      // After Python releases, Node can acquire cleanly
+      const afterRelease = await acquireUpdaterLock(lockPath, realPy, process.env);
+      assert.ok(afterRelease, "Node should acquire lock after Python releases");
+      await afterRelease.release();
+      assert.equal(readFileSync(lockPath, "utf8"), "SENTINEL");
     } finally {
       await rm(home, { recursive: true, force: true });
     }
