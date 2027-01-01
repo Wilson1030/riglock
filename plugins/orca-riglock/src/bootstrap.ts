@@ -1167,6 +1167,22 @@ async function renameWithRetry(src: string, dst: string): Promise<void> {
   }
 }
 
+async function rmDirWithRetry(target: string): Promise<void> {
+  for (let i = 0; i < RETRY_DELAYS_MS.length; i += 1) {
+    try {
+      rmSync(target, { recursive: true, force: true });
+      return;
+    } catch (err) {
+      const code = String((err as NodeJS.ErrnoException)?.code ?? "");
+      const retryable = code === "EPERM" || code === "EBUSY" || code === "EACCES";
+      if (!retryable || i + 1 >= RETRY_DELAYS_MS.length) {
+        throw err;
+      }
+      await sleepMs(RETRY_DELAYS_MS[i]!);
+    }
+  }
+}
+
 async function defaultHealthCheck(
   python: PythonInvocation,
   appDir: string,
@@ -1364,7 +1380,24 @@ export async function installCoreArchive(
       };
     }
 
-    // Never blindly delete .app.prev.tmp if it may hold the only recoverable managed copy.
+    const runHealthCheckSafe = async (
+      dir: string,
+      expectedVer: string,
+    ): Promise<HealthCheckerResult> => {
+      try {
+        return await healthCheckFn(python, dir, expectedVer, env);
+      } catch (err) {
+        return {
+          ok: false,
+          output: "",
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    };
+
+    // Never blindly delete .app.prev.tmp based on file existence alone: require app to PASS
+    // the actual health check first. If app is missing/unhealthy, recover from .app.prev.tmp
+    // before attempting any new swap; if recovery fails, abort leaving .app.prev.tmp intact.
     if (existsSync(tempBackupDir)) {
       if (!isManagedInstall(tempBackupDir)) {
         return {
@@ -1373,29 +1406,77 @@ export async function installCoreArchive(
           errorDetail: "Refusing to remove unmarked ~/.riglock/.app.prev.tmp directory.",
         };
       }
-      if (!appExistsNow || !isValidRigLockAppDir(appDir)) {
-        return {
-          ok: false,
-          errorCode: "io_error",
-          errorDetail: "Recoverable managed backup exists in ~/.riglock/.app.prev.tmp while app is missing or invalid; refusing to delete it.",
-        };
-      }
-      try {
-        rmSync(tempBackupDir, { recursive: true, force: true });
-      } catch (err) {
-        return {
-          ok: false,
-          errorCode: "io_error",
-          errorDetail: `Failed to clear stale .app.prev.tmp: ${sanitizeText(err instanceof Error ? err.message : String(err), 240)}`,
-        };
+      const existingAppHealthy =
+        appExistsNow && isValidRigLockAppDir(appDir)
+          ? (await runHealthCheckSafe(appDir, readInstalledVersion(appDir) ?? "")).ok
+          : false;
+      if (existingAppHealthy) {
+        try {
+          await rmDirWithRetry(tempBackupDir);
+        } catch (err) {
+          return {
+            ok: false,
+            errorCode: "io_error",
+            errorDetail: `Failed to clear stale .app.prev.tmp: ${sanitizeText(err instanceof Error ? err.message : String(err), 240)}`,
+          };
+        }
+      } else {
+        const tmpHealthy = isValidRigLockAppDir(tempBackupDir)
+          ? (await runHealthCheckSafe(tempBackupDir, readInstalledVersion(tempBackupDir) ?? "")).ok
+          : false;
+        if (!tmpHealthy) {
+          return {
+            ok: false,
+            errorCode: "io_error",
+            errorDetail: "Recoverable managed backup exists in ~/.riglock/.app.prev.tmp while app is missing or unhealthy; refusing to delete it.",
+          };
+        }
+        if (appExistsNow) {
+          try {
+            await rmDirWithRetry(appDir);
+          } catch (err) {
+            return {
+              ok: false,
+              errorCode: "io_error",
+              errorDetail: `Failed to remove unhealthy app before recovering .app.prev.tmp: ${sanitizeText(err instanceof Error ? err.message : String(err), 240)}`,
+            };
+          }
+        }
+        try {
+          await renameWithRetry(tempBackupDir, appDir);
+        } catch (err) {
+          return {
+            ok: false,
+            errorCode: "io_error",
+            errorDetail: `Failed to recover app from .app.prev.tmp: ${sanitizeText(err instanceof Error ? err.message : String(err), 240)}`,
+          };
+        }
+        const recoveredCheck = await runHealthCheckSafe(appDir, readInstalledVersion(appDir) ?? "");
+        if (!recoveredCheck.ok) {
+          try {
+            await renameWithRetry(appDir, tempBackupDir);
+          } catch {
+            // best effort preserve recovered copy
+          }
+          return {
+            ok: false,
+            errorCode: "io_error",
+            errorDetail: `Recovered app from .app.prev.tmp failed health check: ${sanitizeText(recoveredCheck.error ?? recoveredCheck.output, 240)}`,
+          };
+        }
       }
     }
 
-    // Rotate existing app.prev out atomically BEFORE touching app, so a locked app.prev
-    // aborts cleanly without displacing or losing the currently working app.
-    const oldBackupTrash = join(stageRoot, "old-app-prev");
+    const activeAppExists = existsSync(appDir);
+    const activePreviousVersion = activeAppExists ? readInstalledVersion(appDir) : previousVersion;
+
+    // Rotate existing app.prev out atomically OUTSIDE stageRoot BEFORE touching app,
+    // so a locked app.prev aborts cleanly before moving app AND finally stage cleanup
+    // never deletes app.prev during an incomplete rollback.
+    const oldBackupTrash = join(riglockHome, `.app.prev.old-${randomUUID()}`);
     let movedOldBackupToTrash = false;
-    if (appExistsNow && existsSync(backupDir)) {
+    let newInstallCommitted = false;
+    if (activeAppExists && existsSync(backupDir)) {
       if (!isManagedInstall(backupDir)) {
         return {
           ok: false,
@@ -1426,133 +1507,174 @@ export async function installCoreArchive(
       }
     };
 
+    const cleanupOldBackupTrash = (): void => {
+      if (newInstallCommitted && movedOldBackupToTrash && existsSync(oldBackupTrash)) {
+        try {
+          rmSync(oldBackupTrash, { recursive: true, force: true });
+          movedOldBackupToTrash = false;
+        } catch {
+          // best effort cleanup; never block lock release
+        }
+      }
+    };
+
     let displacedPath: string | null = null;
     let placedNewApp = false;
 
     const rollbackFromDisplaced = async (): Promise<{ restored: boolean; valid: boolean }> => {
+      let removeFailed = false;
       if (placedNewApp && existsSync(appDir) && isManagedInstall(appDir)) {
         try {
           rmSync(appDir, { recursive: true, force: true });
           placedNewApp = false;
         } catch {
-          return { restored: false, valid: false };
+          removeFailed = true;
         }
       }
-      if (displacedPath && existsSync(displacedPath)) {
+      if (!removeFailed && displacedPath && existsSync(displacedPath)) {
         try {
           await renameWithRetry(displacedPath, appDir);
           displacedPath = null;
           await restoreOldBackupIfMoved();
-          return { restored: true, valid: isValidRigLockAppDir(appDir) };
+          const rbCheck =
+            isValidRigLockAppDir(appDir)
+              ? await runHealthCheckSafe(appDir, readInstalledVersion(appDir) ?? "")
+              : { ok: false, output: "", error: "Missing CLI entrypoints after rollback." };
+          return { restored: true, valid: rbCheck.ok };
         } catch {
+          await restoreOldBackupIfMoved();
           return { restored: false, valid: false };
         }
       }
       await restoreOldBackupIfMoved();
-      return { restored: !appExistsNow, valid: !appExistsNow || isValidRigLockAppDir(appDir) };
+      if (removeFailed) {
+        return { restored: false, valid: false };
+      }
+      return { restored: !activeAppExists, valid: !activeAppExists || isValidRigLockAppDir(appDir) };
     };
 
     try {
-      if (appExistsNow) {
-        await renameWithRetry(appDir, tempBackupDir);
-        displacedPath = tempBackupDir;
-        // Post-move TOCTOU check: confirm the moved directory still carries our managed marker.
-        if (!isManagedInstall(displacedPath)) {
-          await rollbackFromDisplaced();
-          return {
-            ok: false,
-            errorCode: "io_error",
-            errorDetail: "Managed marker disappeared from ~/.riglock/app during swap; restored original directory.",
-          };
-        }
-      }
-      await renameWithRetry(payloadDir, appDir);
-      placedNewApp = true;
-    } catch (err) {
-      await rollbackFromDisplaced();
-      return {
-        ok: false,
-        errorCode: "io_error",
-        errorDetail: `Atomic directory swap failed: ${sanitizeText(err instanceof Error ? err.message : String(err), 240)}`,
-      };
-    }
-
-    // Post-install health check; rollback strictly from displacedPath (never app.prev) on failure OR rejection.
-    let health: HealthCheckerResult;
-    try {
-      health = await healthCheckFn(python, appDir, ver, env);
-    } catch (err) {
-      health = {
-        ok: false,
-        output: "",
-        error: err instanceof Error ? err.message : String(err),
-      };
-    }
-    if (!health.ok) {
-      const rb = await rollbackFromDisplaced();
-      const suffix =
-        !appExistsNow
-          ? "removed failed install"
-          : rb.restored && rb.valid
-            ? "rolled back"
-            : `rollback incomplete; backup retained at ${displacedPath ?? backupDir}`;
-      return {
-        ok: false,
-        errorCode: "health_check_failed",
-        errorDetail: `Post-install health check failed (${suffix}): ${sanitizeText(health.error ?? health.output, 240)}`,
-      };
-    }
-
-    // Rotate the verified displaced app into app.prev only after the new install passes health check.
-    if (displacedPath && existsSync(displacedPath)) {
-      if (existsSync(backupDir)) {
-        if (!isManagedInstall(backupDir)) {
-          return {
-            ok: false,
-            errorCode: "io_error",
-            errorDetail: "Unmarked app.prev appeared after swap; previous managed install retained at .app.prev.tmp.",
-          };
-        }
-        try {
-          await renameWithRetry(backupDir, join(stageRoot, `old-app-prev-${randomUUID()}`));
-        } catch (err) {
-          return {
-            ok: false,
-            errorCode: "io_error",
-            errorDetail: `New install passed health check, but failed to rotate app.prev (previous install retained at .app.prev.tmp): ${sanitizeText(err instanceof Error ? err.message : String(err), 240)}`,
-          };
-        }
-      }
       try {
-        await renameWithRetry(displacedPath, backupDir);
-        displacedPath = backupDir;
+        if (activeAppExists) {
+          await renameWithRetry(appDir, tempBackupDir);
+          displacedPath = tempBackupDir;
+          // Post-move TOCTOU check: confirm the moved directory still carries our managed marker.
+          if (!isManagedInstall(displacedPath)) {
+            await rollbackFromDisplaced();
+            return {
+              ok: false,
+              errorCode: "io_error",
+              errorDetail: "Managed marker disappeared from ~/.riglock/app during swap; restored original directory.",
+            };
+          }
+        }
+        await renameWithRetry(payloadDir, appDir);
+        placedNewApp = true;
       } catch (err) {
+        await rollbackFromDisplaced();
         return {
           ok: false,
           errorCode: "io_error",
-          errorDetail: `New install passed health check, but failed to move previous install to app.prev (retained at .app.prev.tmp): ${sanitizeText(err instanceof Error ? err.message : String(err), 240)}`,
+          errorDetail: `Atomic directory swap failed: ${sanitizeText(err instanceof Error ? err.message : String(err), 240)}`,
         };
       }
-    }
 
-    // Persist shared updater journal
-    const journalPath = join(riglockHome, "updater_journal.json");
-    const journal = readJsonSafe(journalPath);
-    const nowSec = (options.nowMs ?? Date.now()) / 1000;
-    journal.previous_version = previousVersion ?? ver;
-    journal.installed_version = ver;
-    journal.last_auto_update_at = nowSec;
-    journal.rollback_available = isDir(backupDir);
-    journal.rollback_dir = backupDir;
-    journal.last_result = "upgraded";
-    journal.failed_notice = null;
-    try {
-      await writeJsonAtomic(journalPath, journal);
-    } catch {
-      // non-fatal journal write
-    }
+      // Post-install health check; rollback strictly from displacedPath (never app.prev) on failure OR rejection.
+      const health = await runHealthCheckSafe(appDir, ver);
+      if (!health.ok) {
+        const rb = await rollbackFromDisplaced();
+        const suffix =
+          !activeAppExists
+            ? rb.restored
+              ? "removed failed install"
+              : "rollback incomplete; failed install could not be removed"
+            : rb.restored && rb.valid
+              ? "rolled back"
+              : `rollback incomplete; backup retained at ${displacedPath ?? backupDir}`;
+        return {
+          ok: false,
+          errorCode: "health_check_failed",
+          errorDetail: `Post-install health check failed (${suffix}): ${sanitizeText(health.error ?? health.output, 240)}`,
+        };
+      }
 
-    return { ok: true, version: ver, appDir, sha256: expectedSha };
+      // Rotate the verified displaced app into app.prev only after the new install passes health check.
+      if (displacedPath && existsSync(displacedPath)) {
+        if (existsSync(backupDir)) {
+          if (!isManagedInstall(backupDir)) {
+            return {
+              ok: false,
+              errorCode: "io_error",
+              errorDetail: "Unmarked app.prev appeared after swap; previous managed install retained at .app.prev.tmp.",
+            };
+          }
+          const postOldTrash = join(riglockHome, `.app.prev.old-${randomUUID()}`);
+          try {
+            await renameWithRetry(backupDir, postOldTrash);
+          } catch (err) {
+            return {
+              ok: false,
+              errorCode: "io_error",
+              errorDetail: `New install passed health check, but failed to rotate app.prev (previous install retained at .app.prev.tmp): ${sanitizeText(err instanceof Error ? err.message : String(err), 240)}`,
+            };
+          }
+          try {
+            await renameWithRetry(displacedPath, backupDir);
+            displacedPath = backupDir;
+            try {
+              rmSync(postOldTrash, { recursive: true, force: true });
+            } catch {
+              // best effort cleanup of replaced old backup
+            }
+          } catch (err) {
+            try {
+              await renameWithRetry(postOldTrash, backupDir);
+            } catch {
+              // best effort restore
+            }
+            return {
+              ok: false,
+              errorCode: "io_error",
+              errorDetail: `New install passed health check, but failed to move previous install to app.prev (retained at .app.prev.tmp): ${sanitizeText(err instanceof Error ? err.message : String(err), 240)}`,
+            };
+          }
+        } else {
+          try {
+            await renameWithRetry(displacedPath, backupDir);
+            displacedPath = backupDir;
+          } catch (err) {
+            return {
+              ok: false,
+              errorCode: "io_error",
+              errorDetail: `New install passed health check, but failed to move previous install to app.prev (retained at .app.prev.tmp): ${sanitizeText(err instanceof Error ? err.message : String(err), 240)}`,
+            };
+          }
+        }
+      }
+
+      newInstallCommitted = true;
+
+      // Persist shared updater journal
+      const journalPath = join(riglockHome, "updater_journal.json");
+      const journal = readJsonSafe(journalPath);
+      const nowSec = (options.nowMs ?? Date.now()) / 1000;
+      journal.previous_version = activePreviousVersion ?? ver;
+      journal.installed_version = ver;
+      journal.last_auto_update_at = nowSec;
+      journal.rollback_available = isDir(backupDir);
+      journal.rollback_dir = backupDir;
+      journal.last_result = "upgraded";
+      journal.failed_notice = null;
+      try {
+        await writeJsonAtomic(journalPath, journal);
+      } catch {
+        // non-fatal journal write
+      }
+
+      return { ok: true, version: ver, appDir, sha256: expectedSha };
+    } finally {
+      cleanupOldBackupTrash();
+    }
   } finally {
     try {
       rmSync(stageRoot, { recursive: true, force: true });

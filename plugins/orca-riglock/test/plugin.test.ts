@@ -2470,7 +2470,7 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
     }
   });
 
-  it("AUDIT RECHECK P1: retry refuses to delete recoverable .app.prev.tmp when app is absent", async () => {
+  it("AUDIT RECHECK P1: retry recovers healthy .app.prev.tmp (never deleting it) and preserves unhealthy .app.prev.tmp", async () => {
     const realPy = await getRealPythonForTests();
     const home = await mkCanonicalTemp("riglock-tmp-recover-");
     try {
@@ -2482,16 +2482,28 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
       await writeFile(join(tmpPrev, "unique.txt"), "SAVE-ME", "utf8");
 
       const v2 = makeFakeReleaseArchive("0.6.1", process.platform);
-      const res = await installCoreArchive("0.6.1", {
+      // Case A: When .app.prev.tmp fails health check, abort with io_error and leave it untouched.
+      const resUnhealthy = await installCoreArchive("0.6.1", {
+        env: { RIGLOCK_HOME: home },
+        riglockHome: home,
+        pythonProbe: async () => realPy,
+        healthCheck: async () => ({ ok: false, output: "", error: "unhealthy" }),
+        fetcher: async (u) => (u.endsWith("SHA256SUMS.txt") ? v2.sums : v2.bytes),
+      });
+      assert.equal(resUnhealthy.ok, false);
+      if (!resUnhealthy.ok) assert.equal(resUnhealthy.errorCode, "io_error");
+      assert.equal(readFileSync(join(tmpPrev, "unique.txt"), "utf8"), "SAVE-ME");
+
+      // Case B: When .app.prev.tmp is healthy, recover it into app before swapping so unique.txt is preserved in app.prev.
+      const resRecovered = await installCoreArchive("0.6.1", {
         env: { RIGLOCK_HOME: home },
         riglockHome: home,
         pythonProbe: async () => realPy,
         healthCheck: async (_py, _app, exp) => ({ ok: true, output: `riglock ${exp}` }),
         fetcher: async (u) => (u.endsWith("SHA256SUMS.txt") ? v2.sums : v2.bytes),
       });
-      assert.equal(res.ok, false);
-      if (!res.ok) assert.equal(res.errorCode, "io_error");
-      assert.equal(readFileSync(join(tmpPrev, "unique.txt"), "utf8"), "SAVE-ME");
+      assert.equal(resRecovered.ok, true);
+      assert.equal(readFileSync(join(home, "app.prev", "unique.txt"), "utf8"), "SAVE-ME");
     } finally {
       await rm(home, { recursive: true, force: true });
     }
@@ -2605,6 +2617,171 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
       assert.equal(existsSync(join(home, "app.prev")), false);
     } finally {
       await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it("AUDIT RECHECK ROUND 3 P1: incomplete rollback + retry broken candidate recovers and preserves working app", async () => {
+    const realPy = await getRealPythonForTests();
+    const root = await mkCanonicalTemp("riglock-r3-broken-");
+    let releaseMarkerHolder: (() => Promise<void>) | null = null;
+    try {
+      const releaseDir = join(root, "rel");
+      const home = join(root, "home");
+      await mkdir(home, { recursive: true });
+
+      const buildRes = spawnSync(
+        realPy.command,
+        [...realPy.prefixArgs, "-B", join(REPO_ROOT_FOR_TESTS, "scripts", "build_release.py"), "--output-dir", releaseDir, "--check"],
+        { cwd: REPO_ROOT_FOR_TESTS, encoding: "utf8" },
+      );
+      assert.equal(buildRes.status, 0, buildRes.stderr || buildRes.stdout);
+
+      const version = JSON.parse(readFileSync(join(REPO_ROOT_FOR_TESTS, "package.json"), "utf8")).version as string;
+      const archName = `riglock-v${version}.zip`;
+      const goodZipPath = join(releaseDir, archName);
+      const goodZipBytes = readFileSync(goodZipPath);
+      const goodSumsBytes = readFileSync(join(releaseDir, "SHA256SUMS.txt"));
+
+      // Build a broken copy of the real ZIP whose riglock/__main__.py sleeps briefly then exits 1.
+      const brokenZipPath = join(root, `broken-${archName}`);
+      const makeBroken = spawnSync(
+        realPy.command,
+        [
+          ...realPy.prefixArgs,
+          "-X",
+          "utf8",
+          "-I",
+          "-B",
+          "-c",
+          [
+            "import sys, zipfile",
+            "src, dst = sys.argv[1], sys.argv[2]",
+            "with zipfile.ZipFile(src, 'r') as zin, zipfile.ZipFile(dst, 'w', zipfile.ZIP_DEFLATED) as zout:",
+            "    for info in zin.infolist():",
+            "        data = zin.read(info.filename)",
+            "        if info.filename.endswith('/riglock/__main__.py'):",
+            "            data = b'import sys, time\\ntime.sleep(0.8)\\nsys.stderr.write(\"BROKEN_CLI\\n\")\\nsys.exit(1)\\n'",
+            "        zout.writestr(info, data)",
+          ].join("\n"),
+          goodZipPath,
+          brokenZipPath,
+        ],
+        { encoding: "utf8" },
+      );
+      assert.equal(makeBroken.status, 0, makeBroken.stderr);
+      const brokenBytes = readFileSync(brokenZipPath);
+      const brokenSums = Buffer.from(`${sha256Hex(brokenBytes)}  ${archName}\n`, "utf8");
+
+      // Install real good ZIP twice so both app and app.prev exist, and mark current app uniquely.
+      const goodFetcher = async (u: string) => (u.endsWith("SHA256SUMS.txt") ? goodSumsBytes : goodZipBytes);
+      const i1 = await installCoreArchive(version, {
+        env: { RIGLOCK_HOME: home },
+        platform: "win32",
+        riglockHome: home,
+        pythonProbe: async () => realPy,
+        fetcher: goodFetcher,
+      });
+      assert.equal(i1.ok, true, i1.ok ? "" : i1.errorDetail);
+      const i2 = await installCoreArchive(version, {
+        env: { RIGLOCK_HOME: home },
+        platform: "win32",
+        riglockHome: home,
+        pythonProbe: async () => realPy,
+        fetcher: goodFetcher,
+      });
+      assert.equal(i2.ok, true, i2.ok ? "" : i2.errorDetail);
+
+      const appDir = join(home, "app");
+      const tmpPrevDir = join(home, ".app.prev.tmp");
+      const prevDir = join(home, "app.prev");
+      await writeFile(join(appDir, "current.txt"), "WORKING-CURRENT", "utf8");
+
+      // Attempt broken upgrade and lock the NEW app/.riglock-managed-install during the 0.8s health check.
+      const brokenFetcher = async (u: string) => (u.endsWith("SHA256SUMS.txt") ? brokenSums : brokenBytes);
+      const attempt1Promise = installCoreArchive(version, {
+        env: { RIGLOCK_HOME: home },
+        platform: "win32",
+        riglockHome: home,
+        pythonProbe: async () => realPy,
+        fetcher: brokenFetcher,
+      });
+
+      // Wait until .app.prev.tmp/current.txt appears (meaning broken candidate is swapped into app).
+      for (let i = 0; i < 100; i += 1) {
+        if (existsSync(join(tmpPrevDir, "current.txt")) && existsSync(join(appDir, MANAGED_MARKER))) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.equal(existsSync(join(tmpPrevDir, "current.txt")), true, "displaced good app should be in .app.prev.tmp");
+
+      const h = spawn(
+        realPy.command,
+        [
+          ...realPy.prefixArgs,
+          "-X",
+          "utf8",
+          "-I",
+          "-B",
+          "-c",
+          "import sys; fh = open(sys.argv[1], 'ab'); sys.stdout.write('LOCKED\\n'); sys.stdout.flush(); sys.stdin.read(); fh.close()",
+          join(appDir, MANAGED_MARKER),
+        ],
+        { stdio: ["pipe", "pipe", "pipe"] },
+      );
+      h.stderr.resume();
+      const hClosed = new Promise<void>((r) => h.once("close", () => r()));
+      releaseMarkerHolder = async () => {
+        h.stdin.end();
+        h.stdout.resume();
+        await hClosed;
+      };
+      await new Promise<void>((resolveLocked, rejectLocked) => {
+        let out = "";
+        h.stdout.on("data", (c: Buffer) => {
+          out += c.toString("utf8");
+          if (out.includes("LOCKED")) resolveLocked();
+        });
+        h.once("error", rejectLocked);
+      });
+
+      const attempt1 = await attempt1Promise;
+      assert.equal(attempt1.ok, false);
+      if (!attempt1.ok) {
+        assert.equal(attempt1.errorCode, "health_check_failed");
+        assert.match(attempt1.errorDetail, /rollback incomplete/);
+      }
+      // Good copy stays in .app.prev.tmp and old app.prev was restored (not deleted inside stageRoot!).
+      assert.equal(existsSync(join(tmpPrevDir, "current.txt")), true);
+      assert.equal(existsSync(prevDir), true);
+
+      // Release handle on locked broken app marker, then retry the EXACT same broken ZIP!
+      await releaseMarkerHolder();
+      releaseMarkerHolder = null;
+
+      const attempt2 = await installCoreArchive(version, {
+        env: { RIGLOCK_HOME: home },
+        platform: "win32",
+        riglockHome: home,
+        pythonProbe: async () => realPy,
+        fetcher: brokenFetcher,
+      });
+      assert.equal(attempt2.ok, false);
+      if (!attempt2.ok) {
+        assert.equal(attempt2.errorCode, "health_check_failed", attempt2.errorDetail);
+        assert.match(attempt2.errorDetail, /rolled back/);
+      }
+      // Working install MUST be back in app with current.txt intact and runnable --version exit 0!
+      assert.equal(readFileSync(join(appDir, "current.txt"), "utf8"), "WORKING-CURRENT");
+      const verCheck = spawnSync(realPy.command, buildRigLockCliArgs(appDir, realPy.prefixArgs, ["--version"]), {
+        encoding: "utf8",
+      });
+      assert.equal(verCheck.status, 0, verCheck.stderr);
+      assert.match(verCheck.stdout, new RegExp(version.replace(/\./g, "\\.")));
+    } finally {
+      if (releaseMarkerHolder) {
+        const fn: () => Promise<void> = releaseMarkerHolder;
+        await fn();
+      }
+      await rm(root, { recursive: true, force: true });
     }
   });
 });
