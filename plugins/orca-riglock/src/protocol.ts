@@ -304,10 +304,14 @@ export function parseSnapshotJson(
     const err = "Snapshot JSON is missing required or valid riglock-snapshot-v1 fields.";
     return { snapshot: makeUnavailableSnapshot(fallbackRepo, err), error: err };
   }
+  const actualNorm = normalizeRootForCompare(raw.repo_root);
+  if (!actualNorm) {
+    const err = `Snapshot repo_root must be a non-empty absolute path, got '${raw.repo_root}'.`;
+    return { snapshot: makeUnavailableSnapshot(fallbackRepo, err), error: err };
+  }
   if (expectedRoot !== undefined) {
     const expectedNorm = normalizeRootForCompare(expectedRoot);
-    const actualNorm = normalizeRootForCompare(raw.repo_root);
-    if (!expectedNorm || !actualNorm || actualNorm !== expectedNorm) {
+    if (!expectedNorm || actualNorm !== expectedNorm) {
       const err = `Snapshot repo_root mismatch: expected '${expectedRoot}', got '${raw.repo_root}'.`;
       return { snapshot: makeUnavailableSnapshot(fallbackRepo, err), error: err };
     }

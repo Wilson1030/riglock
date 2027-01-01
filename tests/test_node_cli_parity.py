@@ -260,6 +260,41 @@ class TestNodeCliParity(unittest.TestCase):
             self.assertEqual(ledger_info["source_status"], "ok")
             self.assertEqual(ledger_info["event_count"], 1)
 
+            # Audit 96c2246 #1: stats literal ~ paths resolve against caller cwd, never PACKAGE_ROOT
+            proc_stats_tilde = subprocess.run(
+                [node_bin, str(BIN_RIGLOCK_JS), "stats", "--rep", "~/target", "--ht", "~/report.html", "--lo", "logs", "--json"],
+                cwd=str(caller),
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_stats_tilde.returncode, 0, proc_stats_tilde.stderr)
+            self.assertEqual(
+                Path(json.loads(proc_stats_tilde.stdout)["repo_path"]).resolve(),
+                (caller / "~" / "target").resolve(),
+            )
+            self.assertTrue((caller / "~" / "report.html").is_file())
+            self.assertFalse((REPO_ROOT / "~").exists())
+
+            # Audit 96c2246 #2: negative-number path values like -1 resolve against caller cwd
+            proc_stats_neg = subprocess.run(
+                [node_bin, str(BIN_RIGLOCK_JS), "stats", "--html", "-1", "--lo", "logs", "--json"],
+                cwd=str(caller),
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_stats_neg.returncode, 0, proc_stats_neg.stderr)
+            self.assertTrue((caller / "-1").is_file())
+            self.assertFalse((REPO_ROOT / "-1").exists())
+
+            proc_snap_neg = subprocess.run(
+                [node_bin, str(BIN_RIGLOCK_JS), "snapshot", "--rep", "-1", "--json"],
+                cwd=str(caller),
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_snap_neg.returncode, 2)
+            self.assertEqual(
+                Path(json.loads(proc_snap_neg.stdout)["repo_root"]).resolve(),
+                (caller / "-1").resolve(),
+            )
+
     def test_node_cli_policy_authorize_preserves_hmac_key_file(self) -> None:
         node_bin = self._require_node_dist()
         with tempfile.TemporaryDirectory() as repo_tmp, tempfile.TemporaryDirectory() as key_tmp:

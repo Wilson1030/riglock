@@ -314,6 +314,17 @@ describe("protocol parser & safety helpers", () => {
       "relative/repo",
     );
     assert.equal(relRoot.snapshot.status, "unavailable");
+
+    // Audit 96c2246 #3: reject empty and relative repo_root even when expectedRoot is omitted.
+    for (const badRoot of ["", "relative"]) {
+      const noExpected = parseSnapshotJson(
+        JSON.stringify(makeSnapshot({ repo_root: badRoot })),
+        0,
+        DEMO_ROOT,
+      );
+      assert.equal(noExpected.snapshot.status, "unavailable", `badRoot=${JSON.stringify(badRoot)}`);
+      assert.match(noExpected.error ?? "", /non-empty absolute/);
+    }
   });
 
   it("resolves Windows .cmd shim without shell and fails closed without backing script", async () => {

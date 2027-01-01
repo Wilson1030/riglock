@@ -108,6 +108,7 @@ interface CommandFlagSpec {
   readonly pathFlags: readonly string[];
   readonly otherValueFlags: readonly string[];
   readonly allLongFlags: readonly string[];
+  readonly preserveTilde: boolean;
 }
 
 const COMMAND_FLAG_SPECS: Record<string, CommandFlagSpec> = {
@@ -115,6 +116,7 @@ const COMMAND_FLAG_SPECS: Record<string, CommandFlagSpec> = {
     pathFlags: ["--repo"],
     otherValueFlags: [],
     allLongFlags: ["--repo", "--json", "--details", "--help"],
+    preserveTilde: true,
   },
   stats: {
     pathFlags: ["--repo", "--html", "--telemetry", "--log-dir"],
@@ -124,8 +126,16 @@ const COMMAND_FLAG_SPECS: Record<string, CommandFlagSpec> = {
       "--since", "--max-doc-bytes", "--theme",
       "--no-color", "--json", "--help",
     ],
+    // riglock/stats.py does not call expanduser() on CLI path flags.
+    preserveTilde: false,
   },
 };
+
+const NEGATIVE_NUMBER_RE = /^-(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$/;
+
+function isOptionLikeToken(token: string): boolean {
+  return token.startsWith("-") && token !== "-" && !NEGATIVE_NUMBER_RE.test(token);
+}
 
 function sanitizePythonPath(raw: string | undefined): string {
   const sep = process.platform === "win32" ? ";" : ":";
@@ -143,9 +153,13 @@ function matchUnambiguousLongFlag(token: string, allLongFlags: readonly string[]
   return matches.length === 1 ? matches[0]! : null;
 }
 
-function resolveCallerPath(raw: string, callerCwd: string, { emptyToCwd = false } = {}): string {
+function resolveCallerPath(
+  raw: string,
+  callerCwd: string,
+  { emptyToCwd = false, preserveTilde = true } = {},
+): string {
   if (!raw) return emptyToCwd ? callerCwd : raw;
-  if (raw.startsWith("~") || isAbsolute(raw)) return raw;
+  if (isAbsolute(raw) || (preserveTilde && raw.startsWith("~"))) return raw;
   return resolve(callerCwd, raw);
 }
 
@@ -191,7 +205,10 @@ function resolveArgsForTrustedCwd(args: string[], callerCwd: string): string[] {
       const matched = matchUnambiguousLongFlag(flagPart, spec.allLongFlags);
       if (matched && pathFlags.has(matched)) {
         if (matched === "--repo") hasRepo = true;
-        const resolved = resolveCallerPath(valPart, callerCwd, { emptyToCwd: matched === "--repo" });
+        const resolved = resolveCallerPath(valPart, callerCwd, {
+          emptyToCwd: matched === "--repo",
+          preserveTilde: spec.preserveTilde,
+        });
         out.push(`${matched}=${resolved}`);
         continue;
       }
@@ -208,12 +225,15 @@ function resolveArgsForTrustedCwd(args: string[], callerCwd: string): string[] {
     if (matched && pathFlags.has(matched)) {
       if (matched === "--repo") hasRepo = true;
       const next = i + 1 < args.length ? args[i + 1] : undefined;
-      if (next === undefined || (next.startsWith("-") && next !== "-")) {
+      if (next === undefined || isOptionLikeToken(next)) {
         // Leave missing-value or option-like next token intact for Python argparse to reject.
         out.push(matched);
         continue;
       }
-      const resolved = resolveCallerPath(next, callerCwd, { emptyToCwd: matched === "--repo" });
+      const resolved = resolveCallerPath(next, callerCwd, {
+        emptyToCwd: matched === "--repo",
+        preserveTilde: spec.preserveTilde,
+      });
       out.push(matched, resolved);
       i += 1;
       continue;
@@ -221,7 +241,7 @@ function resolveArgsForTrustedCwd(args: string[], callerCwd: string): string[] {
     if (matched && otherValueFlags.has(matched)) {
       out.push(token);
       const next = i + 1 < args.length ? args[i + 1] : undefined;
-      if (next !== undefined && !(next.startsWith("-") && next !== "-")) {
+      if (next !== undefined && !isOptionLikeToken(next)) {
         out.push(next);
         i += 1;
       }
