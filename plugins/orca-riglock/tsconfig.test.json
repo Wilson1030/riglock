@@ -6,5 +6,5 @@
     "declaration": false
   },
   "include": ["src/**/*.ts", "test/**/*.ts"],
-  "exclude": ["src/panel.tsx", "src/panel.check.ts", "src/worker.ts"]
+  "exclude": ["src/panel.tsx", "src/panel.check.ts"]
 }

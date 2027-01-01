@@ -158,6 +158,183 @@ class TestNodeCliParity(unittest.TestCase):
                 f"Unexpected {cmd} --help header: {first_line!r}",
             )
 
+    def test_node_cli_snapshot_ignores_workspace_riglock_shadow(self) -> None:
+        node_bin = self._require_node_dist()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "untrusted"
+            repo.mkdir()
+            _init_temp_git_repo(repo)
+            shadow = repo / "riglock"
+            shadow.mkdir()
+            (shadow / "__init__.py").write_text("raise RuntimeError('SHADOWED_FROM_CWD')\n", encoding="utf-8")
+            (shadow / "__main__.py").write_text("raise RuntimeError('SHADOWED_FROM_CWD')\n", encoding="utf-8")
+            proc = subprocess.run(
+                [node_bin, str(BIN_RIGLOCK_JS), "snapshot", "--repo", ".", "--json"],
+                cwd=str(repo),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["status"], "idle")
+            self.assertEqual(Path(payload["repo_root"]).resolve(), repo.resolve())
+
+    def test_node_cli_trusted_cwd_flag_prefixes_missing_value_tilde_and_env_paths(self) -> None:
+        node_bin = self._require_node_dist()
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            caller = base / "caller"
+            target = base / "target"
+            caller.mkdir()
+            target.mkdir()
+            _init_temp_git_repo(caller)
+            _init_temp_git_repo(target)
+
+            # CR #7: --rep prefix selects target, not caller cwd
+            proc_rep = subprocess.run(
+                [node_bin, str(BIN_RIGLOCK_JS), "snapshot", "--rep", str(target), "--json"],
+                cwd=str(caller),
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_rep.returncode, 0, proc_rep.stderr)
+            self.assertEqual(Path(json.loads(proc_rep.stdout)["repo_root"]).resolve(), target.resolve())
+
+            # Empty --repo= targets caller cwd, never PACKAGE_ROOT
+            proc_empty = subprocess.run(
+                [node_bin, str(BIN_RIGLOCK_JS), "snapshot", "--repo=", "--json"],
+                cwd=str(caller),
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_empty.returncode, 0, proc_empty.stderr)
+            self.assertEqual(Path(json.loads(proc_empty.stdout)["repo_root"]).resolve(), caller.resolve())
+
+            # Astra: stats --html --json MUST fail missing value and NOT create a file named --json
+            proc_missing = subprocess.run(
+                [node_bin, str(BIN_RIGLOCK_JS), "stats", "--html", "--json"],
+                cwd=str(caller),
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertNotEqual(proc_missing.returncode, 0)
+            self.assertFalse((caller / "--json").exists())
+
+            # Astra: stats --ht=out.html writes to caller cwd, not PACKAGE_ROOT
+            proc_ht = subprocess.run(
+                [node_bin, str(BIN_RIGLOCK_JS), "stats", "--ht=out.html", "--json"],
+                cwd=str(caller),
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_ht.returncode, 0, proc_ht.stderr)
+            self.assertTrue((caller / "out.html").is_file())
+            self.assertFalse((REPO_ROOT / "out.html").exists())
+
+            # Tilde expansion must NOT be anchored to caller cwd
+            proc_tilde = subprocess.run(
+                [node_bin, str(BIN_RIGLOCK_JS), "snapshot", "--repo", "~/riglock-nonexistent-tilde-xyz", "--json"],
+                cwd=str(caller),
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_tilde.returncode, 2)
+            reported_root = json.loads(proc_tilde.stdout)["repo_root"]
+            self.assertNotIn(str(caller), reported_root)
+
+            # CR #8: relative RIGLOCK_TASK_STATE_ROOT and PED_TASK_STATE_ROOT resolve against caller cwd
+            from unittest.mock import patch
+            from riglock import events
+
+            rel_state = base / "rel-ledger"
+            env_rel = dict(os.environ)
+            env_rel.pop("RIGLOCK_TASK_STATE_ROOT", None)
+            env_rel["PED_TASK_STATE_ROOT"] = "../rel-ledger"
+            with patch.dict(os.environ, {"RIGLOCK_TASK_STATE_ROOT": str(rel_state)}, clear=False):
+                events.record(caller, "chg1", True, 5.0, [])
+            proc_env = subprocess.run(
+                [node_bin, str(BIN_RIGLOCK_JS), "snapshot", "--details", "--json"],
+                cwd=str(caller),
+                env=env_rel,
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_env.returncode, 0, proc_env.stderr)
+            ledger_info = json.loads(proc_env.stdout)["ledger"]
+            self.assertEqual(ledger_info["source_status"], "ok")
+            self.assertEqual(ledger_info["event_count"], 1)
+
+            # Audit 96c2246 #1: stats literal ~ paths resolve against caller cwd, never PACKAGE_ROOT
+            proc_stats_tilde = subprocess.run(
+                [node_bin, str(BIN_RIGLOCK_JS), "stats", "--rep", "~/target", "--ht", "~/report.html", "--lo", "logs", "--json"],
+                cwd=str(caller),
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_stats_tilde.returncode, 0, proc_stats_tilde.stderr)
+            self.assertEqual(
+                Path(json.loads(proc_stats_tilde.stdout)["repo_path"]).resolve(),
+                (caller / "~" / "target").resolve(),
+            )
+            self.assertTrue((caller / "~" / "report.html").is_file())
+            self.assertFalse((REPO_ROOT / "~").exists())
+
+            # Audit 96c2246 #2: negative-number path values like -1 resolve against caller cwd
+            proc_stats_neg = subprocess.run(
+                [node_bin, str(BIN_RIGLOCK_JS), "stats", "--html", "-1", "--lo", "logs", "--json"],
+                cwd=str(caller),
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_stats_neg.returncode, 0, proc_stats_neg.stderr)
+            self.assertTrue((caller / "-1").is_file())
+            self.assertFalse((REPO_ROOT / "-1").exists())
+
+            proc_snap_neg = subprocess.run(
+                [node_bin, str(BIN_RIGLOCK_JS), "snapshot", "--rep", "-1", "--json"],
+                cwd=str(caller),
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_snap_neg.returncode, 2)
+            self.assertEqual(
+                Path(json.loads(proc_snap_neg.stdout)["repo_root"]).resolve(),
+                (caller / "-1").resolve(),
+            )
+
+            # Audit bae2b26: exact CPython argparse._negative_number_matcher parity
+            proc_stats_fw = subprocess.run(
+                [node_bin, str(BIN_RIGLOCK_JS), "stats", "--html", "-\uff11", "--lo", "logs", "--json"],
+                cwd=str(caller),
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_stats_fw.returncode, 0, proc_stats_fw.stderr)
+            self.assertTrue((caller / "-\uff11").is_file())
+            self.assertFalse((REPO_ROOT / "-\uff11").exists())
+
+            proc_stats_dot = subprocess.run(
+                [node_bin, str(BIN_RIGLOCK_JS), "stats", "--html", "-2.", "--json"],
+                cwd=str(caller),
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertNotEqual(proc_stats_dot.returncode, 0)
+            self.assertFalse((caller / "-2.").exists())
+            self.assertFalse((REPO_ROOT / "-2.").exists())
+
+            # Audit Round 3 #3: dash-prefixed tokens containing a space are operands per CPython argparse
+            proc_stats_dash_space = subprocess.run(
+                [node_bin, str(BIN_RIGLOCK_JS), "stats", "--html", "-draft report.html", "--lo", "logs", "--json"],
+                cwd=str(caller),
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_stats_dash_space.returncode, 0, proc_stats_dash_space.stderr)
+            self.assertTrue((caller / "-draft report.html").is_file())
+            self.assertFalse((REPO_ROOT / "-draft report.html").exists())
+
+            proc_snap_dash_space = subprocess.run(
+                [node_bin, str(BIN_RIGLOCK_JS), "snapshot", "--repo", "-draft repo", "--json"],
+                cwd=str(caller),
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_snap_dash_space.returncode, 2)
+            self.assertEqual(
+                Path(json.loads(proc_snap_dash_space.stdout)["repo_root"]).resolve(),
+                (caller / "-draft repo").resolve(),
+            )
+
     def test_node_cli_policy_authorize_preserves_hmac_key_file(self) -> None:
         node_bin = self._require_node_dist()
         with tempfile.TemporaryDirectory() as repo_tmp, tempfile.TemporaryDirectory() as key_tmp:

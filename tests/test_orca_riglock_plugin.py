@@ -1,4 +1,4 @@
-"""Validation tests for the first-party thin-shell plugin plugins/orca-riglock."""
+"""Validation tests for the slimmed v2 plugins/orca-riglock plugin."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-from riglock.events import _check_root
 from riglock.storage.store import StateStore
 from riglock.tasks import claims, lander
 from riglock.tasks.ledger import repo_state_dir
@@ -49,10 +48,13 @@ def _run_build(env: dict[str, str]) -> None:
 
 
 class OrcaRigLockPluginTests(unittest.TestCase):
-    def test_manifest_and_thin_shell_contract(self) -> None:
+    def test_manifest_and_slim_contract(self) -> None:
         manifest_path = PLUGIN_DIR / "orca-plugin.json"
         self.assertTrue(manifest_path.is_file(), "orca-plugin.json must exist")
-        self.assertFalse((PLUGIN_DIR / "plugin.json").exists(), "legacy plugin.json must be removed")
+        self.assertFalse((PLUGIN_DIR / "src" / "index.ts").exists(), "legacy index.ts must be deleted")
+        self.assertFalse((PLUGIN_DIR / "src" / "stateReader.ts").exists(), "legacy stateReader.ts must be deleted")
+        self.assertFalse((PLUGIN_DIR / "src" / "cards.ts").exists(), "legacy cards.ts must be deleted")
+        self.assertFalse((PLUGIN_DIR / "src" / "hooks.ts").exists(), "legacy hooks.ts must be deleted")
 
         manifest = _load_json(manifest_path)
         pkg_json = _load_json(PLUGIN_DIR / "package.json")
@@ -61,14 +63,22 @@ class OrcaRigLockPluginTests(unittest.TestCase):
         self.assertEqual(manifest["id"], "orca-riglock")
         self.assertEqual(manifest["execution"], "trusted-worker")
         self.assertEqual(manifest["main"], "src/worker.ts")
+        self.assertEqual(manifest["engines"]["orca"], ">=1.4.248")
 
+        caps = {c["kind"] for c in manifest["capabilities"]}
+        self.assertEqual(caps, {"workspace:read", "workspace:write", "agent:read", "notifications:show"})
+        self.assertNotIn("hooks", manifest["contributes"])
         self.assertEqual(pkg_json.get("dependencies", {}), {})
         self.assertEqual(pkg_json.get("devDependencies", {}), {})
+        self.assertNotIn("main", pkg_json)
+        self.assertNotIn("exports", pkg_json)
 
         contributes = manifest["contributes"]
         self.assertEqual(len(contributes["statusBarItems"]), 1)
         self.assertEqual(len(contributes["panels"]), 1)
         self.assertEqual(contributes["panels"][0]["ui"], "components")
+        self.assertEqual(len(contributes["commands"]), 1)
+        self.assertEqual(contributes["commands"][0]["id"], "refresh")
 
         orca = shutil.which("orca")
         if orca:
@@ -96,59 +106,11 @@ class OrcaRigLockPluginTests(unittest.TestCase):
                 self.assertTrue(payload["result"]["valid"])
                 self.assertEqual(payload["result"]["errors"], [])
                 if subcmd == "check":
-                    self.assertEqual(payload["result"]["panels"][0]["issues"], [])
-                    self.assertEqual(payload["result"]["panels"][0]["warnings"], [])
+                    for panel_res in payload["result"]["panels"]:
+                        self.assertEqual(panel_res["issues"], [])
+                        self.assertEqual(panel_res["warnings"], [])
 
-    def test_state_dir_unicode_and_legacy_env_parity(self) -> None:
-        node = shutil.which("node")
-        if not node or not TSC_JS.is_file():
-            self.skipTest("node or local TypeScript compiler unavailable")
-        with tempfile.TemporaryDirectory() as tmp:
-            unicode_repo = Path(tmp) / "café"
-            unicode_repo.mkdir()
-            legacy_root = Path(tmp) / "legacy-state"
-            env = os.environ.copy()
-            env["NO_COLOR"] = "1"
-            env.pop("RIGLOCK_TASK_STATE_ROOT", None)
-            env["PED_TASK_STATE_ROOT"] = str(legacy_root)
-
-            _run_build(env)
-
-            prev = os.environ.pop("RIGLOCK_TASK_STATE_ROOT", None)
-            prev_legacy = os.environ.get("PED_TASK_STATE_ROOT")
-            os.environ["PED_TASK_STATE_ROOT"] = str(legacy_root)
-            try:
-                py_checks_dir = _check_root(unicode_repo)
-            finally:
-                if prev is not None:
-                    os.environ["RIGLOCK_TASK_STATE_ROOT"] = prev
-                if prev_legacy is None:
-                    os.environ.pop("PED_TASK_STATE_ROOT", None)
-                else:
-                    os.environ["PED_TASK_STATE_ROOT"] = prev_legacy
-
-            js = (
-                "import { resolveChecksDir, buildScrubbedEnv } from './dist/stateReader.js';"
-                f"const env = buildScrubbedEnv(process.env);"
-                f"console.log(JSON.stringify({{ dir: resolveChecksDir({json.dumps(str(unicode_repo))}, env), legacy: env.PED_TASK_STATE_ROOT }}));"
-            )
-            proc = subprocess.run(
-                [node, "--input-type=module", "-e", js],
-                cwd=str(PLUGIN_DIR),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=30,
-                check=False,
-                env=env,
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            out = json.loads(proc.stdout.strip())
-            self.assertEqual(out["legacy"], str(legacy_root))
-            self.assertEqual(Path(out["dir"]).resolve(), py_checks_dir.resolve())
-
-    def test_read_only_refresh_does_not_write_ledger_or_state_db(self) -> None:
+    def test_live_snapshot_cli_runner_is_strictly_read_only(self) -> None:
         node = shutil.which("node")
         if not node or not TSC_JS.is_file():
             self.skipTest("node or local TypeScript compiler unavailable")
@@ -160,9 +122,8 @@ class OrcaRigLockPluginTests(unittest.TestCase):
             subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
             subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
             subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
-            sample = repo / "hello.txt"
-            sample.write_text("hello\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(repo), "add", "hello.txt"], check=True)
+            (repo / "ok.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "ok.py"], check=True)
 
             env = os.environ.copy()
             env["NO_COLOR"] = "1"
@@ -170,36 +131,15 @@ class OrcaRigLockPluginTests(unittest.TestCase):
             env["PYTHONPATH"] = str(REPO_ROOT)
             _run_build(env)
 
-            bad_combo = subprocess.run(
-                [sys.executable, "-B", "-m", "riglock", "check", "--repo", str(repo), "--read-only", "--fix"],
-                cwd=str(REPO_ROOT),
-                capture_output=True,
-                text=True,
-                check=False,
-                env=env,
-            )
-            self.assertEqual(bad_combo.returncode, 2)
-
-            bad_spine = subprocess.run(
-                [sys.executable, "-B", "-m", "riglock", "check", "--repo", str(repo), "--spine", "bitelock", "--read-only"],
-                cwd=str(REPO_ROOT),
-                capture_output=True,
-                text=True,
-                check=False,
-                env=env,
-            )
-            self.assertEqual(bad_spine.returncode, 2)
-
             js = (
-                "import { SilentRefreshHook } from './dist/index.js';"
-                f"const hook = new SilentRefreshHook({{"
-                f"  repoPath: {json.dumps(str(repo))},"
+                "import { runSnapshotCli } from './dist/cliRunner.js';"
+                f"const res = await runSnapshotCli({json.dumps(str(repo))}, {{"
                 f"  cliCommand: {json.dumps(sys.executable)},"
-                f"  cliPrefixArgs: ['-B', '-m', 'riglock'],"
-                f"  timeoutMs: 15000,"
-                f"}});"
-                "const res = await hook.refresh();"
-                "console.log(JSON.stringify({ status: res.chip.status, error: res.snapshot.check.error, claimsOk: res.snapshot.claims.ok, landOk: res.snapshot.land.ok }));"
+                "  cliPrefixArgs: ['-B', '-m', 'riglock'],"
+                "  details: true,"
+                "  timeoutMs: 15000,"
+                "});"
+                "console.log(JSON.stringify(res));"
             )
             proc = subprocess.run(
                 [node, "--input-type=module", "-e", js],
@@ -214,14 +154,14 @@ class OrcaRigLockPluginTests(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             out = json.loads(proc.stdout.strip())
-            self.assertEqual(out["status"], "PASS", out.get("error"))
-            self.assertTrue(out["claimsOk"])
-            self.assertTrue(out["landOk"])
+            self.assertEqual(out["snapshot"]["status"], "pass", out.get("error"))
+            self.assertEqual(out["snapshot"]["checked_files"], 1)
+            self.assertEqual(out["snapshot"]["coordination"]["source_status"], "missing")
+            self.assertEqual(out["snapshot"]["ledger"]["source_status"], "missing")
             self.assertEqual(list(state_root.rglob("*")), [])
             self.assertFalse((repo / ".riglock" / "state.db").exists())
 
-    # // CHANGED Test existing WAL state and an interrupted ledger through the live hook.
-    def test_existing_state_is_read_only(self) -> None:
+    def test_existing_state_wal_and_unverified_ledger_read_only(self) -> None:
         node = shutil.which("node")
         if not node or not TSC_JS.is_file():
             self.skipTest("node or local TypeScript compiler unavailable")
@@ -229,8 +169,10 @@ class OrcaRigLockPluginTests(unittest.TestCase):
             repo = Path(tmp) / "repo"
             repo.mkdir()
             root = Path(tmp) / "state"
+            subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
             env = dict(os.environ, PYTHONPATH=str(REPO_ROOT), RIGLOCK_TASK_STATE_ROOT=str(root))
             _run_build(env)
+
             db = repo / ".riglock" / "state.db"
             store = StateStore(db)
             claims._ensure_table(store)
@@ -238,20 +180,27 @@ class OrcaRigLockPluginTests(unittest.TestCase):
             directory = repo_state_dir(repo, root) / "checks"
             directory.mkdir(parents=True)
             (directory / "events.lock").touch()
+
             js = (
-                "import { SilentRefreshHook } from './dist/index.js';"
-                f"const hook = new SilentRefreshHook({{repoPath:{json.dumps(str(repo))},"
-                f"cliCommand:{json.dumps(sys.executable)},cliPrefixArgs:['-B','-m','riglock'],timeoutMs:15000}});"
-                "const {snapshot:s}=await hook.refresh();"
-                "console.log(JSON.stringify([s.claims.ok,s.land.ok,s.stats.ledgerVerified]));"
+                "import { runSnapshotCli } from './dist/cliRunner.js';"
+                f"const res = await runSnapshotCli({json.dumps(str(repo))}, {{"
+                f"  cliCommand: {json.dumps(sys.executable)},"
+                "  cliPrefixArgs: ['-B', '-m', 'riglock'],"
+                "  details: true,"
+                "  timeoutMs: 15000,"
+                "});"
+                "console.log(JSON.stringify({ snapshot: res.snapshot, error: res.error }));"
             )
             before = db.read_bytes()
             output = subprocess.check_output(
                 [node, "--input-type=module", "-e", js], cwd=PLUGIN_DIR, env=env, timeout=30
             )
-            ok_claims, ok_land, verified = json.loads(output)
-            self.assertTrue(ok_claims and ok_land)
-            self.assertIsNot(verified, True)
+            out = json.loads(output)
+            snap = out["snapshot"]
+            self.assertEqual(snap["status"], "idle", out.get("error"))
+            self.assertEqual(snap["coordination"]["source_status"], "empty")
+            self.assertEqual(snap["ledger"]["source_status"], "unverified")
+            self.assertIs(snap["ledger"]["ledger_verified"], False)
             self.assertEqual(list(directory.iterdir()), [directory / "events.lock"])
             self.assertEqual(list(db.parent.iterdir()), [db])
             self.assertEqual(db.read_bytes(), before)
@@ -329,29 +278,6 @@ class OrcaRigLockPluginTests(unittest.TestCase):
             0,
             f"node --test failed:\n{test_proc.stdout}\n{test_proc.stderr}",
         )
-
-        npm = shutil.which("npm")
-        if npm:
-            pack = subprocess.run(
-                [npm, "pack", "--dry-run", "--json"],
-                cwd=str(PLUGIN_DIR),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=60,
-                check=False,
-                env=env,
-            )
-            self.assertEqual(pack.returncode, 0, pack.stderr)
-            files = [entry["path"] for entry in json.loads(pack.stdout)[0]["files"]]
-            pkg = _load_json(PLUGIN_DIR / "package.json")
-            for target in (pkg["main"], pkg["types"], *pkg["exports"]["."].values()):  # // CHANGED
-                self.assertIn(target.removeprefix("./"), files)
-            self.assertFalse(
-                any("test-build" in p or ".check." in p or ".test." in p for p in files),
-                f"test artifacts leaked into npm pack: {files}",
-            )
 
 
 if __name__ == "__main__":

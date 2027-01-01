@@ -47,10 +47,12 @@ class TestV030SelfUpdate(unittest.TestCase):
     def test_version_tiering_pre_and_post_1_0(self) -> None:
         self.assertEqual(classify_update_tier("0.3.0", "0.3.1"), "minor")
         self.assertEqual(classify_update_tier("0.3.0", "0.3.9"), "minor")
+        self.assertEqual(classify_update_tier("0.6.0", "0.6.1"), "minor")
         self.assertEqual(classify_update_tier("0.3.0", "0.4.0"), "major")
         self.assertEqual(classify_update_tier("0.2.3", "0.3.0"), "major")
         self.assertEqual(classify_update_tier("0.9.9", "1.0.0"), "major")
-        self.assertEqual(classify_update_tier("1.0.0", "1.1.0"), "minor")
+        self.assertEqual(classify_update_tier("1.0.0", "1.0.1"), "minor")
+        self.assertEqual(classify_update_tier("1.0.0", "1.1.0"), "major")
         self.assertEqual(classify_update_tier("1.2.3", "2.0.0"), "major")
         self.assertEqual(classify_update_tier("0.3.0", "0.3.0"), "none")
         self.assertEqual(classify_update_tier("0.3.1", "0.3.0"), "none")

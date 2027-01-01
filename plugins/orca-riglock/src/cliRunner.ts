@@ -1,98 +1,157 @@
 import { spawn } from "node:child_process";
-import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { lstat, mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import {
-  exitCodeForStatus,
+  MAX_REPORT_BRIDGE_BYTES,
   isRecord,
-  parseEnvelopeJson,
+  makeUnavailableSnapshot,
+  parseSnapshotJson,
   sanitizeText,
-  unmeasuredEnvelopeResult,
-} from "./envelope.js";
-import { buildScrubbedEnv } from "./stateReader.js";
-import {
-  HOTSPOTS_SCHEMA,
-  type ClaimsSnapshot,
-  type CommandExecOptions,
-  type CommandExecResult,
-  type CommandExecutor,
-  type FailurePackItem,
-  type HotspotItem,
-  type HotspotsSnapshot,
-  type LandQueueEntry,
-  type LandQueueSnapshot,
-  type PacksSnapshot,
-  type ParsedEnvelopeResult,
-  type RigLockStatsSnapshot,
-  type ScopeClaimItem,
-} from "./types.js";
+  type ReportResult,
+  type RigLockSnapshot,
+} from "./protocol.js";
 
-export const DEFAULT_TIMEOUT_MS = 5000;
-export const DEFAULT_MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
+export const SNAPSHOT_TIMEOUT_MS = 5_000;
+export const REPORT_TIMEOUT_MS = 30_000;
+export const MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
 const TIMEOUT_CLEANUP_GRACE_MS = 150;
 
-export interface CliClientOptions {
-  readonly cliCommand?: string;
-  readonly cliPrefixArgs?: readonly string[];
-  readonly timeoutMs?: number;
-  readonly maxOutputBytes?: number;
-  readonly env?: NodeJS.ProcessEnv;
-  readonly exec?: CommandExecutor;
+const SAFE_ENV_KEYS = new Set([
+  "PATH", "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "SYSTEMROOT", "SYSTEMDRIVE",
+  "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "TMPDIR", "LANG", "PYTHONPATH",
+  "PYTHONUTF8", "PYTHONIOENCODING", "PYTHONDONTWRITEBYTECODE", "VIRTUAL_ENV",
+  "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
+  "COMMONPROGRAMFILES", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+  "USER", "USERNAME", "LOGNAME", "SHELL", "PWD", "RIGLOCK_HOME",
+  "RIGLOCK_TASK_STATE_ROOT", "PED_TASK_STATE_ROOT", "RIGLOCK_NO_UPDATE_CHECK",
+  "RIGLOCK_NO_UPDATE", "RIGLOCK_NO_AUTO_UPDATE", "RIGLOCK_DISABLE_AUTO_UPDATE",
+  "RIGLOCK_HMAC_KEY_FILE", "PED_HMAC_KEY_FILE",
+  "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "NO_COLOR", "CI",
+]);
+const HMAC_KEY_FILE_ENV_KEYS = new Set(["RIGLOCK_HMAC_KEY_FILE", "PED_HMAC_KEY_FILE"]);
+const SECRET_PREFIXES = [
+  "AWS_", "OPENAI_", "ANTHROPIC_", "GEMINI_", "DEEPSEEK_", "XAI_", "GROK_",
+  "AZURE_OPENAI_", "GOOGLE_API_", "RIGLOCK_HMAC_", "HF_TOKEN", "GITHUB_TOKEN",
+  "GH_TOKEN", "NPM_TOKEN", "GIT_ASKPASS", "GIT_CONFIG_", "GIT_HTTP_EXTRAHEADER",
+  "GIT_SSH_", "GIT_EXEC_PATH", "GIT_EXTERNAL_DIFF",
+];
+const SECRET_SUFFIXES = ["_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_PASSWD", "_CREDENTIAL", "_CREDENTIALS"];
+
+export function buildScrubbedEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (value === undefined) continue;
+    const upper = key.toUpperCase();
+    if (!HMAC_KEY_FILE_ENV_KEYS.has(upper)) {
+      if (SECRET_PREFIXES.some((p) => upper.startsWith(p))) continue;
+      if (SECRET_SUFFIXES.some((s) => upper.endsWith(s))) continue;
+    }
+    if (SAFE_ENV_KEYS.has(upper) || upper.startsWith("LC_")) {
+      env[key] = value;
+    }
+  }
+  env.PYTHONUTF8 = "1";
+  env.PYTHONIOENCODING = "utf-8";
+  env.PYTHONDONTWRITEBYTECODE = "1";
+  env.RIGLOCK_NO_UPDATE_CHECK = "1";
+  env.RIGLOCK_NO_AUTO_UPDATE = "1";
+  return env;
 }
 
-function terminateProcessTree(pid: number | undefined): void {
-  if (pid === undefined || pid <= 0) {
-    return;
+export interface ExecOptions {
+  readonly cwd: string;
+  readonly timeoutMs: number;
+  readonly maxOutputBytes: number;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly signal?: AbortSignal;
+}
+
+export interface ExecResult {
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly exitCode: number | null;
+  readonly timedOut: boolean;
+  readonly truncated: boolean;
+  readonly spawnError: string | null;
+}
+
+export type CommandExecutor = (
+  command: string,
+  args: readonly string[],
+  options: ExecOptions,
+) => Promise<ExecResult>;
+
+function isDir(p: string): boolean {
+  try { return statSync(p).isDirectory(); } catch { return false; }
+}
+
+function trustedCwdForCli(resolved: ResolvedCli): string {
+  const firstPrefix = resolved.prefixArgs[0];
+  if (firstPrefix && isAbsolute(firstPrefix)) {
+    const dir = dirname(firstPrefix);
+    if (isDir(dir)) return dir;
   }
+  if (resolved.command && isAbsolute(resolved.command)) {
+    const dir = dirname(resolved.command);
+    if (isDir(dir)) return dir;
+  }
+  return tmpdir();
+}
+
+function terminateTree(pid: number | undefined): Promise<void> {
+  if (!pid || pid <= 0) return Promise.resolve();
   if (process.platform === "win32") {
-    try {
-      const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
-        stdio: "ignore",
-        shell: false,
-        windowsHide: true,
-      });
-      killer.on("error", () => undefined);
-      killer.unref();
-    } catch {
-      // Ignore concurrent process exit.
-    }
-    return;
+    return new Promise((done) => {
+      try {
+        const k = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+          stdio: "ignore", shell: false, windowsHide: true,
+        });
+        k.on("error", () => done());
+        k.on("close", () => done());
+        k.unref();
+      } catch {
+        done();
+      }
+    });
   }
   try {
     process.kill(-pid, "SIGKILL");
   } catch {
-    // Process group may already have exited or not exist.
+    // ignore
   }
+  return Promise.resolve();
 }
 
-export const defaultCommandExecutor: CommandExecutor = (
-  command: string,
-  args: readonly string[],
-  options: CommandExecOptions,
-): Promise<CommandExecResult> =>
+export const defaultExecutor: CommandExecutor = (command, args, options) =>
   new Promise((resolvePromise) => {
-    let stdout = "";
-    let stderr = "";
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
     let outBytes = 0;
     let errBytes = 0;
     let settled = false;
     let timedOut = false;
+    let truncated = false;
     let cleanupTimer: ReturnType<typeof setTimeout> | undefined;
 
-    const finish = (result: CommandExecResult): void => {
-      if (settled) {
-        return;
-      }
+    const getStdout = (): string => Buffer.concat(stdoutChunks).toString("utf8");
+    const getStderr = (): string => Buffer.concat(stderrChunks).toString("utf8");
+
+    const finish = (code: number | null, spawnError: string | null): void => {
+      if (settled) return;
       settled = true;
-      if (timer !== undefined) {
-        clearTimeout(timer);
-      }
-      if (cleanupTimer !== undefined) {
-        clearTimeout(cleanupTimer);
-      }
-      if (options.signal) {
-        options.signal.removeEventListener("abort", onAbort);
-      }
-      resolvePromise(result);
+      if (timer) clearTimeout(timer);
+      if (cleanupTimer) clearTimeout(cleanupTimer);
+      options.signal?.removeEventListener("abort", onAbort);
+      resolvePromise({
+        stdout: getStdout(),
+        stderr: getStderr(),
+        exitCode: code,
+        timedOut,
+        truncated,
+        spawnError,
+      });
     };
 
     const child = spawn(command, [...args], {
@@ -105,27 +164,25 @@ export const defaultCommandExecutor: CommandExecutor = (
     });
 
     const killChild = (): void => {
-      if (settled || cleanupTimer !== undefined) {
-        return;
-      }
-      terminateProcessTree(child.pid);
-      if (!child.killed) {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // Process may have exited concurrently.
-        }
+      if (settled || cleanupTimer) return;
+      const killPromise = terminateTree(child.pid);
+      if (process.platform === "win32") {
+        void killPromise.finally(() => {
+          try { child.kill("SIGKILL"); } catch { /* ignore */ }
+        });
+      } else {
+        try { child.kill("SIGKILL"); } catch { /* ignore */ }
       }
       cleanupTimer = setTimeout(() => {
         child.stdout?.destroy();
         child.stderr?.destroy();
         child.unref();
-        finish({
-          stdout,
-          stderr,
-          exitCode: null,
-          timedOut: true,
-          spawnError: null,
+        const safety = new Promise<void>((r) => {
+          const t = setTimeout(r, 2_000);
+          t.unref();
+        });
+        void Promise.race([killPromise, safety]).finally(() => {
+          finish(null, null);
         });
       }, TIMEOUT_CLEANUP_GRACE_MS);
       cleanupTimer.unref();
@@ -136,463 +193,269 @@ export const defaultCommandExecutor: CommandExecutor = (
       killChild();
     };
 
-    const timer =
-      options.timeoutMs > 0
-        ? setTimeout(() => {
-            timedOut = true;
-            killChild();
-          }, options.timeoutMs)
-        : undefined;
+    const timer = options.timeoutMs > 0
+      ? setTimeout(() => { timedOut = true; killChild(); }, options.timeoutMs)
+      : undefined;
 
     if (options.signal) {
-      if (options.signal.aborted) {
-        onAbort();
-      } else {
-        options.signal.addEventListener("abort", onAbort, { once: true });
-      }
+      if (options.signal.aborted) onAbort();
+      else options.signal.addEventListener("abort", onAbort, { once: true });
     }
 
     child.stdout?.on("data", (chunk: Buffer) => {
-      if (outBytes >= options.maxOutputBytes) {
+      if (outBytes + chunk.length > options.maxOutputBytes) {
+        truncated = true;
+        killChild();
         return;
       }
-      const remaining = options.maxOutputBytes - outBytes;
-      const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
-      outBytes += slice.length;
-      stdout += slice.toString("utf8");
+      outBytes += chunk.length;
+      stdoutChunks.push(chunk);
     });
 
     child.stderr?.on("data", (chunk: Buffer) => {
-      if (errBytes >= options.maxOutputBytes) {
-        return;
-      }
-      const remaining = options.maxOutputBytes - errBytes;
-      const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+      if (errBytes >= options.maxOutputBytes) return;
+      const slice = chunk.subarray(0, options.maxOutputBytes - errBytes);
       errBytes += slice.length;
-      stderr += slice.toString("utf8");
+      stderrChunks.push(slice);
     });
 
-    child.on("error", (err: Error) => {
-      finish({
-        stdout,
-        stderr,
-        exitCode: null,
-        timedOut,
-        spawnError: err.message,
-      });
+    child.on("error", (err) => {
+      finish(null, err.message);
     });
-
-    child.on("close", (code: number | null) => {
-      finish({
-        stdout,
-        stderr,
-        exitCode: code,
-        timedOut,
-        spawnError: null,
-      });
+    child.on("close", (code) => {
+      finish(code, null);
     });
   });
 
-function finiteOrNull(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
-const WINDOWS_SHIM_JS_CANDIDATES = [
+const WINDOWS_SHIM_JS = [
   join("node_modules", "@wilson1030", "riglock", "bin", "riglock.js"),
   join("..", "@wilson1030", "riglock", "bin", "riglock.js"),
 ];
 
-export interface ResolvedCliInvocation {
-  readonly command: string | null;
-  readonly prefixArgs: readonly string[];
-  readonly error: string | null;
+function isFile(p: string): boolean {
+  try { return statSync(p).isFile(); } catch { return false; }
 }
 
-function isFile(filePath: string): boolean {
-  try {
-    return statSync(filePath).isFile();
-  } catch {
-    return false;
-  }
+function isExec(p: string): boolean {
+  if (!isFile(p)) return false;
+  if (process.platform === "win32") return true;
+  try { accessSync(p, constants.X_OK); return true; } catch { return false; }
 }
 
-function isExecutableFile(filePath: string): boolean {
-  if (!isFile(filePath)) {
-    return false;
-  }
-  if (process.platform === "win32") {
-    return true;
-  }
+function resolveJsFromShim(shimPath: string): string | null {
+  const dir = dirname(shimPath);
+  let content = "";
   try {
-    accessSync(filePath, constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function resolveJsFromCmdShim(shimPath: string): string | null {
-  const shimDir = dirname(shimPath);
-  for (const rel of WINDOWS_SHIM_JS_CANDIDATES) {
-    const candidate = resolve(shimDir, rel);
-    if (isFile(candidate)) {
-      return candidate;
-    }
-  }
-  try {
-    const content = readFileSync(shimPath, "utf8");
-    const match = /"(?:%dp0%|%~dp0)[\\/]([^"]+?riglock\.js)"/i.exec(content);
-    if (match && match[1]) {
-      const candidate = resolve(shimDir, match[1]);
-      if (isFile(candidate)) {
-        return candidate;
-      }
-    }
+    content = readFileSync(shimPath, "utf8");
   } catch {
     return null;
+  }
+  const m = /"(?:%dp0%|%~dp0)[\\/]([^"]+?riglock\.js)"/i.exec(content);
+  if (m?.[1]) {
+    const c = resolve(dir, m[1]);
+    if (isFile(c)) return c;
+  }
+  if (/riglock\.js/i.test(content)) {
+    for (const rel of WINDOWS_SHIM_JS) {
+      const c = resolve(dir, rel);
+      if (isFile(c)) return c;
+    }
   }
   return null;
 }
 
-function getPathValue(env: NodeJS.ProcessEnv): string {
-  for (const [key, val] of Object.entries(env)) {
-    if (key.toUpperCase() === "PATH" && typeof val === "string") {
-      return val;
-    }
-  }
-  return "";
+export interface ResolvedCli {
+  readonly command: string | null;
+  readonly prefixArgs: readonly string[];
+  readonly error: string | null;
+  readonly missing: boolean;
 }
 
 export function resolveCliInvocation(
-  command: string,
-  prefixArgs: readonly string[],
-  env: NodeJS.ProcessEnv,
+  command = "riglock",
+  prefixArgs: readonly string[] = [],
+  env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
-): ResolvedCliInvocation {
+): ResolvedCli {
   const trimmed = command.trim();
-  if (!trimmed) {
-    return { command: null, prefixArgs: [], error: "CLI command is empty." };
-  }
+  if (!trimmed) return { command: null, prefixArgs: [], error: "CLI command is empty.", missing: true };
+  const pathVal = Object.entries(env).find(([k]) => k.toUpperCase() === "PATH")?.[1] ?? "";
+  // Only accept absolute PATH directories so cwd changes never redirect the binary.
+  const dirs = pathVal
+    .split(delimiter)
+    .map((d) => d.trim().replace(/^"(.*)"$/, "$1"))
+    .filter((d) => d.length > 0 && isAbsolute(d));
 
   if (platform === "win32") {
     const ext = extname(trimmed).toLowerCase();
     if (ext === ".cmd" || ext === ".bat") {
-      const shimPath = isAbsolute(trimmed) ? trimmed : resolve(trimmed);
-      const jsEntry = existsSync(shimPath) ? resolveJsFromCmdShim(shimPath) : null;
-      if (jsEntry) {
-        return {
-          command: process.execPath,
-          prefixArgs: [jsEntry, ...prefixArgs],
-          error: null,
-        };
-      }
-      return {
-        command: null,
-        prefixArgs: [],
-        error: `Cannot launch Windows shim '${trimmed}' without a shell and no backing riglock.js entrypoint was found.`,
-      };
+      const shim = isAbsolute(trimmed) ? trimmed : resolve(trimmed);
+      const js = existsSync(shim) ? resolveJsFromShim(shim) : null;
+      return js
+        ? { command: process.execPath, prefixArgs: [js, ...prefixArgs], error: null, missing: false }
+        : { command: null, prefixArgs: [], error: `Cannot safely launch shim '${trimmed}'.`, missing: true };
     }
     if (trimmed === "riglock" && prefixArgs.length === 0) {
-      const pathDirs = getPathValue(env)
-        .split(delimiter)
-        .map((entry) => entry.trim().replace(/^"(.*)"$/, "$1"))
-        .filter((entry) => entry.length > 0);
-      for (const dir of pathDirs) {
-        const exeCandidate = join(dir, "riglock.exe");
-        if (isFile(exeCandidate)) {
-          return { command: exeCandidate, prefixArgs: [], error: null };
-        }
-        const cmdCandidate = join(dir, "riglock.cmd");
-        if (isFile(cmdCandidate)) {
-          const jsEntry = resolveJsFromCmdShim(cmdCandidate);
-          if (jsEntry) {
-            return { command: process.execPath, prefixArgs: [jsEntry], error: null };
-          }
+      for (const dir of dirs) {
+        const exe = join(dir, "riglock.exe");
+        if (isFile(exe)) return { command: exe, prefixArgs: [], error: null, missing: false };
+        const cmd = join(dir, "riglock.cmd");
+        if (isFile(cmd)) {
+          const js = resolveJsFromShim(cmd);
+          if (js) return { command: process.execPath, prefixArgs: [js], error: null, missing: false };
         }
       }
+      return { command: null, prefixArgs: [], error: "RigLock CLI not found on PATH.", missing: true };
     }
-    return { command: trimmed, prefixArgs, error: null };
+    return { command: trimmed, prefixArgs, error: null, missing: false };
   }
 
   if (trimmed === "riglock" && prefixArgs.length === 0) {
-    const pathDirs = getPathValue(env).split(delimiter).filter((entry) => entry.length > 0);
-    for (const dir of pathDirs) {
-      const candidate = join(dir, "riglock");
-      if (isExecutableFile(candidate)) {
-        return { command: candidate, prefixArgs: [], error: null };
-      }
+    for (const dir of dirs) {
+      const c = join(dir, "riglock");
+      if (isExec(c)) return { command: c, prefixArgs: [], error: null, missing: false };
     }
+    return { command: null, prefixArgs: [], error: "RigLock CLI not found on PATH.", missing: true };
   }
-  return { command: trimmed, prefixArgs, error: null };
+  return { command: trimmed, prefixArgs, error: null, missing: false };
 }
 
-function parseJsonObject(
-  result: CommandExecResult,
-  label: string,
-): { data: Record<string, unknown> | null; error: string | null } {
-  if (result.timedOut) {
-    return { data: null, error: `${label} timed out.` };
-  }
-  if (result.spawnError) {
-    return { data: null, error: `${label} failed to spawn: ${sanitizeText(result.spawnError)}` };
-  }
-  if (result.exitCode !== 0) {
-    const stderrNote = result.stderr.trim() ? `: ${sanitizeText(result.stderr)}` : "";
-    const codeLabel = result.exitCode === null ? "signal/unknown" : String(result.exitCode);
-    return { data: null, error: `${label} exited with code ${codeLabel}${stderrNote}` };
-  }
-  const trimmed = result.stdout.trim();
-  if (trimmed.length === 0) {
-    const stderrNote = result.stderr.trim() ? `: ${sanitizeText(result.stderr)}` : "";
-    return { data: null, error: `${label} produced empty output${stderrNote}` };
-  }
-  let parsed: unknown;
+export interface RunnerOptions {
+  readonly cliCommand?: string;
+  readonly cliPrefixArgs?: readonly string[];
+  readonly env?: NodeJS.ProcessEnv;
+  readonly exec?: CommandExecutor;
+  readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
+}
+
+const RELATIVE_PATH_ENV_KEYS = new Set([
+  "RIGLOCK_HOME",
+  "RIGLOCK_WORKTREE_ROOT",
+  "RIGLOCK_TASK_STATE_ROOT",
+  "PED_TASK_STATE_ROOT",
+  "RIGLOCK_HMAC_KEY_FILE",
+  "PED_HMAC_KEY_FILE",
+]);
+
+function canonicalizeExpectedRoot(repoRoot: string): string {
   try {
-    parsed = JSON.parse(trimmed);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return { data: null, error: `${label} returned malformed JSON: ${msg}` };
+    return realpathSync.native(repoRoot);
+  } catch {
+    return repoRoot;
   }
-  if (!isRecord(parsed)) {
-    return { data: null, error: `${label} returned non-object JSON.` };
-  }
-  return { data: parsed, error: null };
 }
 
-export class RigLockCliClient {
-  private readonly command: string;
-  private readonly prefixArgs: readonly string[];
-  private readonly timeoutMs: number;
-  private readonly maxOutputBytes: number;
-  private readonly env: NodeJS.ProcessEnv;
-  private readonly exec: CommandExecutor;
-  private readonly usesCustomExec: boolean;
-
-  constructor(options: CliClientOptions = {}) {
-    this.command = options.cliCommand ?? "riglock";
-    this.prefixArgs = options.cliPrefixArgs ?? [];
-    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    this.maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
-    this.env = options.env ?? buildScrubbedEnv();
-    this.exec = options.exec ?? defaultCommandExecutor;
-    this.usesCustomExec = options.exec !== undefined;
+function resolveEnvPathsAgainstRepo(env: NodeJS.ProcessEnv, baseDir: string): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = { ...env };
+  for (const key of Object.keys(out)) {
+    const val = out[key];
+    if (val === undefined || !RELATIVE_PATH_ENV_KEYS.has(key.toUpperCase())) continue;
+    if (!val || val.startsWith("~") || isAbsolute(val)) continue;
+    out[key] = resolve(baseDir, val);
   }
+  return out;
+}
 
-  private run(
-    repoPath: string,
-    subArgs: readonly string[],
-    signal?: AbortSignal,
-  ): Promise<CommandExecResult> {
-    let command = this.command;
-    let prefixArgs = this.prefixArgs;
-    if (!this.usesCustomExec) {
-      const resolved = resolveCliInvocation(this.command, this.prefixArgs, this.env);
-      if (!resolved.command) {
-        return Promise.resolve({
-          stdout: "",
-          stderr: "",
-          exitCode: null,
-          timedOut: false,
-          spawnError: resolved.error ?? `Unable to resolve CLI command '${this.command}'.`,
-        });
-      }
-      command = resolved.command;
-      prefixArgs = resolved.prefixArgs;
-    }
-    return this.exec(command, [...prefixArgs, ...subArgs], {
-      cwd: repoPath,
-      timeoutMs: this.timeoutMs,
-      maxOutputBytes: this.maxOutputBytes,
-      env: this.env,
-      signal,
+export async function runSnapshotCli(
+  repoRoot: string,
+  options: RunnerOptions & { readonly details?: boolean } = {},
+): Promise<{ snapshot: RigLockSnapshot; error: string | null; cliMissing: boolean }> {
+  const canonicalRoot = canonicalizeExpectedRoot(repoRoot);
+  const env = resolveEnvPathsAgainstRepo(options.env ?? buildScrubbedEnv(), canonicalRoot);
+  const resolved = resolveCliInvocation(options.cliCommand ?? "riglock", options.cliPrefixArgs ?? [], env);
+  if (!resolved.command) {
+    const err = resolved.error ?? "RigLock CLI unavailable.";
+    return { snapshot: makeUnavailableSnapshot(canonicalRoot, err), error: err, cliMissing: resolved.missing };
+  }
+  const args = [...resolved.prefixArgs, "snapshot", "--repo", canonicalRoot, "--json"];
+  if (options.details) args.push("--details");
+  const exec = options.exec ?? defaultExecutor;
+  const res = await exec(resolved.command, args, {
+    cwd: trustedCwdForCli(resolved),
+    env,
+    timeoutMs: options.timeoutMs ?? SNAPSHOT_TIMEOUT_MS,
+    maxOutputBytes: MAX_OUTPUT_BYTES,
+    signal: options.signal,
+  });
+  if (res.truncated) {
+    const err = "riglock snapshot output exceeded 2 MiB limit.";
+    return { snapshot: makeUnavailableSnapshot(canonicalRoot, err), error: err, cliMissing: false };
+  }
+  if (res.timedOut) {
+    const err = options.signal?.aborted ? "riglock snapshot cancelled." : "riglock snapshot timed out.";
+    return { snapshot: makeUnavailableSnapshot(canonicalRoot, err), error: err, cliMissing: false };
+  }
+  if (res.spawnError) {
+    const err = `Failed to run riglock: ${sanitizeText(res.spawnError)}`;
+    return { snapshot: makeUnavailableSnapshot(canonicalRoot, err), error: err, cliMissing: /ENOENT/i.test(res.spawnError) };
+  }
+  const parsed = parseSnapshotJson(res.stdout, res.exitCode, canonicalRoot, canonicalRoot);
+  return { snapshot: parsed.snapshot, error: parsed.error, cliMissing: false };
+}
+
+export async function runStatsHtmlReportCli(
+  repoRoot: string,
+  options: RunnerOptions = {},
+): Promise<ReportResult> {
+  const canonicalRoot = canonicalizeExpectedRoot(repoRoot);
+  const env = resolveEnvPathsAgainstRepo(options.env ?? buildScrubbedEnv(), canonicalRoot);
+  const resolved = resolveCliInvocation(options.cliCommand ?? "riglock", options.cliPrefixArgs ?? [], env);
+  if (!resolved.command) {
+    return { status: "unavailable", error: resolved.error ?? "RigLock CLI unavailable." };
+  }
+  const tempDir = await mkdtemp(join(tmpdir(), "orca-riglock-report-"));
+  const htmlPath = join(tempDir, "riglock-report.html");
+  try {
+    const args = [...resolved.prefixArgs, "stats", "--repo", canonicalRoot, "--json", "--html", htmlPath];
+    const exec = options.exec ?? defaultExecutor;
+    const res = await exec(resolved.command, args, {
+      cwd: trustedCwdForCli(resolved),
+      env,
+      timeoutMs: options.timeoutMs ?? REPORT_TIMEOUT_MS,
+      maxOutputBytes: MAX_OUTPUT_BYTES,
+      signal: options.signal,
     });
-  }
-
-  async check(repoPath: string, signal?: AbortSignal): Promise<ParsedEnvelopeResult> {
-    const res = await this.run(
-      repoPath,
-      ["check", "--repo", repoPath, "--spine", "python", "--read-only", "--format", "json"],
-      signal,
-    );
     if (res.timedOut) {
-      return unmeasuredEnvelopeResult(`riglock check timed out after ${this.timeoutMs}ms.`);
+      return { status: "unavailable", error: options.signal?.aborted ? "Report cancelled." : "Report timed out (30s)." };
+    }
+    if (res.truncated) {
+      return { status: "too_large", error: "Report JSON output exceeded limit." };
     }
     if (res.spawnError) {
-      return unmeasuredEnvelopeResult(`riglock check failed to spawn: ${res.spawnError}`);
+      return { status: "unavailable", error: `Failed to run riglock stats: ${sanitizeText(res.spawnError)}` };
     }
-    if (res.exitCode === null) {
-      return unmeasuredEnvelopeResult("riglock check terminated abnormally without an exit code.");
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(res.stdout.trim());
+    } catch {
+      return { status: "unavailable", error: "riglock stats returned invalid JSON." };
     }
-    const parsed = parseEnvelopeJson(res.stdout);
-    if (!parsed.envelope) {
-      return parsed;
+    if (!isRecord(parsed)) {
+      return { status: "unavailable", error: "riglock stats output must be a JSON object." };
     }
-    const expectedExit = exitCodeForStatus(parsed.envelope.status);
-    if (res.exitCode !== expectedExit) {
-      return unmeasuredEnvelopeResult(
-        `riglock check exited ${res.exitCode}, inconsistent with envelope status '${parsed.envelope.status}' (expected ${expectedExit}).`,
-      );
+    if (res.exitCode === 1 && parsed.ledger_verified === false) {
+      return { status: "unverified", error: "Ledger integrity verification failed (UNVERIFIED). Report discarded." };
     }
-    return parsed;
-  }
-
-  async stats(repoPath: string, signal?: AbortSignal): Promise<RigLockStatsSnapshot> {
-    const res = await this.run(repoPath, ["stats", "--repo", repoPath, "--json"], signal);
-    const { data, error } = parseJsonObject(res, "riglock stats");
-    if (!data) {
-      return {
-        ok: false,
-        window: null,
-        generatedAt: null,
-        ledgerVerified: null,
-        firstPassRate: null,
-        recurrenceRate: null,
-        gateCatchRate: null,
-        medianCheckMs: null,
-        error,
-      };
+    if (res.exitCode !== 0 || parsed.ledger_verified !== true) {
+      return { status: "unavailable", error: `Report failed integrity gate (exit=${String(res.exitCode)}).` };
     }
-    return {
-      ok: true,
-      window: typeof data.window === "string" ? data.window : null,
-      generatedAt: typeof data.generated_at === "string" ? data.generated_at : null,
-      ledgerVerified: typeof data.ledger_verified === "boolean" ? data.ledger_verified : null,
-      firstPassRate: finiteOrNull(data.first_pass_rate),
-      recurrenceRate: finiteOrNull(data.recurrence_rate),
-      gateCatchRate: finiteOrNull(data.gate_catch_rate),
-      medianCheckMs: finiteOrNull(data.median_check_ms),
-      error: null,
-    };
-  }
-
-  async hotspots(
-    repoPath: string,
-    limit = 5,
-    signal?: AbortSignal,
-  ): Promise<HotspotsSnapshot> {
-    const capped = Math.max(1, Math.min(5, Math.floor(limit)));
-    const res = await this.run(
-      repoPath,
-      ["hotspots", "--repo", repoPath, "--limit", String(capped), "--json"],
-      signal,
-    );
-    const { data, error } = parseJsonObject(res, "riglock hotspots");
-    if (!data) {
-      return { ok: false, commitsAnalyzed: 0, hotspots: [], error };
+    const st = await lstat(htmlPath);
+    if (!st.isFile() || st.isSymbolicLink()) {
+      return { status: "unavailable", error: "Generated HTML report is not a regular file." };
     }
-    if (data.schema !== undefined && data.schema !== HOTSPOTS_SCHEMA) {
-      return {
-        ok: false,
-        commitsAnalyzed: 0,
-        hotspots: [],
-        error: `Unexpected hotspots schema '${sanitizeText(data.schema)}'.`,
-      };
+    if (st.size >= MAX_REPORT_BRIDGE_BYTES) {
+      return { status: "too_large", error: "Generated HTML report exceeds the 1 MiB Orca bridge limit." };
     }
-    const rawList = Array.isArray(data.hotspots) ? data.hotspots : [];
-    const items: HotspotItem[] = [];
-    for (const entry of rawList) {
-      if (!isRecord(entry) || typeof entry.path !== "string") {
-        continue;
-      }
-      items.push({
-        path: sanitizeText(entry.path, 200),
-        commits: finiteOrNull(entry.commits) ?? 0,
-        addedLines: finiteOrNull(entry.added_lines) ?? 0,
-        deletedLines: finiteOrNull(entry.deleted_lines) ?? 0,
-        churnLines: finiteOrNull(entry.churn_lines) ?? 0,
-        fixCommits: finiteOrNull(entry.fix_commits) ?? 0,
-        riskScore: finiteOrNull(entry.risk_score) ?? 0,
-      });
-      if (items.length >= capped) {
-        break;
-      }
+    const html = await readFile(htmlPath, "utf8");
+    const response: ReportResult = { status: "ok", html, filename: "riglock-report.html" };
+    if (Buffer.byteLength(JSON.stringify(response), "utf8") >= MAX_REPORT_BRIDGE_BYTES) {
+      return { status: "too_large", error: "Generated HTML report exceeds the 1 MiB Orca bridge limit." };
     }
-    return {
-      ok: true,
-      commitsAnalyzed: finiteOrNull(data.commits_analyzed) ?? 0,
-      hotspots: items,
-      error: null,
-    };
-  }
-
-  async packs(repoPath: string, signal?: AbortSignal): Promise<PacksSnapshot> {
-    const res = await this.run(repoPath, ["pack", "list", "--repo", repoPath, "--json"], signal);
-    const { data, error } = parseJsonObject(res, "riglock pack list");
-    if (!data) {
-      return { ok: false, packs: [], error };
-    }
-    const rawPacks = Array.isArray(data.packs) ? data.packs : [];
-    const packs: FailurePackItem[] = [];
-    for (const entry of rawPacks) {
-      if (!isRecord(entry) || typeof entry.pack_id !== "string") {
-        continue;
-      }
-      const rawMode = entry.mode;
-      const mode: FailurePackItem["mode"] =
-        rawMode === "shadow" || rawMode === "enforce" ? rawMode : "unknown";
-      packs.push({
-        packId: sanitizeText(entry.pack_id, 64),
-        title: sanitizeText(entry.title ?? entry.pack_id, 120),
-        description: sanitizeText(entry.description ?? "", 240),
-        mode,
-        defaultMode: typeof entry.default_mode === "string" ? entry.default_mode : "shadow",
-        ruleCount: Array.isArray(entry.rules) ? entry.rules.length : 0,
-      });
-    }
-    return { ok: true, packs, error: null };
-  }
-
-  async claims(repoPath: string, signal?: AbortSignal): Promise<ClaimsSnapshot> {
-    const res = await this.run(repoPath, ["claim", "list", "--repo", repoPath, "--json"], signal);
-    const { data, error } = parseJsonObject(res, "riglock claim list");
-    if (!data) {
-      return { ok: false, claims: [], error };
-    }
-    const rawClaims = Array.isArray(data.claims) ? data.claims : [];
-    const claims: ScopeClaimItem[] = [];
-    for (const entry of rawClaims) {
-      if (!isRecord(entry) || typeof entry.claim_id !== "string") {
-        continue;
-      }
-      const paths = Array.isArray(entry.paths)
-        ? entry.paths.filter((p): p is string => typeof p === "string")
-        : [];
-      claims.push({
-        claimId: sanitizeText(entry.claim_id, 64),
-        owner: sanitizeText(entry.owner ?? "", 64),
-        issueOrPr: sanitizeText(entry.issue_or_pr ?? "", 64),
-        paths,
-        acquiredAt: finiteOrNull(entry.acquired_at) ?? 0,
-        expiresAt: finiteOrNull(entry.expires_at) ?? 0,
-        status: typeof entry.status === "string" ? entry.status : "unknown",
-      });
-    }
-    return { ok: true, claims, error: null };
-  }
-
-  async landQueue(repoPath: string, signal?: AbortSignal): Promise<LandQueueSnapshot> {
-    const res = await this.run(repoPath, ["land", "list", "--repo", repoPath, "--json"], signal);
-    const { data, error } = parseJsonObject(res, "riglock land list");
-    if (!data) {
-      return { ok: false, entries: [], error };
-    }
-    const rawEntries = Array.isArray(data.entries) ? data.entries : [];
-    const entries: LandQueueEntry[] = [];
-    for (const entry of rawEntries) {
-      if (!isRecord(entry) || typeof entry.entry_id !== "string") {
-        continue;
-      }
-      entries.push({
-        seq: finiteOrNull(entry.seq) ?? 0,
-        entryId: sanitizeText(entry.entry_id, 64),
-        candidateRef: sanitizeText(entry.candidate_ref ?? "", 120),
-        targetBranch: sanitizeText(entry.target_branch ?? "", 80),
-        owner: sanitizeText(entry.owner ?? "", 64),
-        issueOrPr: sanitizeText(entry.issue_or_pr ?? "", 64),
-        status: typeof entry.status === "string" ? entry.status : "unknown",
-        updatedAt: finiteOrNull(entry.updated_at) ?? 0,
-      });
-    }
-    return { ok: true, entries, error: null };
+    return response;
+  } catch (err) {
+    return { status: "unavailable", error: sanitizeText(err instanceof Error ? err.message : String(err)) };
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }
 }

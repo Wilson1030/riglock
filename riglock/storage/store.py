@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import sqlite3
+import struct
 import tempfile
 import time
 from collections.abc import Iterator, Mapping
@@ -19,6 +20,209 @@ from typing import Any
 
 DEFAULT_TTL_SEC = 60.0
 BUSY_TIMEOUT_MS = 5000
+MAX_ZERO_WRITE_DB_BYTES = 32 * 1024 * 1024
+MAX_ZERO_WRITE_WAL_BYTES = 32 * 1024 * 1024
+MAX_ZERO_WRITE_EXPANDED_BYTES = 64 * 1024 * 1024
+
+
+def _wal_checksum(data: bytes, s0: int, s1: int, big_endian: bool) -> tuple[int, int]:
+    fmt = ">II" if big_endian else "<II"
+    for off in range(0, len(data), 8):
+        x0, x1 = struct.unpack_from(fmt, data, off)
+        s0 = (s0 + x0 + s1) & 0xFFFFFFFF
+        s1 = (s1 + x1 + s0) & 0xFFFFFFFF
+    return s0, s1
+
+
+def _overlay_wal_bytes(
+    db_bytes: bytearray,
+    wal_bytes: bytes,
+    *,
+    max_expanded_bytes: int = MAX_ZERO_WRITE_EXPANDED_BYTES,
+) -> bool:
+    """Apply committed SQLite WAL frames onto an in-memory DB buffer without disk writes.
+
+    Returns True if at least one committed transaction frame was overlaid, False if the WAL
+    is valid/empty with zero committed frames. Raises sqlite3.DatabaseError on corrupt headers
+    or bounded-size violations instead of silently serving stale main DB contents.
+    """
+    if len(wal_bytes) == 0:
+        return False
+    if len(wal_bytes) < 32 or len(db_bytes) < 100:
+        raise sqlite3.DatabaseError("Corrupted or truncated SQLite WAL/DB header.")
+    magic, _fmt, page_size, _ckpt, salt1, salt2, ck0, ck1 = struct.unpack_from(">IIIIIIII", wal_bytes, 0)
+    if magic not in (0x377F0682, 0x377F0683):
+        raise sqlite3.DatabaseError("Invalid SQLite WAL magic.")
+    if page_size < 512 or page_size > 65536 or (page_size & (page_size - 1)) != 0:
+        raise sqlite3.DatabaseError(f"Invalid SQLite WAL page size: {page_size}.")
+    raw_db_pg = struct.unpack_from(">H", db_bytes, 16)[0]
+    db_page_size = 65536 if raw_db_pg == 1 else raw_db_pg
+    if db_page_size != page_size:
+        raise sqlite3.DatabaseError("SQLite WAL page size does not match main database.")
+    big_endian = magic == 0x377F0683
+    s0, s1 = _wal_checksum(wal_bytes[:24], 0, 0, big_endian)
+    if (s0, s1) != (ck0, ck1):
+        raise sqlite3.DatabaseError("SQLite WAL header checksum mismatch.")
+
+    pending: dict[int, bytes] = {}
+    committed: dict[int, bytes] = {}
+    committed_pages = len(db_bytes) // page_size
+    off = 32
+    frame_len = 24 + page_size
+    while off + frame_len <= len(wal_bytes):
+        pgno, db_size, fs1, fs2, fck0, fck1 = struct.unpack_from(">IIIIII", wal_bytes, off)
+        if (fs1, fs2) != (salt1, salt2):
+            break
+        s0, s1 = _wal_checksum(wal_bytes[off : off + 8], s0, s1, big_endian)
+        page_data = wal_bytes[off + 24 : off + frame_len]
+        s0, s1 = _wal_checksum(page_data, s0, s1, big_endian)
+        if (s0, s1) != (fck0, fck1):
+            break
+        if pgno >= 1:
+            pending[pgno] = page_data
+        if db_size > 0:
+            if db_size > max_expanded_bytes // page_size:
+                raise sqlite3.DatabaseError("SQLite WAL expanded database exceeds size bound.")
+            committed.update(pending)
+            pending.clear()
+            committed_pages = db_size
+        off += frame_len
+
+    if not committed:
+        return False
+
+    needed = committed_pages * page_size
+    if needed > max_expanded_bytes:
+        raise sqlite3.DatabaseError("SQLite WAL expanded database exceeds size bound.")
+    if len(db_bytes) < needed:
+        db_bytes.extend(b"\x00" * (needed - len(db_bytes)))
+    elif len(db_bytes) > needed:
+        del db_bytes[needed:]
+    for pgno, page_data in committed.items():
+        start = (pgno - 1) * page_size
+        if start + page_size <= len(db_bytes):
+            db_bytes[start : start + page_size] = page_data
+    return True
+
+
+def _ensure_contained_regular_file(path: Path, allowed_root: Path) -> Path:
+    is_junction = bool(getattr(path, "is_junction", lambda: False)())
+    if path.is_symlink() or is_junction:
+        raise sqlite3.DatabaseError(f"Refusing symlink/junction SQLite file: {path.name}")
+    parent = path.parent
+    parent_is_junction = bool(getattr(parent, "is_junction", lambda: False)())
+    if parent.is_symlink() or parent_is_junction:
+        raise sqlite3.DatabaseError(f"Refusing symlink/junction SQLite parent directory: {parent.name}")
+    root_resolved = allowed_root.resolve()
+    resolved = path.resolve()
+    try:
+        resolved.relative_to(root_resolved)
+    except ValueError as exc:
+        raise sqlite3.DatabaseError(f"SQLite file escapes allowed directory: {path.name}") from exc
+    if not resolved.is_file():
+        raise sqlite3.DatabaseError(f"SQLite path is not a regular file: {path.name}")
+    return resolved
+
+
+def _verify_stat_unchanged(
+    target: Path,
+    db_before: os.stat_result,
+    wal_candidate: Path,
+    wal_before: os.stat_result | None,
+) -> None:
+    try:
+        db_after = target.stat()
+    except OSError as exc:
+        raise sqlite3.DatabaseError("state changed during read") from exc
+    if (db_before.st_ino, db_before.st_size, db_before.st_mtime_ns) != (
+        db_after.st_ino, db_after.st_size, db_after.st_mtime_ns
+    ):
+        raise sqlite3.DatabaseError("state changed during read")
+    if wal_before is None:
+        if wal_candidate.exists() or wal_candidate.is_symlink():
+            raise sqlite3.DatabaseError("state changed during read")
+        return
+    try:
+        wal_after = wal_candidate.stat()
+    except OSError as exc:
+        raise sqlite3.DatabaseError("state changed during read") from exc
+    if (wal_before.st_ino, wal_before.st_size, wal_before.st_mtime_ns) != (
+        wal_after.st_ino, wal_after.st_size, wal_after.st_mtime_ns
+    ):
+        raise sqlite3.DatabaseError("state changed during read")
+
+
+@contextmanager
+def open_sqlite_zero_write(
+    db_path: Path,
+    *,
+    allowed_root: Path | None = None,
+    max_db_bytes: int = MAX_ZERO_WRITE_DB_BYTES,
+    max_wal_bytes: int = MAX_ZERO_WRITE_WAL_BYTES,
+    max_expanded_bytes: int = MAX_ZERO_WRITE_EXPANDED_BYTES,
+) -> Iterator[sqlite3.Connection]:
+    """Open a SQLite DB (including live WAL frames) with strictly zero disk writes.
+
+    Never creates temp files, directories, or `-shm` sidecars. Validates containment under
+    *allowed_root*, file/expansion bounds, and WAL header integrity.
+    """
+    root_dir = (allowed_root if allowed_root is not None else db_path.parent).resolve()
+    target = _ensure_contained_regular_file(db_path, root_dir)
+    wal_candidate = target.with_name(target.name + "-wal")
+    wal_exists = wal_candidate.exists() or wal_candidate.is_symlink()
+    if wal_exists:
+        wal = _ensure_contained_regular_file(wal_candidate, root_dir)
+        wal_before = wal.stat()
+    else:
+        wal = wal_candidate
+        wal_before = None
+
+    db_before = target.stat()
+    if db_before.st_size > max_db_bytes:
+        raise sqlite3.DatabaseError("SQLite database exceeds zero-write size bound.")
+    if wal_before is not None and wal_before.st_size > max_wal_bytes:
+        raise sqlite3.DatabaseError("SQLite WAL file exceeds zero-write size bound.")
+
+    if wal_before is None or wal_before.st_size == 0:
+        with closing(sqlite3.connect(f"{target.as_uri()}?mode=ro&immutable=1", uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            yield conn
+            _verify_stat_unchanged(target, db_before, wal_candidate, wal_before)
+        return
+
+    db_bytes = bytearray(target.read_bytes())
+    wal_bytes = wal.read_bytes()
+    _verify_stat_unchanged(target, db_before, wal_candidate, wal_before)
+
+    has_committed = _overlay_wal_bytes(db_bytes, wal_bytes, max_expanded_bytes=max_expanded_bytes)
+    if not has_committed:
+        with closing(sqlite3.connect(":memory:")) as mem_conn:
+            deserialize = getattr(mem_conn, "deserialize", None)
+            if deserialize is not None:
+                if len(db_bytes) >= 100 and db_bytes[18] == 2 and db_bytes[19] == 2:
+                    db_bytes[18] = 1
+                    db_bytes[19] = 1
+                mem_conn.row_factory = sqlite3.Row
+                deserialize(bytes(db_bytes))
+                yield mem_conn
+                return
+        # Python 3.10 fallback without sqlite3.Connection.deserialize: apply post-yield stat checks.
+        with closing(sqlite3.connect(f"{target.as_uri()}?mode=ro&immutable=1", uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            yield conn
+            _verify_stat_unchanged(target, db_before, wal_candidate, wal_before)
+        return
+
+    if len(db_bytes) >= 100 and db_bytes[18] == 2 and db_bytes[19] == 2:
+        db_bytes[18] = 1
+        db_bytes[19] = 1
+    with closing(sqlite3.connect(":memory:")) as conn:
+        deserialize = getattr(conn, "deserialize", None)
+        if deserialize is None:
+            raise sqlite3.OperationalError("In-memory WAL read requires Python 3.11+")
+        conn.row_factory = sqlite3.Row
+        deserialize(bytes(db_bytes))
+        yield conn
 
 
 @contextmanager

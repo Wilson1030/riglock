@@ -208,29 +208,47 @@ def verify_authorization_ticket(
         return True, "ok"
 
     # // CHANGED: Linked worktrees share a single atomic nonce ledger.
-    common = subprocess.run(
-        ["git", "rev-parse", "--git-common-dir"], cwd=root, env=scrubbed_env(),
-        capture_output=True, text=True, encoding="utf-8",
-    )
+    try:
+        common = subprocess.run(
+            ["git", "rev-parse", "--git-common-dir"], cwd=root, env=scrubbed_env(),
+            capture_output=True, text=True, encoding="utf-8", timeout=10.0, check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"Cannot resolve Git common directory for authorization: {exc}"
     if common.returncode == 0 and common.stdout.strip():
         db_path = (root / common.stdout.strip()).resolve() / "riglock" / "nonces.db"
     elif (root / ".git").exists() or "not a git repository" not in common.stderr.lower():
         return False, "Cannot resolve Git common directory for authorization."
     else:
         db_path = root / ".riglock" / "state.db"
-    if consume or db_path.is_file():
+    if consume:
         from riglock.storage.store import LeaseContentionError, StateStore
 
         try:
             store = StateStore(db_path)
-            if consume:
-                if not store.consume_nonce(nonce):
-                    return False, "Authorization ticket nonce has already been consumed."
-                if already_consumed_nonces is not None:
-                    already_consumed_nonces.add(nonce)
-            elif store.is_nonce_consumed(nonce):
+            if not store.consume_nonce(nonce):
                 return False, "Authorization ticket nonce has already been consumed."
+            if already_consumed_nonces is not None:
+                already_consumed_nonces.add(nonce)
         except LeaseContentionError as exc:
             return False, f"Authorization ticket nonce store busy: {exc}"
+    elif db_path.exists() or db_path.is_symlink():
+        import sqlite3
+        from riglock.storage.store import open_sqlite_zero_write
+
+        try:
+            with open_sqlite_zero_write(db_path, allowed_root=db_path.parent) as conn:
+                tbl = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='used_nonces'",
+                ).fetchone()
+                if tbl is not None:
+                    row = conn.execute(
+                        "SELECT 1 FROM used_nonces WHERE nonce = ?",
+                        (nonce,),
+                    ).fetchone()
+                    if row is not None:
+                        return False, "Authorization ticket nonce has already been consumed."
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            return False, f"Authorization ticket nonce store unreadable: {exc}"
 
     return True, "ok"

@@ -56,7 +56,12 @@ _BOOL_CONFIG_KEYS = frozenset({"update_check", "auto_update", "update_notify"})
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
 _NULLISH = frozenset({"", "none", "null", "nil"})
-_SEMVER_RE = re.compile(r"^[vV]?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
+_NUM_ID = r"(?:0|[1-9][0-9]*)"
+_PRE_ID = r"(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+_SEMVER_RE = re.compile(
+    rf"^[vV]?({_NUM_ID})\.({_NUM_ID})\.({_NUM_ID})(?:-({_PRE_ID}(?:\.{_PRE_ID})*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+)
+_STABLE_SEMVER_RE = re.compile(rf"^[vV]?({_NUM_ID})\.({_NUM_ID})\.({_NUM_ID})$")
 
 _JOURNAL_KEYS = (
     "last_attempt_at",
@@ -95,49 +100,70 @@ def updater_lock_path() -> Path:
     return _riglock_home() / "updater.lock"
 
 
-def parse_semver(version: str) -> tuple[int, int, int] | None:
-    """Parse MAJOR.MINOR.PATCH (optional leading 'v' and trailing prerelease/build)."""
+def parse_semver_key(version: str) -> tuple[int, int, int, int, tuple[tuple[int, int, str], ...]] | None:
+    """Parse strict SemVer 2.0.0 into a total-order comparison key (including prerelease)."""
     if not isinstance(version, str):
         return None
     m = _SEMVER_RE.match(version.strip())
     if not m:
         return None
-    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    core = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    pre_raw = m.group(4)
+    if not pre_raw:
+        return (core[0], core[1], core[2], 1, ())
+    ids: list[tuple[int, int, str]] = []
+    for ident in pre_raw.split("."):
+        if ident.isascii() and ident.isdigit():
+            ids.append((0, int(ident), ""))
+        else:
+            ids.append((1, 0, ident))
+    return (core[0], core[1], core[2], 0, tuple(ids))
+
+
+def parse_semver(version: str) -> tuple[int, int, int] | None:
+    """Parse strict MAJOR.MINOR.PATCH (optional leading 'v' and trailing prerelease/build)."""
+    key = parse_semver_key(version)
+    return (key[0], key[1], key[2]) if key is not None else None
 
 
 def is_newer_version(latest: str, current: str) -> bool:
-    """Return True iff both versions parse as semver and latest > current."""
-    lat = parse_semver(latest)
-    cur = parse_semver(current)
+    """Return True iff both versions parse as strict SemVer and latest > current."""
+    lat = parse_semver_key(latest)
+    cur = parse_semver_key(current)
     if lat is None or cur is None:
         return False
     return lat > cur
 
 
-def classify_update_tier(current: str, latest: str) -> str:
-    """Classify update tier: 'none', 'minor' (silent eligible), or 'major' (consent required).
+def is_stable_semver(version: str) -> bool:
+    """Return True iff version is strict stable X.Y.Z without prerelease, build suffixes, or leading zeros."""
+    return isinstance(version, str) and bool(_STABLE_SEMVER_RE.match(version.strip()))
 
-    Pre-1.0 rule: patch within same 0.N.* line is 'minor'; cross-0.N is 'major'.
-    Post-1.0 rule: minor/patch within same M.* line is 'minor'; cross-M is 'major'.
+
+def classify_update_tier(current: str, latest: str) -> str:
+    """Classify update tier: 'none', 'minor' (stable patch-only silent eligible), or 'major' (consent required).
+
+    Strict patch-only policy: only stable same major.minor with higher patch qualifies as 'minor'.
+    Prereleases, minor bumps (0.N -> 0.(N+1), 1.N -> 1.(N+1)), and major bumps require explicit consent.
     """
-    cur = parse_semver(current)
-    lat = parse_semver(latest)
+    cur = parse_semver_key(current)
+    lat = parse_semver_key(latest)
     if cur is None or lat is None or lat <= cur:
         return "none"
-    if cur[0] == 0 and lat[0] == 0:
-        return "minor" if lat[1] == cur[1] else "major"
-    return "minor" if lat[0] == cur[0] else "major"
+    if not is_stable_semver(latest):
+        return "major"
+    return "minor" if (lat[0] == cur[0] and lat[1] == cur[1] and lat[2] > cur[2]) else "major"
 
 
 def is_pinned_blocking(latest: str, pinned_version: str | None) -> bool:
     """Return True iff pinned_version is valid semver and latest > pinned_version."""
     if not isinstance(pinned_version, str) or not pinned_version.strip():
         return False
-    p_tup = parse_semver(pinned_version)
-    l_tup = parse_semver(latest)
-    if p_tup is None or l_tup is None:
+    p_key = parse_semver_key(pinned_version)
+    l_key = parse_semver_key(latest)
+    if p_key is None or l_key is None:
         return False
-    return l_tup > p_tup
+    return l_key > p_key
 
 
 def _env_truthy(env: Mapping[str, str], key: str) -> bool:
@@ -920,6 +946,7 @@ def run_self_upgrade(
     journal = load_journal()
 
     # Protocol handler MUST NEVER trust URI version args; only honors journal major_offer!
+    protocol_offer: str | None = None
     if from_protocol is not None:
         offer = journal.get("major_offer")
         offered_ver = str(offer.get("version") or "").strip().lstrip("vV") if isinstance(offer, dict) else ""
@@ -929,6 +956,7 @@ def run_self_upgrade(
                 "install_method": method,
                 "error": "No valid major update offer found in updater journal.",
             }
+        protocol_offer = offered_ver
         accept_major = offered_ver
 
     info = check_for_update(current_version=current_version, offline=offline, force=not (offline or cached))
@@ -954,11 +982,21 @@ def run_self_upgrade(
             "message": f"Detected ephemeral npx install ({current_version} -> {latest}). Run: npx {NPM_PACKAGE}@{latest}",
         }
 
+    target_exact = str(latest).strip().lstrip("vV")
+    if protocol_offer is not None and target_exact != protocol_offer:
+        return {
+            **info,
+            "status": "major_consent_required",
+            "tier": classify_update_tier(current_version, str(latest)),
+            "error": f"Protocol offer mismatch: journal offered {protocol_offer}, latest is {target_exact}.",
+            "message": f"Update target {target_exact} does not match offered version {protocol_offer}.",
+        }
+
     # Tier gate: major / cross-0.N NEVER installs silently or with generic --yes
     tier = classify_update_tier(current_version, str(latest))
     if tier == "major":
         accepted = (accept_major or "").strip().lstrip("vV")
-        if not accepted or parse_semver(accepted) != parse_semver(str(latest)):
+        if not accepted or accepted != target_exact:
             return {
                 **info,
                 "status": "major_consent_required",
@@ -1054,7 +1092,8 @@ def maybe_notify_update(
                     journal_dirty = True
                     notified = True
 
-        if journal_dirty:
+        no_auto_update = _env_truthy(os.environ, "RIGLOCK_NO_AUTO_UPDATE")
+        if journal_dirty and not no_auto_update:
             save_journal(journal)
 
         # 2. On TTY, show persistent one-line reminder if cached update is newer
@@ -1081,6 +1120,7 @@ def maybe_notify_update(
             and not dry_run
             and not is_ci_env()
             and not _env_truthy(os.environ, "RIGLOCK_NO_UPDATE_CHECK")
+            and not _env_truthy(os.environ, "RIGLOCK_NO_AUTO_UPDATE")
             and cfg.get("update_check", True)
         ):
             method = detect_install_method()

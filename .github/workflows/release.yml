@@ -1,0 +1,143 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag (e.g. v0.6.0) to verify and stage as draft"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify tag matches package.json, pyproject.toml, and riglock/__init__.py
+        id: version
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag || '' }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          python -B - <<'PY'
+          import json, os, re, subprocess, tomllib
+          from pathlib import Path
+
+          tag = (os.environ.get("INPUT_TAG") or os.environ["REF_NAME"]).strip()
+          if not re.fullmatch(r"v\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", tag):
+              raise SystemExit(f"Invalid release tag format: {tag!r}")
+          if os.environ.get("EVENT_NAME") == "workflow_dispatch":
+              check_ref = subprocess.run(
+                  ["git", "show-ref", "--verify", "--quiet", f"refs/tags/{tag}"],
+                  check=False,
+              )
+              if check_ref.returncode != 0:
+                  raise SystemExit(f"Manual dispatch tag does not resolve to refs/tags/{tag}")
+          expected = tag[1:]
+
+          pkg_ver = json.loads(Path("package.json").read_text(encoding="utf-8"))["version"]
+          py_ver = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          init_text = Path("riglock/__init__.py").read_text(encoding="utf-8")
+          m = re.search(r'^__version__\s*=\s*"([^"]+)"', init_text, re.M)
+          init_ver = m.group(1) if m else ""
+
+          if not (pkg_ver == py_ver == init_ver == expected):
+              raise SystemExit(
+                  f"Version mismatch: tag={expected}, package.json={pkg_ver}, "
+                  f"pyproject.toml={py_ver}, riglock/__init__.py={init_ver}"
+              )
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"tag={tag}\n")
+              fh.write(f"version={expected}\n")
+          print(f"Verified release version: {tag}")
+          PY
+
+      - name: Validate plugins/orca-riglock manifest
+        shell: bash
+        run: |
+          python -B - <<'PY'
+          import json
+          from pathlib import Path
+
+          manifest = json.loads(Path("plugins/orca-riglock/orca-plugin.json").read_text(encoding="utf-8"))
+          assert manifest["manifestVersion"] == 2
+          assert manifest["id"] == "orca-riglock"
+          assert manifest["execution"] == "trusted-worker"
+          assert manifest["main"] == "src/worker.ts"
+          assert "hooks" not in manifest.get("contributes", {})
+          caps = {c["kind"] for c in manifest["capabilities"]}
+          assert caps == {"workspace:read", "workspace:write", "agent:read", "notifications:show"}, caps
+          pkg = json.loads(Path("plugins/orca-riglock/package.json").read_text(encoding="utf-8"))
+          assert not pkg.get("dependencies"), "Runtime dependencies forbidden in plugins/orca-riglock"
+          print("Validated plugins/orca-riglock manifest:", manifest["version"])
+          PY
+
+      - name: Build Node CLI and verify npm pack
+        run: npm ci && npm run build && npm pack --dry-run
+
+      - name: Build and verify release archives
+        run: python -B scripts/build_release.py --output-dir dist-release --check
+
+      - name: Verify SHA256SUMS.txt contents
+        shell: bash
+        run: |
+          cd dist-release
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Upload verified release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: riglock-release-${{ steps.version.outputs.tag }}
+          path: dist-release/*
+          if-no-files-found: error
+
+  publish-release:
+    needs: build-and-verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: riglock-release-${{ needs.build-and-verify.outputs.tag }}
+          path: dist-release
+
+      - name: Create draft GitHub Release with verified assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build-and-verify.outputs.tag }}
+        run: |
+          gh release create "$TAG" dist-release/* \
+            --repo "$GH_REPO" \
+            --title "RigLock $TAG" \
+            --generate-notes \
+            --verify-tag \
+            --draft

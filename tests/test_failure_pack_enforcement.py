@@ -229,12 +229,8 @@ class TestFailurePackEnforcement(unittest.TestCase):
 
             orig_scan = git_gate._staged_failure_pack_violations
 
-            def _scan_then_enable(
-                staged_files: list[str],
-                source_loader: Any,
-                pack_ids: Any,
-            ) -> list[dict[str, Any]]:
-                hits = orig_scan(staged_files, source_loader, pack_ids)
+            def _scan_then_enable(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+                hits = orig_scan(*args, **kwargs)
                 failure_packs.save_pack_state(repo, {"python-pytest": "enforce"})
                 return hits
 

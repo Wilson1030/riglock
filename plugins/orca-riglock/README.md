@@ -1,56 +1,23 @@
-# `orca-riglock`
+# orca-riglock (v0.2.0)
 
-First-party thin shell plugin for Orca `>=1.4.248` implementing **RigLock Stage 3 Step 3.2**.
+Slim, read-only Orca plugin for RigLock (`riglock-snapshot-v1`), zero runtime npm dependencies.
 
-## Thin-Shell Contract
-
-`orca-riglock` contains **zero duplicated gate, risk, or acceptance policy logic**. It is a strictly read-only presentation and lifecycle shell that consumes:
-
-- `riglock check --repo <repo> --spine python --read-only --format json` (`riglock-envelope-v1`; never writes `events.jsonl`, `failures.jsonl`, or `tree_index.json`)
-- `riglock stats --repo <repo> --json` (`ledger_verified`, 4 verifiable KPIs)
-- `riglock hotspots --repo <repo> --limit 5 --json` (`riglock-hotspots-v1`)
-- `riglock pack list --repo <repo> --json` (Failure Packs / Shadow Gate mode)
-- `riglock claim list --repo <repo> --json` (active repo/issue Scope Claims; read-only, never creates `state.db`)
-- `riglock land list --repo <repo> --json` (single-writer merge queue entries; read-only, never creates `state.db`)
-- Bounded read-only tails of `<state_root>/<repo>-<hash>/checks/events.jsonl` and `failures.jsonl` using Unicode-preserving `Path.resolve()` parity with `riglock/tasks/ledger.py`
-
-All telemetry reads require exit code `0`. Gate checks verify the actual subprocess exit code against the canonical `riglock-envelope-v1` status map (`pass=0`, `fail/blocked=2`, `audit_required=3`, `error=1`). Unknown, inconsistent, signal-terminated, timed-out, or malformed responses fail closed to `UNMEASURED`.
-
-Acceptance mode is projected strictly from `status === "audit_required"` or `data.oracle_direct === true` — never inferred from `data.risk`.
-
-## Orca Plugin Surface (`orca-plugin.json`, `manifestVersion: 2`)
-
-- **Execution**: `trusted-worker` (`src/worker.ts`) + buildless `ui: "components"` panel (`src/panel.tsx`).
-- **1 Status-Bar Item** (`status`): updated via `statusBar.update` from `riglock-envelope-v1` (`PASS` / `FAIL` / `BLOCKED` / `AUDIT_REQUIRED` / `UNMEASURED`).
-- **1 Right-Sidebar Panel with 4 Cards** (`riglock-panel`):
-  1. **Gate & Acceptance State**: envelope status, coverage summary, canonical acceptance mode, separate risk label, `riglock land` badge, and Scope Claims badge.
-  2. **4 Verifiable KPIs**: `ledger_verified`, first-pass rate, recurrence rate, gate catch rate, and median check latency.
-  3. **Failure Ratchet & Hotspots Top 5**: `failures.jsonl` `needs_gate: true` alerts and `riglock hotspots --json` Top 5.
-  4. **Gate Health & Shadow Incubator**: Failure Pack modes (`shadow` / `enforce`), `events.jsonl` tail summary, and `ledger_verified` integrity badge.
-- **Events**: `workspace.changed`, `agent.status.changed`.
-- **Commands**: `refresh`.
+## Breaking Changes (v0.1.0 -> v0.2.0)
+- Removed `src/index.ts`, legacy `OrcaHostApi`, and `package.json` `dist/index.js` exports.
+- Removed `src/stateReader.ts` Windows path-hashing and JSONL tailing (only `buildScrubbedEnv` remains in `src/cliRunner.ts`).
+- Removed `src/cards.ts`, `src/hooks.ts` 6-way fan-out, and legacy `stats`/`hotspots`/`pack`/`claim`/`land` subprocess runners.
+- Added `workspace:write` (strictly for safe `editor.open` on validated repo-relative paths) and `notifications:show` (strictly for opt-in single-session same-worktree `done` recheck transitions from known `idle|pass` to `fail`).
+- Zero `contributes.hooks`, zero `terminal:send`, zero `storage:own`.
 
 ## Capabilities
+- `workspace:read`: focus tracking and local workspace lookup
+- `workspace:write`: `editor.open` only (plugin performs zero file writes)
+- `agent:read`: opt-in single-session same-worktree `agent.status.changed` (`state === "done"`)
+- `notifications:show`: one-time alert on opt-in `idle|pass -> fail` transition
 
-| Capability | Purpose |
-| --- | --- |
-| `workspace:read` | Discover workspace path and subscribe to `workspace.changed` |
-| `agent:read` | Subscribe to `agent.status.changed` to trigger read-only refresh on agent completion |
-
-No network requests, no credential access, no repo or ledger writes, and zero external npm runtime dependencies. On Windows, npm `.cmd` shims are resolved to their backing `riglock.js` and invoked with `node` and `shell: false` (never through `cmd.exe`).
-
-## Validation & Development
-
-```sh
-# Validate and render-check with the installed Orca CLI
-orca plugin validate plugins/orca-riglock --json
-orca plugin check plugins/orca-riglock --json
-
-# Strict TypeScript typecheck & Node unit tests (from repo root)
-npx tsc -p plugins/orca-riglock/tsconfig.json --noEmit
-npx tsc -p plugins/orca-riglock/tsconfig.test.json --noEmit
-npx tsc -p plugins/orca-riglock/tsconfig.test.json && node --test plugins/orca-riglock/dist/test-build/test/plugin.test.js
-
-# Python wrapper (manifest, read-only check parity, Unicode/PED_TASK_STATE_ROOT parity, Orca validate/check, npm pack hygiene)
-python -B -m unittest tests/test_orca_riglock_plugin.py -v
-```
+## Behavior
+- **Zero CLI on idle, focus switch, panel open, or same-workspace terminal changes.**
+- **Explicit Refresh** runs `riglock snapshot --repo <root> --json` (5s timeout, 2 MiB cap, `shell: false`, scrubbed env).
+- **Collaboration & Ledger** (collapsible) passes `--details` on first expand and displays independent `observed_at` and `source_status` values.
+- **Local HTML Report** runs `riglock stats --repo <root> --json --html <private-temp-file>` only on click, accepts only exit `0` + `ledger_verified: true`, deletes temp files immediately, and reveals a separate **Save HTML…** button calling `files.saveAs`.
+- **Fixed HTTPS links** (user click only): Star RigLock on GitHub and Install Full RigLock release page (`v0.6.0`).

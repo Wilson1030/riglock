@@ -3263,6 +3263,9 @@ def _staged_failure_pack_violations(
     staged_files: list[str],
     source_loader: Callable[[str], str],
     pack_ids: Sequence[str],
+    *,
+    scanned_paths: set[str] | None = None,
+    raw_size_loader: Callable[[str], int] | None = None,
 ) -> list[dict[str, Any]]:
     """Evaluate enforced Failure Packs against staged git index blob contents."""
     if not pack_ids:
@@ -3271,9 +3274,14 @@ def _staged_failure_pack_violations(
     for rel in staged_files:
         if not failure_packs.pack_matches_path(pack_ids, rel):
             continue
-        text = source_loader(rel).replace("\r\n", "\n")
-        if not failure_packs.is_scannable_text(text):
+        if raw_size_loader is not None and raw_size_loader(rel) > failure_packs.MAX_PACK_SCAN_BYTES:
             continue
+        raw_text = source_loader(rel)
+        if not failure_packs.is_scannable_text(raw_text):
+            continue
+        text = raw_text.replace("\r\n", "\n")
+        if scanned_paths is not None:
+            scanned_paths.add(normalize_posix_path(rel))
         for hit in failure_packs.evaluate_enabled_packs_on_text(pack_ids, rel, text):
             violations.append(_format_pack_gate_violation(hit))
     return violations
@@ -3386,6 +3394,124 @@ def _fix_noise(repo: Path, violations: list[dict[str, Any]], preview: bool, blob
     return changed
 
 
+def _applicable_staged_files(
+    staged_files: list[str],
+    added_lines: dict[str, set[int]],
+    policy: dict[str, Any],
+    enforced_packs: Sequence[str],
+    *,
+    scanned_pack_paths: set[str] | None = None,
+    hunk_paths: set[str] | None = None,
+) -> list[str]:
+    """Return staged files that had at least one applicable read-only check."""
+    try:
+        from riglock.harnesses import static_quality_gate
+    except ImportError:  # pragma: no cover - standalone script mode
+        import static_quality_gate  # type: ignore[no-redef]
+    compiled_rules = compile_custom_diff_rules(policy)
+    comment_noise_on = bool(policy.get("comment_noise", True))
+    applicable: list[str] = []
+    for rel in staged_files:
+        norm = normalize_posix_path(rel)
+        has_added = bool(added_lines.get(norm))
+        if norm.endswith(".py"):
+            applicable.append(norm)
+        elif is_anti_gaming_test_file(norm) and (hunk_paths is None or norm in hunk_paths):
+            applicable.append(norm)
+        elif _is_test_runner_config_file(norm) and has_added:
+            applicable.append(norm)
+        elif comment_noise_on and has_added and norm.endswith(static_quality_gate.COMMENT_SCAN_SUFFIXES):
+            applicable.append(norm)
+        elif (
+            enforced_packs
+            and failure_packs.pack_matches_path(enforced_packs, norm)
+            and (scanned_pack_paths is None or norm in scanned_pack_paths)
+        ):
+            applicable.append(norm)
+        elif has_added and compiled_rules and any(
+            any(pr.match(norm) for pr in path_regexes) for _rule, path_regexes, _rx in compiled_rules
+        ):
+            applicable.append(norm)
+    return applicable
+
+
+def evaluate_staged_read_only(
+    repo: Path,
+    raw: str,
+    cached_diff: str,
+    policy: dict[str, Any],
+    *,
+    source_override: dict[str, str] | None = None,
+    typecheck: bool = False,
+    require_tools: Sequence[str] = (),
+    run_toolchain: bool = True,
+) -> dict[str, Any]:
+    """Shared read-only staged evaluation used by both pre-commit check and snapshot."""
+    blobs = _snapshot_blobs(repo, raw, cached_diff)
+    staged_files = sorted(blobs)
+    if source_override is not None:
+        staged_loader: Callable[[str], str] = source_override.__getitem__
+    else:
+        staged_loader = _staged_source_loader(repo, blobs)
+    violations = _staged_syntax_errors(staged_files, staged_loader)
+    added_lines = collect_added_lines(repo, ("--cached",), diff_text=cached_diff)
+    authorized: list[dict[str, Any]] = []  # // CHANGED Consume once during signed recording.
+    violations.extend(check_anti_gaming(repo, ("--cached",), diff_text=cached_diff,
+                                        source_loader=staged_loader, authorized=authorized))
+    violations.extend(check_ast_anti_watering(repo, added_lines, staged_files, source_loader=staged_loader))
+    simp_v, _simp_w, _stats = check_ast_simplicity(
+        repo, policy, added_lines, staged_files, source_loader=staged_loader
+    )
+    violations.extend(simp_v)
+    if policy.get("comment_noise", True):
+        violations.extend(check_comment_noise(
+            repo, ("--cached",), diff_text=cached_diff, source_loader=staged_loader,
+        ))
+    violations.extend(check_custom_diff_rules(repo, policy, ("--cached",), diff_text=cached_diff))
+    enforced_packs, pack_digest = failure_packs.snapshot_pack_state(repo)
+    eval_packs = failure_packs.enforced_pack_ids(repo) if pack_digest == "unreadable" else enforced_packs
+    scanned_pack_paths: set[str] = set()
+
+    def _raw_blob_size(rel: str) -> int:
+        return int(git(repo, "cat-file", "-s", blobs[rel]).stdout.strip())
+
+    violations.extend(_staged_failure_pack_violations(
+        staged_files,
+        staged_loader,
+        eval_packs,
+        scanned_paths=scanned_pack_paths,
+        raw_size_loader=_raw_blob_size if source_override is None else None,
+    ))
+    if run_toolchain:
+        violations.extend(_staged_toolchain_violations(
+            repo, staged_files, policy,
+            typecheck=typecheck,
+            require_tools=list(require_tools),
+        ))
+    hunk_paths: set[str] = {
+        fp
+        for op, new_file, old_file, _ln, _text in iter_unified_diff_lines(repo, ("--cached",), diff_text=cached_diff)
+        if (fp := (new_file if op == "+" else (new_file or old_file)))
+    }
+    checked_files = _applicable_staged_files(
+        staged_files,
+        added_lines,
+        policy,
+        eval_packs,
+        scanned_pack_paths=scanned_pack_paths,
+        hunk_paths=hunk_paths,
+    )
+    return {
+        "blobs": blobs,
+        "staged_files": staged_files,
+        "checked_files": checked_files,
+        "violations": violations,
+        "authorized": authorized,
+        "pack_digest": pack_digest,
+        "source_loader": staged_loader,
+    }
+
+
 def cmd_pre_commit_check(a: argparse.Namespace) -> int:
     """Fast staged-files pre-commit check (syntax, anti-watering, simplicity, comments, rules, tools)."""
     repo = Path(a.repo).resolve()
@@ -3400,37 +3526,25 @@ def cmd_pre_commit_check(a: argparse.Namespace) -> int:
     if not raw:
         emit("ok", "", "", "pre-commit", "0 staged files", str(repo), fmt=fmt)
         return 0
-    blobs = _snapshot_blobs(repo, raw, cached_diff)
-    staged_files = sorted(blobs)
     policy = {} if hasattr(a, "snapshot") else _staged_policy(repo)
     change = tree_index._fingerprint(repo, raw.encode(), policy, read_only=read_only)
-
+    source_override: dict[str, str] | None = None
     if hasattr(a, "snapshot"):
-        _staged_loader = {staged_files[0]: str(a.source)}.__getitem__
-    else:
-        _staged_loader = _staged_source_loader(repo, blobs)
-    violations = _staged_syntax_errors(staged_files, _staged_loader)
-    added_lines = collect_added_lines(repo, ("--cached",), diff_text=cached_diff)
-    authorized: list[dict[str, Any]] = []  # // CHANGED Consume once during signed recording.
-    violations.extend(check_anti_gaming(repo, ("--cached",), diff_text=cached_diff,
-                                        source_loader=_staged_loader, authorized=authorized))
-    violations.extend(check_ast_anti_watering(repo, added_lines, staged_files, source_loader=_staged_loader))
-    simp_v, _simp_w, _stats = check_ast_simplicity(
-        repo, policy, added_lines, staged_files, source_loader=_staged_loader
-    )
-    violations.extend(simp_v)
-    if policy.get("comment_noise", True):
-        violations.extend(check_comment_noise(
-            repo, ("--cached",), diff_text=cached_diff, source_loader=_staged_loader,
-        ))
-    violations.extend(check_custom_diff_rules(repo, policy, ("--cached",), diff_text=cached_diff))
-    enforced_packs, pack_digest = failure_packs.snapshot_pack_state(repo)
-    violations.extend(_staged_failure_pack_violations(staged_files, _staged_loader, enforced_packs))
-    violations.extend(_staged_toolchain_violations(
-        repo, staged_files, policy,
+        prelim_blobs = _snapshot_blobs(repo, raw, cached_diff)
+        first_file = sorted(prelim_blobs)[0]
+        source_override = {first_file: str(a.source)}
+    eval_res = evaluate_staged_read_only(
+        repo, raw, cached_diff, policy,
+        source_override=source_override,
         typecheck=bool(getattr(a, "typecheck", False)),
         require_tools=list(getattr(a, "require_tool", None) or []),
-    ))
+    )
+    blobs: dict[str, str] = eval_res["blobs"]
+    staged_files: list[str] = eval_res["staged_files"]
+    violations: list[dict[str, Any]] = eval_res["violations"]
+    authorized: list[dict[str, Any]] = eval_res["authorized"]
+    pack_digest: str = eval_res["pack_digest"]
+    _staged_loader: Callable[[str], str] = eval_res["source_loader"]
     if not hasattr(a, "snapshot") and generation != tree_index.index_generation(repo):
         violations.append(make_violation("INDEX_CHANGED", ".", 0, "Index changed during validation.",
                                          "Retry the check against a stable index."))

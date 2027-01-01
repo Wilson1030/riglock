@@ -38,7 +38,12 @@ GITHUB_LATEST_URL = "https://api.github.com/repos/Wilson1030/RigLock/releases/la
 GITHUB_RELEASE_BASE = "https://github.com/Wilson1030/RigLock/releases/download"
 MANAGED_MARKER = ".riglock-managed-install"
 MANAGED_MARKER_VALUE = "riglock-installer-v1"
-_SEMVER_RE = re.compile(r"^[vV]?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
+_NUM_ID = r"(?:0|[1-9][0-9]*)"
+_PRE_ID = r"(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+_SEMVER_RE = re.compile(
+    rf"^[vV]?({_NUM_ID})\.({_NUM_ID})\.({_NUM_ID})(?:-({_PRE_ID}(?:\.{_PRE_ID})*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+)
+_STABLE_SEMVER_RE = re.compile(rf"^[vV]?({_NUM_ID})\.({_NUM_ID})\.({_NUM_ID})$")
 
 
 def _riglock_home() -> Path:
@@ -88,21 +93,46 @@ def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
-def _parse_semver(version: str) -> tuple[int, int, int] | None:
+def _parse_semver_key(version: str) -> tuple[int, int, int, int, tuple[tuple[int, int, str], ...]] | None:
     if not isinstance(version, str):
         return None
     m = _SEMVER_RE.match(version.strip())
-    return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+    if not m:
+        return None
+    core = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    pre_raw = m.group(4)
+    if not pre_raw:
+        return (core[0], core[1], core[2], 1, ())
+    ids: list[tuple[int, int, str]] = []
+    for ident in pre_raw.split("."):
+        if ident.isascii() and ident.isdigit():
+            ids.append((0, int(ident), ""))
+        else:
+            ids.append((1, 0, ident))
+    return (core[0], core[1], core[2], 0, tuple(ids))
+
+
+def _parse_semver(version: str) -> tuple[int, int, int] | None:
+    key = _parse_semver_key(version)
+    return (key[0], key[1], key[2]) if key is not None else None
+
+
+def _is_stable_semver(version: str) -> bool:
+    return isinstance(version, str) and bool(_STABLE_SEMVER_RE.match(version.strip()))
 
 
 def _classify_tier(current: str, latest: str) -> str:
-    cur = _parse_semver(current)
-    lat = _parse_semver(latest)
+    cur = _parse_semver_key(current)
+    lat = _parse_semver_key(latest)
     if cur is None or lat is None or lat <= cur:
         return "none"
-    if cur[0] == 0 and lat[0] == 0:
-        return "minor" if lat[1] == cur[1] else "major"
-    return "minor" if lat[0] == cur[0] else "major"
+    if not _is_stable_semver(latest):
+        return "major"
+    return "minor" if (lat[0] == cur[0] and lat[1] == cur[1] and lat[2] > cur[2]) else "major"
+
+
+def _no_auto_update_env() -> bool:
+    return os.environ.get("RIGLOCK_NO_AUTO_UPDATE", "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def is_process_alive(pid: int) -> bool:
@@ -418,8 +448,8 @@ def _handle_swap_mode(args: argparse.Namespace, home: Path, install_dir: Path, j
 def _record_pin_check(journal: dict[str, Any], pinned: Any, latest: str) -> bool:
     if not isinstance(pinned, str) or not pinned.strip():
         return False
-    p_tup, l_tup = _parse_semver(pinned), _parse_semver(latest)
-    if p_tup is not None and l_tup is not None and l_tup > p_tup:
+    p_key, l_key = _parse_semver_key(pinned), _parse_semver_key(latest)
+    if p_key is not None and l_key is not None and l_key > p_key:
         journal["last_result"] = "pinned"
         return True
     return False
@@ -443,6 +473,9 @@ def _record_minor_result(journal: dict[str, Any], res: dict[str, Any], args: arg
 
 
 def _handle_auto_mode(args: argparse.Namespace, home: Path, install_dir: Path, state_path: Path, state: dict[str, Any], journal: dict[str, Any]) -> dict[str, str] | None:
+    if _no_auto_update_env():
+        journal["last_result"] = "blocked_by_env"
+        return None
     if not state.get("update_check", True) or args.method in ("git-clone", "ephemeral", "unknown"):
         return None
     latest, source, headline = _fetch_latest_version(args.current_version)
@@ -456,7 +489,7 @@ def _handle_auto_mode(args: argparse.Namespace, home: Path, install_dir: Path, s
     tier = _classify_tier(args.current_version, latest)
     if tier == "none" or _record_pin_check(journal, state_fresh.get("pinned_version"), latest):
         return None
-    if tier == "major" or not bool(state_fresh.get("auto_update", False)):
+    if tier == "major" or not _is_stable_semver(latest) or not bool(state_fresh.get("auto_update", False)):
         journal["major_offer"] = {"version": latest, "current": args.current_version, "headline": headline, "offered_at": now_ts}
         journal["last_result"] = "offered"
         return {"kind": "major_available", "current_version": args.current_version, "latest_version": latest, "headline": headline} if tier == "major" else None
@@ -477,6 +510,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
+    if args.mode == "auto" and _no_auto_update_env():
+        return 0
     home = _riglock_home()
     state_path = home / "update_state.json"
     journal_path = home / "updater_journal.json"

@@ -1,236 +1,334 @@
-import startWorker, { deactivate as stopWorker, type WorkerViewPayload } from "../src/worker.js";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { existsSync, realpathSync } from "node:fs";
+import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join, toNamespacedPath } from "node:path";
-import { describe, it } from "node:test";
+import { join } from "node:path";
+import { afterEach, describe, it } from "node:test";
 import {
-  CMD_OPEN_PANEL,
-  CMD_REFRESH,
-  CMD_REFRESH_AND_OPEN,
-  ENVELOPE_SCHEMA,
-  HOTSPOTS_SCHEMA,
-  PLUGIN_ID,
-  RigLockCliClient,
-  STATUS_CHIP_ID,
-  SilentRefreshHook,
-  activate,
   buildScrubbedEnv,
-  deactivate,
-  parseEnvelopeJson,
-  readCheckTails,
-  renderStatusChip,
-  resolveChecksDir,
+  defaultExecutor,
   resolveCliInvocation,
-  type CommandExecResult,
-  type CommandExecutor,
-  type LifecycleEventName,
-  type OrcaHostApi,
-  type RightPanelCards,
-  type StatusBarChipModel,
-} from "../src/index.js";
+  runSnapshotCli,
+  runStatsHtmlReportCli,
+} from "../src/cliRunner.js";
+import {
+  GITHUB_REPO_URL,
+  INSTALL_RELEASE_URL,
+  MAX_REPORT_BRIDGE_BYTES,
+  SNAPSHOT_SCHEMA,
+  isSafeRepoRelativePath,
+  parseSnapshotJson,
+  type RigLockSnapshot,
+} from "../src/protocol.js";
 
-const SAMPLE_HEAD = "a".repeat(40);
+async function mkCanonicalTemp(prefix: string): Promise<string> {
+  return realpathSync.native(await mkdtemp(join(tmpdir(), prefix)));
+}
+import { renderStatusChip } from "../src/statusChip.js";
+import activate, {
+  configureWorkerForTests,
+  deactivate,
+  type OrcaWorkerLike,
+} from "../src/worker.js";
 
-function makeEnvelope(overrides: Record<string, unknown> = {}): string {
-  return JSON.stringify({
-    schema_version: ENVELOPE_SCHEMA,
+const DEMO_ROOT = process.platform === "win32" ? "C:\\repo\\demo" : "/repo/demo";
+const DEMO_OTHER_ROOT = process.platform === "win32" ? "C:\\repo\\other" : "/repo/other";
+const CLI_TEST_ROOT = process.platform === "win32" ? "C:\\repo" : "/repo";
+
+function makeSnapshot(overrides: Partial<RigLockSnapshot> = {}): RigLockSnapshot {
+  return {
+    schema: SNAPSHOT_SCHEMA,
+    repo_root: DEMO_ROOT,
+    observed_at: "2026-12-31T15:00:00Z",
+    head: "a".repeat(40),
+    unborn_head: false,
+    staged_fingerprint: "b".repeat(64),
+    policy_fingerprint: "c".repeat(64),
+    scope: "staged",
+    staged_files: 1,
+    checked_files: 1,
     status: "pass",
-    head: SAMPLE_HEAD,
-    timestamp: "2026-12-30T17:55:13Z",
-    coverage: {
-      invariants: "pass",
-      static_quality_gate: "pass",
-      mutation_probe: "skipped",
-    },
-    data: {
-      risk: "fast",
-      oracle_direct: true,
-      hmac_verified: true,
-      contract_capsule: {
-        schema: "riglock-contract-capsule-v1",
-        mutation: { status: "PASS" },
+    violation_count: 0,
+    violations: [],
+    remaining_violations: 0,
+    unavailable_reason: null,
+    ...overrides,
+  };
+}
+
+function createFakeOrca(
+  workspaces: Array<{ id: string; name?: string; path: string; hostId?: string | null }>,
+  initialFocusId: string | null = null,
+) {
+  const panelHandlers = new Map<string, (input: unknown, ctx?: { readonly signal?: AbortSignal }) => unknown>();
+  const commandHandlers = new Map<string, () => unknown>();
+  const eventHandlers = new Map<string, Array<(payload: unknown) => unknown>>();
+  const posted: Array<{ event: string; payload: unknown }> = [];
+  const calls: Array<{ method: string; params: unknown }> = [];
+  const logs: string[] = [];
+
+  const orca: OrcaWorkerLike = {
+    host: {
+      has: (m) =>
+        [
+          "workspace.readContext",
+          "workspace.list",
+          "statusBar.update",
+          "editor.open",
+          "notifications.show",
+        ].includes(m),
+      call: async (method, params) => {
+        calls.push({ method, params });
+        if (method === "workspace.readContext") return { workspaceId: initialFocusId };
+        if (method === "workspace.list") return { workspaces };
+        if (method === "editor.open") return { opened: true };
+        if (method === "notifications.show") return { delivered: true };
+        return { ok: true };
       },
     },
-    violations: [],
-    ...overrides,
-  });
-}
+    panels: {
+      handle: (name, handler) => {
+        panelHandlers.set(name, handler);
+        return { dispose: () => { panelHandlers.delete(name); } };
+      },
+      post: (event, payload) => { posted.push({ event, payload }); },
+    },
+    commands: {
+      register: (id, handler) => {
+        commandHandlers.set(id, handler);
+        return { dispose: () => { commandHandlers.delete(id); } };
+      },
+    },
+    events: {
+      on: (event, handler) => {
+        const list = eventHandlers.get(event) ?? [];
+        list.push(handler);
+        eventHandlers.set(event, list);
+        return { dispose: () => undefined };
+      },
+    },
+    log: (msg) => { logs.push(msg); },
+  };
 
-function makeOkResult(stdout: string, exitCode = 0): CommandExecResult {
   return {
-    stdout,
-    stderr: "",
-    exitCode,
-    timedOut: false,
-    spawnError: null,
+    orca,
+    panelHandlers,
+    commandHandlers,
+    posted,
+    calls,
+    logs,
+    emit: (event: string, payload: unknown) => {
+      for (const h of eventHandlers.get(event) ?? []) h(payload);
+    },
+    request: async (name: string, input?: unknown, ctx?: { readonly signal?: AbortSignal }) => {
+      const h = panelHandlers.get(name);
+      assert.ok(h, `Missing handler for ${name}`);
+      return await h(input, ctx);
+    },
+    flush: () => new Promise((r) => setTimeout(r, 20)),
   };
 }
 
-function makeMockExecutor(routes: Record<string, CommandExecResult>): {
-  exec: CommandExecutor;
-  calls: { command: string; args: readonly string[] }[];
-} {
-  const calls: { command: string; args: readonly string[] }[] = [];
-  const exec: CommandExecutor = async (command, args) => {
-    calls.push({ command, args });
-    const key = args[0] ?? "";
-    const sub = args[1] ?? "";
-    return (
-      routes[`${key} ${sub}`] ??
-      routes[key] ?? {
-        stdout: "",
-        stderr: `unmocked: ${args.join(" ")}`,
-        exitCode: 1,
-        timedOut: false,
-        spawnError: null,
-      }
-    );
-  };
-  return { exec, calls };
-}
-
-describe("riglock-envelope-v1 parser", () => {
-  it("parses all 5 canonical statuses accurately", () => {
-    const cases: Array<[string, string, number, boolean]> = [
-      ["pass", "PASS", 0, false],
-      ["fail", "FAIL", 2, false],
-      ["blocked", "BLOCKED", 2, false],
-      ["audit_required", "AUDIT_REQUIRED", 3, false],
-      ["error", "UNMEASURED", 1, true],
+describe("protocol parser & safety helpers", () => {
+  it("parses all valid statuses matching exit codes and rejects mismatches", () => {
+    const valid: Array<[Partial<RigLockSnapshot>, number]> = [
+      [{ status: "idle", staged_files: 0, checked_files: 0 }, 0],
+      [{ status: "pass", staged_files: 1, checked_files: 1 }, 0],
+      [
+        {
+          status: "fail",
+          staged_files: 1,
+          checked_files: 1,
+          violation_count: 1,
+          violations: [{ rule: "R1", path: "a.py", line: 1, message: "m", fix_hint: "" }],
+        },
+        1,
+      ],
+      [{ status: "stale", staged_files: 1, checked_files: 1 }, 2],
+      [{ status: "unavailable", staged_files: 0, checked_files: 0 }, 2],
     ];
-    for (const [rawStatus, expectedDisplay, expectedExit, expectedFailClosed] of cases) {
-      const parsed = parseEnvelopeJson(
-        makeEnvelope({
-          status: rawStatus,
-          data: rawStatus === "error" ? { error: "kernel boom" } : {},
-        }),
-      );
-      assert.equal(parsed.ok, true);
-      assert.equal(parsed.displayStatus, expectedDisplay);
-      assert.equal(parsed.exitCode, expectedExit);
-      assert.equal(parsed.failClosed, expectedFailClosed);
-      if (rawStatus === "error") {
-        assert.match(parsed.error ?? "", /kernel boom/);
-      } else {
-        assert.equal(parsed.error, null);
-      }
+    for (const [overrides, exitCode] of valid) {
+      const parsed = parseSnapshotJson(JSON.stringify(makeSnapshot(overrides)), exitCode, "/fb");
+      assert.equal(parsed.error, null);
+      assert.equal(parsed.snapshot.status, overrides.status);
     }
+
+    const mismatch = parseSnapshotJson(JSON.stringify(makeSnapshot({ status: "pass" })), 1, "/fb");
+    assert.ok(mismatch.error);
+    assert.equal(mismatch.snapshot.status, "unavailable");
+
+    const badSchema = parseSnapshotJson(JSON.stringify({ schema: "riglock-old-v0" }), 0, "/fb");
+    assert.ok(badSchema.error);
+    assert.equal(badSchema.snapshot.status, "unavailable");
+
+    const empty = parseSnapshotJson("   ", 0, "/fb");
+    assert.ok(empty.error);
+    assert.equal(empty.snapshot.status, "unavailable");
   });
 
-  it("fails closed to UNMEASURED on malformed or invalid envelopes", () => {
-    const badInputs = [
-      "",
-      "   ",
-      "{not json",
-      "[]",
-      "null",
-      JSON.stringify({ schema_version: "wrong-v0", status: "pass" }),
-      makeEnvelope({ status: "green" }),
-      makeEnvelope({ head: "not-a-sha" }),
-      makeEnvelope({ timestamp: "" }),
-      makeEnvelope({ coverage: { invariants: "unknown" } }),
-      makeEnvelope({ data: "bad" }),
-      makeEnvelope({ violations: "bad" }),
-      makeEnvelope({ violations: ["not-an-object"] }),
-    ];
-    for (const raw of badInputs) {
-      const parsed = parseEnvelopeJson(raw);
-      assert.equal(parsed.ok, false, `expected failure for ${raw}`);
-      assert.equal(parsed.displayStatus, "UNMEASURED");
-      assert.equal(parsed.failClosed, true);
-      assert.equal(parsed.envelope, null);
-      assert.ok((parsed.error ?? "").length > 0);
-    }
+  it("validates safe repo-relative paths and fixed HTTPS constants", () => {
+    assert.equal(isSafeRepoRelativePath("src/app.py"), true);
+    assert.equal(isSafeRepoRelativePath("../escape.py"), false);
+    assert.equal(isSafeRepoRelativePath("/etc/passwd"), false);
+    assert.equal(isSafeRepoRelativePath("C:\\Windows\\win.ini"), false);
+    assert.equal(isSafeRepoRelativePath("a/../../b.py"), false);
+    assert.equal(isSafeRepoRelativePath("."), false);
+    assert.equal(isSafeRepoRelativePath(""), false);
+    assert.equal(GITHUB_REPO_URL, "https://github.com/Wilson1030/riglock");
+    assert.equal(INSTALL_RELEASE_URL, "https://github.com/Wilson1030/riglock/releases/tag/v0.6.0");
   });
-});
 
-describe("exit code enforcement", () => {
-  it("fails closed when a real subprocess exits 7 after emitting a pass envelope and verified stats", async () => {
-    const passJson = JSON.stringify(makeEnvelope({ status: "pass" }));
-    const statsJson = JSON.stringify(
-      JSON.stringify({
-        window: "7d",
-        ledger_verified: true,
-        first_pass_rate: 1.0,
-        recurrence_rate: 0.0,
-        gate_catch_rate: 0.1,
-        median_check_ms: 50,
-      }),
-    );
-    const script =
-      `const cmd = process.argv[1];` +
-      `if (cmd === "check") process.stdout.write(${passJson});` +
-      `else if (cmd === "stats") process.stdout.write(${statsJson});` +
-      `else process.stdout.write("{}");` +
-      `process.exit(7);`;
-    const hook = new SilentRefreshHook({
-      repoPath: tmpdir(),
-      checksDir: join(tmpdir(), "nonexistent-exit7-dir"),
-      cliCommand: process.execPath,
-      cliPrefixArgs: ["-e", script],
-      timeoutMs: 5000,
+  it("scrubs secrets, retains key-file paths, and enforces no-auto-update env vars", () => {
+    const env = buildScrubbedEnv({
+      PATH: "/usr/bin",
+      OPENAI_API_KEY: "sk-secret",
+      GITHUB_TOKEN: "ghp_secret",
+      MY_CUSTOM_SECRET: "nope",
+      RIGLOCK_HMAC_SECRET: "nope",
+      RIGLOCK_HMAC_KEY_FILE: "/etc/riglock/hmac.key",
+      PED_HMAC_KEY_FILE: "/etc/ped/hmac.key",
+      LANG: "en_US.UTF-8",
     });
-    const { snapshot, chip, cards } = await hook.refresh();
-    assert.equal(chip.status, "UNMEASURED");
-    assert.equal(snapshot.check.ok, false);
-    assert.equal(snapshot.check.failClosed, true);
-    assert.match(snapshot.check.error ?? "", /exited 7/);
-    assert.equal(snapshot.stats.ok, false);
-    assert.equal(snapshot.stats.ledgerVerified, null);
-    assert.equal(cards[1].integrityBadge.value, "UNMEASURED");
-    assert.equal(snapshot.hotspots.ok, false);
-    assert.equal(snapshot.packs.ok, false);
-    assert.equal(snapshot.claims.ok, false);
-    assert.equal(snapshot.land.ok, false);
+    assert.equal(env.PATH, "/usr/bin");
+    assert.equal(env.LANG, "en_US.UTF-8");
+    assert.equal(env.OPENAI_API_KEY, undefined);
+    assert.equal(env.GITHUB_TOKEN, undefined);
+    assert.equal(env.MY_CUSTOM_SECRET, undefined);
+    assert.equal(env.RIGLOCK_HMAC_SECRET, undefined);
+    assert.equal(env.RIGLOCK_HMAC_KEY_FILE, "/etc/riglock/hmac.key");
+    assert.equal(env.PED_HMAC_KEY_FILE, "/etc/ped/hmac.key");
+    assert.equal(env.RIGLOCK_NO_UPDATE_CHECK, "1");
+    assert.equal(env.RIGLOCK_NO_AUTO_UPDATE, "1");
+    assert.equal(env.PYTHONDONTWRITEBYTECODE, "1");
   });
 
-  it("rejects mismatched exit codes and signal termination while preserving canonical failures", async () => {
-    const mismatches: Array<[string, number | null]> = [
-      ["pass", 2],
-      ["fail", 0],
-      ["blocked", 7],
-      ["audit_required", 0],
-      ["pass", null],
-    ];
-    for (const [status, exitCode] of mismatches) {
-      const client = new RigLockCliClient({
-        exec: async () => ({
-          stdout: makeEnvelope({ status }),
-          stderr: "",
-          exitCode,
-          timedOut: false,
-          spawnError: null,
+  it("rejects contradictory PASS payloads, repo_root mismatches, and contradictory details", () => {
+    const wrongRoot = parseSnapshotJson(
+      JSON.stringify(makeSnapshot({ repo_root: DEMO_OTHER_ROOT })),
+      0,
+      DEMO_ROOT,
+      DEMO_ROOT,
+    );
+    assert.equal(wrongRoot.snapshot.status, "unavailable");
+    assert.match(wrongRoot.error ?? "", /repo_root mismatch/);
+
+    const zeroCheckedPass = parseSnapshotJson(
+      JSON.stringify(makeSnapshot({ status: "pass", staged_files: 0, checked_files: 0 })),
+      0,
+      DEMO_ROOT,
+      DEMO_ROOT,
+    );
+    assert.equal(zeroCheckedPass.snapshot.status, "unavailable");
+
+    const checkedGtStaged = parseSnapshotJson(
+      JSON.stringify(makeSnapshot({ status: "pass", staged_files: 1, checked_files: 2 })),
+      0,
+      DEMO_ROOT,
+      DEMO_ROOT,
+    );
+    assert.equal(checkedGtStaged.snapshot.status, "unavailable");
+
+    const idleNonZero = parseSnapshotJson(
+      JSON.stringify(makeSnapshot({ status: "idle", staged_files: 1, checked_files: 0 })),
+      0,
+      DEMO_ROOT,
+      DEMO_ROOT,
+    );
+    assert.equal(idleNonZero.snapshot.status, "unavailable");
+
+    const failZeroViol = parseSnapshotJson(
+      JSON.stringify(makeSnapshot({ status: "fail", violation_count: 0 })),
+      1,
+      DEMO_ROOT,
+      DEMO_ROOT,
+    );
+    assert.equal(failZeroViol.snapshot.status, "unavailable");
+
+    const badLedger = parseSnapshotJson(
+      JSON.stringify(
+        makeSnapshot({
+          status: "pass",
+          ledger: {
+            observed_at: "2026-12-31T15:00:00Z",
+            source_status: "ok",
+            ledger_verified: false,
+            event_count: 1,
+            error: null,
+          },
         }),
-      });
-      const res = await client.check(tmpdir());
-      assert.equal(res.ok, false, `expected mismatch failure for ${status}/${String(exitCode)}`);
-      assert.equal(res.displayStatus, "UNMEASURED");
-      assert.equal(res.failClosed, true);
+      ),
+      0,
+      DEMO_ROOT,
+      DEMO_ROOT,
+    );
+    assert.equal(badLedger.snapshot.status, "unavailable");
+    assert.match(badLedger.error ?? "", /Contradictory ledger/);
+
+    const badRemaining = parseSnapshotJson(
+      JSON.stringify(makeSnapshot({ status: "fail", violation_count: 2, remaining_violations: 0 })),
+      1,
+      DEMO_ROOT,
+      DEMO_ROOT,
+    );
+    assert.equal(badRemaining.snapshot.status, "unavailable");
+
+    if (process.platform !== "win32") {
+      const backslashDiff = parseSnapshotJson(
+        JSON.stringify(makeSnapshot({ repo_root: "/a\\b" })),
+        0,
+        "/a/b",
+        "/a/b",
+      );
+      assert.equal(backslashDiff.snapshot.status, "unavailable");
+      assert.match(backslashDiff.error ?? "", /repo_root mismatch/);
+
+      const rootVsOther = parseSnapshotJson(
+        JSON.stringify(makeSnapshot({ repo_root: "/other" })),
+        0,
+        "/",
+        "/",
+      );
+      assert.equal(rootVsOther.snapshot.status, "unavailable");
+
+      const rootExact = parseSnapshotJson(
+        JSON.stringify(makeSnapshot({ repo_root: "/" })),
+        0,
+        "/",
+        "/",
+      );
+      assert.equal(rootExact.snapshot.status, "pass");
     }
 
-    const validCanonical: Array<[string, number, string]> = [
-      ["pass", 0, "PASS"],
-      ["fail", 2, "FAIL"],
-      ["blocked", 2, "BLOCKED"],
-      ["audit_required", 3, "AUDIT_REQUIRED"],
-      ["error", 1, "UNMEASURED"],
-    ];
-    for (const [status, exitCode, expected] of validCanonical) {
-      const client = new RigLockCliClient({
-        exec: async () => makeOkResult(makeEnvelope({ status }), exitCode),
-      });
-      const res = await client.check(tmpdir());
-      assert.equal(res.ok, true);
-      assert.equal(res.displayStatus, expected);
+    const emptyExpected = parseSnapshotJson(
+      JSON.stringify(makeSnapshot({ repo_root: "" })),
+      0,
+      "/repo/demo",
+      "",
+    );
+    assert.equal(emptyExpected.snapshot.status, "unavailable");
+
+    const relRoot = parseSnapshotJson(
+      JSON.stringify(makeSnapshot({ repo_root: "relative/repo" })),
+      0,
+      "relative/repo",
+      "relative/repo",
+    );
+    assert.equal(relRoot.snapshot.status, "unavailable");
+
+    // Audit 96c2246 #3: reject empty and relative repo_root even when expectedRoot is omitted.
+    for (const badRoot of ["", "relative"]) {
+      const noExpected = parseSnapshotJson(
+        JSON.stringify(makeSnapshot({ repo_root: badRoot })),
+        0,
+        DEMO_ROOT,
+      );
+      assert.equal(noExpected.snapshot.status, "unavailable", `badRoot=${JSON.stringify(badRoot)}`);
+      assert.match(noExpected.error ?? "", /non-empty absolute/);
     }
   });
-});
 
-describe("Windows CLI shim resolution", () => {
-  it("resolves riglock.cmd to node + riglock.js without a shell and fails closed without a backing script", async () => {
-    const root = await mkdtemp(join(tmpdir(), "orca-riglock-shim-"));
+  it("resolves Windows .cmd shim without shell and fails closed without backing script", async () => {
+    const root = await mkCanonicalTemp("riglock-shim-");
     try {
       const binDir = join(root, "node_modules", ".bin");
       const jsPath = join(root, "node_modules", "@wilson1030", "riglock", "bin", "riglock.js");
@@ -240,718 +338,1233 @@ describe("Windows CLI shim resolution", () => {
       const cmdPath = join(binDir, "riglock.cmd");
       await writeFile(cmdPath, `@"%dp0%\\..\\@wilson1030\\riglock\\bin\\riglock.js" %*\r\n`, "utf8");
 
-      const direct = resolveCliInvocation(cmdPath, [], {}, "win32");
-      assert.equal(direct.command, process.execPath);
-      assert.deepEqual(direct.prefixArgs, [jsPath]);
-      assert.equal(direct.error, null);
+      const ok = resolveCliInvocation(cmdPath, [], {}, "win32");
+      assert.equal(ok.command, process.execPath);
+      assert.deepEqual(ok.prefixArgs, [jsPath]);
+      assert.equal(ok.missing, false);
 
-      const fromPath = resolveCliInvocation("riglock", [], { PATH: binDir }, "win32");
-      assert.equal(fromPath.command, process.execPath);
-      assert.deepEqual(fromPath.prefixArgs, [jsPath]);
-
-      const orphanDir = await mkdtemp(join(tmpdir(), "orca-riglock-orphan-"));
-      try {
-        const orphanCmd = join(orphanDir, "riglock.cmd");
-        await writeFile(orphanCmd, "@echo boom\r\n", "utf8");
-        const orphan = resolveCliInvocation(orphanCmd, [], { Path: orphanDir + delimiter }, "win32");
-        assert.equal(orphan.command, null);
-        assert.match(orphan.error ?? "", /without a shell/);
-      } finally {
-        await rm(orphanDir, { recursive: true, force: true });
-      }
+      const brokenShim = join(root, "broken.cmd");
+      await writeFile(brokenShim, "@echo off\r\n", "utf8");
+      const bad = resolveCliInvocation(brokenShim, [], {}, "win32");
+      assert.equal(bad.command, null);
+      assert.equal(bad.missing, true);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
   });
 });
 
-describe("stateReader and environment scrubbing", () => {
-  it("strips secret env vars while retaining safe keys, HMAC key file path, and PED_TASK_STATE_ROOT", () => {
-    const env = buildScrubbedEnv({
-      PATH: "/usr/bin",
-      HOME: "/home/dev",
-      GITHUB_TOKEN: "ghp_secret",
-      GH_TOKEN: "gho_secret",
-      NPM_TOKEN: "npm_secret",
-      OPENAI_API_KEY: "sk-secret",
-      MY_CUSTOM_SECRET: "nope",
-      GIT_CONFIG_COUNT: "1",
-      RIGLOCK_HMAC_KEY_FILE: "/safe/key.bin",
-      RIGLOCK_TASK_STATE_ROOT: "/safe/state",
-      PED_TASK_STATE_ROOT: "/legacy/state",
-    });
-    assert.equal(env.PATH, "/usr/bin");
-    assert.equal(env.RIGLOCK_HMAC_KEY_FILE, "/safe/key.bin");
-    assert.equal(env.RIGLOCK_TASK_STATE_ROOT, "/safe/state");
-    assert.equal(env.PED_TASK_STATE_ROOT, "/legacy/state");
-    assert.equal(env.PYTHONUTF8, "1");
-    assert.equal(env.GITHUB_TOKEN, undefined);
-    assert.equal(env.GH_TOKEN, undefined);
-    assert.equal(env.NPM_TOKEN, undefined);
-    assert.equal(env.OPENAI_API_KEY, undefined);
-    assert.equal(env.MY_CUSTOM_SECRET, undefined);
-    assert.equal(env.GIT_CONFIG_COUNT, undefined);
-  });
+describe("statusChip", () => {
+  it("keeps honest tooltip and flags unverified ledger independently", () => {
+    const idleChip = renderStatusChip(null, false);
+    assert.equal(idleChip.text, "RigLock: IDLE");
+    assert.equal(idleChip.tooltip, "RigLock last staged check. Click to refresh.");
 
-  it("preserves Unicode alphanumerics in checks dir and supports legacy PED_TASK_STATE_ROOT", () => {
-    const dir = resolveChecksDir("/tmp/café", {
-      PED_TASK_STATE_ROOT: "/tmp/legacy-state",
-    });
-    assert.ok(dir.endsWith("checks"));
-    assert.ok(dir.includes("café-"), `expected Unicode repo name in ${dir}`);
-    assert.ok(dir.includes("legacy-state"));
-  });
-
-  it("reads events.jsonl and failures.jsonl tails safely with truncation and malformed lines", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "orca-riglock-tail-"));
-    try {
-      const eventLines = [
-        JSON.stringify({
-          prev_line_sha256: "0".repeat(64),
-          change: "c1",
-          passed: true,
-          elapsed_ms: 42,
-          timestamp: 1000,
-          failures: [],
-          override: false,
-          preview: false,
-        }),
-        "{broken-json",
-        JSON.stringify({
-          prev_line_sha256: "1".repeat(64),
-          change: "c2",
-          passed: false,
-          elapsed_ms: 120,
-          timestamp: 1001,
-          failures: [{ id: "2-1" }],
-          override: true,
-          preview: false,
-        }),
-      ];
-      const failureLines = [
-        JSON.stringify({
-          id: "1-1",
-          mode_id: "pre-commit",
-          check_id: "staged",
-          violation_code: "COMMENT_NOISE",
-          needs_gate: false,
-          file: "a.py",
-          example: "# loop over items",
-        }),
-        JSON.stringify({
-          id: "2-1",
-          mode_id: "pre-commit",
-          check_id: "staged",
-          violation_code: "COMMENT_NOISE",
-          needs_gate: true,
-          file: "b.py",
-          example: "# increment counter",
-        }),
-      ];
-      await writeFile(join(dir, "events.jsonl"), `${eventLines.join("\n")}\n`, "utf8");
-      await writeFile(join(dir, "failures.jsonl"), `${failureLines.join("\n")}\n`, "utf8");
-
-      const full = await readCheckTails("/unused", { checksDir: dir });
-      assert.equal(full.events.exists, true);
-      assert.equal(full.events.entries.length, 2);
-      assert.equal(full.events.malformedLines, 1);
-      assert.equal(full.failures.entries.length, 2);
-      assert.equal(full.failures.entries[1]?.needsGate, true);
-
-      const truncated = await readCheckTails("/unused", {
-        checksDir: dir,
-        maxBytes: 220,
-      });
-      assert.equal(truncated.events.truncated, true);
-      assert.equal(truncated.events.entries.length, 1);
-      assert.equal(truncated.events.entries[0]?.change, "c2");
-
-      const missing = await readCheckTails("/unused", {
-        checksDir: join(dir, "does-not-exist"),
-      });
-      assert.equal(missing.events.exists, false);
-      assert.equal(missing.events.error, null);
-      assert.equal(missing.failures.exists, false);
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-    }
-  });
-});
-
-describe("statusChip and 4 right-panel cards", () => {
-  it("renders status chip for all 5 statuses with ANSI sanitization and actions", () => {
-    const failEnv = parseEnvelopeJson(
-      makeEnvelope({
+    const failUnv = renderStatusChip(
+      makeSnapshot({
         status: "fail",
-        violations: [{ rule_id: "R1", file: "x.py", message: "\x1b[31mBad\x1b[0m" }],
+        violation_count: 3,
+        ledger: {
+          observed_at: "2026-12-31T15:00:00Z",
+          source_status: "unverified",
+          ledger_verified: false,
+          event_count: null,
+          error: "bad mac",
+        },
       }),
+      true,
     );
-    const chip = renderStatusChip(failEnv);
-    assert.equal(chip.id, STATUS_CHIP_ID);
-    assert.equal(chip.status, "FAIL");
-    assert.equal(chip.tone, "danger");
-    assert.equal(chip.text, "RigLock: FAIL (1)");
-    assert.equal(chip.headShort, "aaaaaaa");
-    assert.equal(chip.primaryAction.commandId, CMD_REFRESH_AND_OPEN);
-    assert.deepEqual(
-      chip.secondaryActions.map((a) => a.commandId),
-      [CMD_REFRESH, CMD_OPEN_PANEL],
-    );
-
-    const unmeasured = renderStatusChip(parseEnvelopeJson("{bad"));
-    assert.equal(unmeasured.status, "UNMEASURED");
-    assert.equal(unmeasured.tone, "muted");
-    assert.match(unmeasured.tooltip, /Malformed/);
-  });
-
-  it("never derives acceptance mode from data.risk alone", async () => {
-    for (const risk of ["standard", "high"]) {
-      const { exec } = makeMockExecutor({
-        check: makeOkResult(makeEnvelope({ status: "pass", data: { risk } }), 0),
-        stats: makeOkResult(JSON.stringify({ ledger_verified: true })),
-        hotspots: makeOkResult(
-          JSON.stringify({ schema: HOTSPOTS_SCHEMA, commits_analyzed: 0, hotspots: [] }),
-        ),
-        "pack list": makeOkResult(JSON.stringify({ packs: [] })),
-        "claim list": makeOkResult(JSON.stringify({ claims: [] })),
-        "land list": makeOkResult(JSON.stringify({ entries: [] })),
-      });
-      const hook = new SilentRefreshHook({
-        repoPath: tmpdir(),
-        checksDir: join(tmpdir(), "nonexistent-risk-dir"),
-        exec,
-      });
-      const { cards } = await hook.refresh();
-      assert.equal(cards[0].acceptance.mode, "unmeasured");
-      assert.equal(cards[0].acceptance.risk, risk);
-    }
-  });
-
-  it("renders all 4 cards with KPIs, Top 5 hotspots cap, needs_gate alerts, and pack modes", async () => {
-    const hotspots = Array.from({ length: 7 }, (_, i) => ({
-      path: `src/file${i}.ts`,
-      commits: 10 - i,
-      added_lines: 50,
-      deleted_lines: 10,
-      churn_lines: 60,
-      fix_commits: 2,
-      risk_score: 90 - i * 5,
-    }));
-
-    const { exec, calls } = makeMockExecutor({
-      check: makeOkResult(
-        makeEnvelope({
-          status: "audit_required",
-          data: {
-            risk: "high",
-            oracle_direct: false,
-            hmac_verified: true,
-            contract_capsule: { mutation: { status: "UNMEASURED" } },
-          },
-          violations: [
-            { rule_id: "AUDIT_NEEDED", file: "riglock/cli.py", message: "\x1b[33mCheck\x1b[0m" },
-          ],
-        }),
-        3,
-      ),
-      stats: makeOkResult(
-        JSON.stringify({
-          window: "7d",
-          generated_at: "2026-12-30T17:55:00Z",
-          ledger_verified: true,
-          first_pass_rate: 0.85,
-          recurrence_rate: 0.05,
-          gate_catch_rate: 0.25,
-          median_check_ms: 148.4,
-        }),
-      ),
-      hotspots: makeOkResult(
-        JSON.stringify({
-          status: "pass",
-          schema: HOTSPOTS_SCHEMA,
-          commits_analyzed: 50,
-          hotspots,
-        }),
-      ),
-      "pack list": makeOkResult(
-        JSON.stringify({
-          status: "pass",
-          packs: [
-            {
-              pack_id: "python-pytest",
-              title: "Python",
-              description: "Py rules",
-              default_mode: "shadow",
-              mode: "enforce",
-              rules: [{ rule_id: "PY_1" }, { rule_id: "PY_2" }],
-            },
-            {
-              pack_id: "ts-react",
-              title: "TS",
-              description: "TS rules",
-              default_mode: "shadow",
-              mode: "shadow",
-              rules: [{ rule_id: "TS_1" }],
-            },
-          ],
-        }),
-      ),
-      "claim list": makeOkResult(
-        JSON.stringify({
-          status: "ok",
-          claims: [
-            {
-              claim_id: "clm-1",
-              owner: "alice",
-              issue_or_pr: "#42",
-              paths: ["plugins/orca-riglock/**"],
-              acquired_at: 100,
-              expires_at: 9999999999,
-              status: "active",
-            },
-          ],
-        }),
-      ),
-      "land list": makeOkResult(
-        JSON.stringify({
-          status: "ok",
-          entries: [
-            {
-              seq: 1,
-              entry_id: "land-abc123",
-              candidate_ref: "feat/a",
-              target_branch: "main",
-              owner: "alice",
-              issue_or_pr: "#42",
-              status: "queued",
-              updated_at: 200,
-            },
-          ],
-        }),
-      ),
-    });
-
-    const dir = await mkdtemp(join(tmpdir(), "orca-riglock-cards-"));
-    try {
-      await writeFile(
-        join(dir, "events.jsonl"),
-        `${JSON.stringify({
-          prev_line_sha256: "0".repeat(64),
-          change: "c1",
-          passed: true,
-          elapsed_ms: 95,
-          timestamp: 1000,
-          failures: [],
-          override: false,
-          preview: false,
-        })}\n`,
-        "utf8",
-      );
-      await writeFile(
-        join(dir, "failures.jsonl"),
-        `${JSON.stringify({
-          id: "2-1",
-          mode_id: "pre-commit",
-          check_id: "staged",
-          violation_code: "WIN_HARDCODED_VENV_EXE",
-          needs_gate: true,
-          file: "foo.py",
-          example: ".venv/Scripts/python.exe",
-        })}\n`,
-        "utf8",
-      );
-
-      const hook = new SilentRefreshHook({
-        repoPath: dir,
-        checksDir: dir,
-        exec,
-      });
-      const { chip, cards } = await hook.refresh();
-
-      const checkCall = calls.find((c) => c.args[0] === "check");
-      assert.ok(checkCall);
-      assert.deepEqual(checkCall.args, [
-        "check",
-        "--repo",
-        dir,
-        "--spine",
-        "python",
-        "--read-only",
-        "--format",
-        "json",
-      ]);
-
-      assert.equal(chip.status, "AUDIT_REQUIRED");
-      assert.equal(cards.length, 4);
-
-      const [card1, card2, card3, card4] = cards;
-      assert.equal(card1.id, "gate-acceptance");
-      assert.equal(card1.status, "AUDIT_REQUIRED");
-      assert.equal(card1.acceptance.mode, "independent_audit");
-      assert.equal(card1.acceptance.capsulePresent, true);
-      assert.equal(card1.acceptance.capsuleMutationStatus, "UNMEASURED");
-      assert.equal(card1.landBadge.queued, 1);
-      assert.equal(card1.landBadge.latestEntryId, "land-abc123");
-      assert.equal(card1.claimBadge.activeCount, 1);
-      assert.equal(card1.violations[0]?.message, "Check");
-
-      assert.equal(card2.id, "kpis");
-      assert.equal(card2.integrityBadge.value, "VERIFIED");
-      assert.equal(card2.metrics[0]?.formatted, "85.0%");
-      assert.equal(card2.metrics[1]?.formatted, "5.0%");
-      assert.equal(card2.metrics[2]?.formatted, "25.0%");
-      assert.equal(card2.metrics[3]?.formatted, "148 ms");
-
-      assert.equal(card3.id, "ratchet-hotspots");
-      assert.equal(card3.needsGateCount, 1);
-      assert.equal(card3.alerts[0]?.violationCode, "WIN_HARDCODED_VENV_EXE");
-      assert.equal(card3.hotspots.length, 5);
-      assert.equal(card3.commitsAnalyzed, 50);
-
-      assert.equal(card4.id, "gate-health");
-      assert.equal(card4.integrityBadge.value, "VERIFIED");
-      assert.equal(card4.enforceCount, 1);
-      assert.equal(card4.shadowCount, 1);
-      assert.equal(card4.eventHealth.passed, 1);
-      assert.equal(card4.eventHealth.lastElapsedMs, 95);
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-    }
+    assert.equal(failUnv.text, "RigLock: FAIL (3) [UNVERIFIED]");
+    assert.equal(failUnv.tone, "danger");
+    assert.equal(failUnv.tooltip, "RigLock last staged check. Click to refresh.");
   });
 });
 
-describe("silent lifecycle hook and plugin activation", () => {
-  it("fails closed on real subprocess timeout without blocking", async () => {
-    const client = new RigLockCliClient({
+describe("cliRunner snapshot and HTML report", () => {
+  it("passes --details only when requested and handles truncation/timeout", async () => {
+    const seenArgs: Array<readonly string[]> = [];
+    const snap = await runSnapshotCli(CLI_TEST_ROOT, {
       cliCommand: process.execPath,
-      cliPrefixArgs: ["-e", "setTimeout(() => {}, 5000); //"],
-      timeoutMs: 80,
+      exec: async (_cmd, args) => {
+        seenArgs.push(args);
+        return {
+          stdout: JSON.stringify(makeSnapshot({ repo_root: CLI_TEST_ROOT, status: "idle", staged_files: 0, checked_files: 0 })),
+          stderr: "",
+          exitCode: 0,
+          timedOut: false,
+          truncated: false,
+          spawnError: null,
+        };
+      },
     });
-    const res = await client.check(tmpdir());
-    assert.equal(res.ok, false);
-    assert.equal(res.displayStatus, "UNMEASURED");
-    assert.equal(res.failClosed, true);
-    assert.match(res.error ?? "", /timed out/);
+    assert.equal(snap.snapshot.status, "idle");
+    assert.equal(seenArgs[0]?.includes("--details"), false);
+
+    await runSnapshotCli(CLI_TEST_ROOT, {
+      cliCommand: process.execPath,
+      details: true,
+      exec: async (_cmd, args) => {
+        seenArgs.push(args);
+        return {
+          stdout: JSON.stringify(makeSnapshot({ repo_root: CLI_TEST_ROOT, status: "pass" })),
+          stderr: "",
+          exitCode: 0,
+          timedOut: false,
+          truncated: false,
+          spawnError: null,
+        };
+      },
+    });
+    assert.equal(seenArgs[1]?.includes("--details"), true);
+
+    const truncated = await runSnapshotCli("/repo", {
+      cliCommand: process.execPath,
+      exec: async () => ({
+        stdout: "",
+        stderr: "",
+        exitCode: null,
+        timedOut: false,
+        truncated: true,
+        spawnError: null,
+      }),
+    });
+    assert.equal(truncated.snapshot.status, "unavailable");
+    assert.match(truncated.error ?? "", /2 MiB/);
   });
 
-  it("terminates descendant holding stdio open and settles within bounded cleanup", async () => {
-    const tempDir = await mkdtemp(join(tmpdir(), "orca-riglock-desc-"));
-    const pidFile = join(tempDir, "child.pid");
-    let childPid: number | null = null;
+  it("HTML report requires exit 0 + ledger_verified=true, deletes temp files, and enforces < 1 MiB cap", async () => {
+    let seenPath = "";
+    const okRes = await runStatsHtmlReportCli("/repo", {
+      cliCommand: process.execPath,
+      exec: async (_cmd, args) => {
+        seenPath = args[args.indexOf("--html") + 1] ?? "";
+        await writeFile(seenPath, "<html><body>ok</body></html>", "utf8");
+        return {
+          stdout: JSON.stringify({ ledger_verified: true }),
+          stderr: "",
+          exitCode: 0,
+          timedOut: false,
+          truncated: false,
+          spawnError: null,
+        };
+      },
+    });
+    assert.equal(okRes.status, "ok");
+    assert.equal(okRes.html, "<html><body>ok</body></html>");
+    assert.equal(existsSync(seenPath), false, "temp HTML file must be deleted after read");
+
+    let unvPath = "";
+    const unvRes = await runStatsHtmlReportCli("/repo", {
+      cliCommand: process.execPath,
+      exec: async (_cmd, args) => {
+        unvPath = args[args.indexOf("--html") + 1] ?? "";
+        await writeFile(unvPath, "<html>bad</html>", "utf8");
+        return {
+          stdout: JSON.stringify({ ledger_verified: false }),
+          stderr: "",
+          exitCode: 1,
+          timedOut: false,
+          truncated: false,
+          spawnError: null,
+        };
+      },
+    });
+    assert.equal(unvRes.status, "unverified");
+    assert.equal(unvRes.html, undefined);
+    assert.equal(existsSync(unvPath), false, "unverified temp HTML file must be deleted");
+
+    const bigRes = await runStatsHtmlReportCli("/repo", {
+      cliCommand: process.execPath,
+      exec: async (_cmd, args) => {
+        const p = args[args.indexOf("--html") + 1] ?? "";
+        await writeFile(p, "x".repeat(MAX_REPORT_BRIDGE_BYTES + 16), "utf8");
+        return {
+          stdout: JSON.stringify({ ledger_verified: true }),
+          stderr: "",
+          exitCode: 0,
+          timedOut: false,
+          truncated: false,
+          spawnError: null,
+        };
+      },
+    });
+    assert.equal(bigRes.status, "too_large");
+  });
+});
+
+describe("worker lifecycle, dedup, safe editor.open, and opt-in recheck", () => {
+  afterEach(() => {
+    deactivate();
+  });
+
+  it("runs zero CLI on activate, focus switch, panel getState, and same-workspace terminal change", async () => {
+    const wsDir = await mkCanonicalTemp("riglock-ws-");
     try {
-      const parentScript = [
-        "const { spawn } = require('node:child_process');",
-        "const fs = require('node:fs');",
-        "const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 5000)'], { stdio: 'inherit' });",
-        `fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid), 'utf8');`,
-        "setTimeout(() => {}, 5000);",
-      ].join(" ");
-      const started = Date.now();
-      const client = new RigLockCliClient({
+      let cliCalls = 0;
+      configureWorkerForTests({
         cliCommand: process.execPath,
-        cliPrefixArgs: ["-e", parentScript],
-        timeoutMs: 1000,
+        exec: async () => {
+          cliCalls += 1;
+          return {
+            stdout: JSON.stringify(makeSnapshot({ status: "idle", staged_files: 0, checked_files: 0 })),
+            stderr: "",
+            exitCode: 0,
+            timedOut: false,
+            truncated: false,
+            spawnError: null,
+          };
+        },
       });
-      const res = await client.check(tmpdir());
-      const elapsedMs = Date.now() - started;
-      assert.equal(res.ok, false);
-      assert.equal(res.displayStatus, "UNMEASURED");
-      assert.equal(res.failClosed, true);
-      assert.match(res.error ?? "", /timed out/);
-      assert.ok(elapsedMs < 1500, `expected bounded timeout cleanup, got ${elapsedMs}ms`);
+      const fake = createFakeOrca([{ id: "ws-1", name: "alpha", path: wsDir, hostId: "local" }], "ws-1");
+      activate(fake.orca);
+      await fake.request("riglock.getState");
+      fake.emit("workspace.changed", { context: { workspaceId: "ws-1" } });
+      await fake.flush();
+      const postedAfterFirst = fake.posted.length;
+      // Same-workspace terminal open/close/rename re-emits same (workspaceId, canonicalRoot)
+      fake.emit("workspace.changed", { context: { workspaceId: "ws-1" } });
+      await fake.flush();
+      assert.equal(cliCalls, 0);
+      assert.equal(fake.posted.length, postedAfterFirst);
+      deactivate();
+    } finally {
+      await rm(wsDir, { recursive: true, force: true });
+    }
+  });
 
-      assert.ok(existsSync(pidFile), "expected descendant PID file to be written before timeout");
-      childPid = Number(readFileSync(pidFile, "utf8").trim());
-      assert.ok(Number.isInteger(childPid) && childPid > 0, `invalid descendant PID: ${childPid}`);
+  it("drops late A->B->A responses and refuses remote workspaces", async () => {
+    const dirA = await mkCanonicalTemp("riglock-a-");
+    const dirB = await mkCanonicalTemp("riglock-b-");
+    try {
+      let releaseFirst!: () => void;
+      const firstGate = new Promise<void>((r) => { releaseFirst = r; });
+      let callCount = 0;
+      configureWorkerForTests({
+        cliCommand: process.execPath,
+        exec: async () => {
+          callCount += 1;
+          if (callCount === 1) await firstGate;
+          return {
+            stdout: JSON.stringify(
+              makeSnapshot({
+                repo_root: dirA,
+                status: callCount === 1 ? "fail" : "pass",
+                violation_count: callCount === 1 ? 2 : 0,
+              }),
+            ),
+            stderr: "",
+            exitCode: callCount === 1 ? 1 : 0,
+            timedOut: false,
+            truncated: false,
+            spawnError: null,
+          };
+        },
+      });
+      const fake = createFakeOrca(
+        [
+          { id: "ws-a", name: "A", path: dirA, hostId: "local" },
+          { id: "ws-b", name: "B", path: dirB, hostId: "local" },
+          { id: "ws-r", name: "R", path: dirB, hostId: "ssh:box" },
+        ],
+        "ws-a",
+      );
+      activate(fake.orca);
+      const pendingA1 = fake.request("riglock.refresh", { details: false });
+      await fake.flush();
+      fake.emit("workspace.changed", { context: { workspaceId: "ws-b" } });
+      await fake.flush();
+      fake.emit("workspace.changed", { context: { workspaceId: "ws-a" } });
+      await fake.flush();
+      releaseFirst();
+      await pendingA1;
+      const stateAfterStale = (await fake.request("riglock.getState")) as { snapshot: RigLockSnapshot | null };
+      assert.equal(stateAfterStale.snapshot, null, "stale response from old generation must be dropped");
 
-      const isAlive = (pid: number): boolean => {
-        try {
-          process.kill(pid, 0);
-          return true;
-        } catch (err) {
-          return (err as NodeJS.ErrnoException).code === "EPERM";
-        }
+      // Remote workspace refused
+      fake.emit("workspace.changed", { context: { workspaceId: "ws-r" } });
+      await fake.flush();
+      const remoteView = (await fake.request("riglock.refresh", { details: false })) as { error: string | null };
+      assert.match(remoteView.error ?? "", /No focused local workspace/);
+      deactivate();
+    } finally {
+      await rm(dirA, { recursive: true, force: true });
+      await rm(dirB, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces safe editor.open checks including symlink escapes, traversal, directories, and stale generation", async () => {
+    const repoDir = await mkCanonicalTemp("riglock-open-");
+    const outsideDir = await mkCanonicalTemp("riglock-outside-");
+    try {
+      await mkdir(join(repoDir, "src"), { recursive: true });
+      await writeFile(join(repoDir, "src", "ok.py"), "x = 1\n", "utf8");
+      await writeFile(join(outsideDir, "secret.txt"), "nope\n", "utf8");
+      const linkPath = join(repoDir, "src", "escape.py");
+      let symlinkCreated = false;
+      try {
+        await symlink(join(outsideDir, "secret.txt"), linkPath);
+        symlinkCreated = true;
+      } catch {
+        // Windows without developer mode may disallow file symlinks
+      }
+
+      const violations = [
+        { rule: "R1", path: "src/ok.py", line: 1, message: "ok", fix_hint: "" },
+        { rule: "R2", path: "../outside/secret.txt", line: 1, message: "trav", fix_hint: "" },
+        { rule: "R3", path: "src", line: 1, message: "dir", fix_hint: "" },
+        { rule: "R4", path: "src/missing.py", line: 1, message: "miss", fix_hint: "" },
+        ...(symlinkCreated ? [{ rule: "R5", path: "src/escape.py", line: 1, message: "sym", fix_hint: "" }] : []),
+      ];
+
+      configureWorkerForTests({
+        cliCommand: process.execPath,
+        exec: async () => ({
+          stdout: JSON.stringify(
+            makeSnapshot({
+              repo_root: repoDir,
+              status: "fail",
+              violation_count: violations.length,
+              violations,
+            }),
+          ),
+          stderr: "",
+          exitCode: 1,
+          timedOut: false,
+          truncated: false,
+          spawnError: null,
+        }),
+      });
+
+      const fake = createFakeOrca([{ id: "ws-o", name: "open", path: repoDir, hostId: "local" }], "ws-o");
+      activate(fake.orca);
+      const view = (await fake.request("riglock.refresh", { details: false })) as { generation: number };
+
+      const stale = (await fake.request("riglock.openViolation", { generation: view.generation - 1, violationIndex: 0 })) as { opened: boolean };
+      assert.equal(stale.opened, false);
+
+      const ok = (await fake.request("riglock.openViolation", { generation: view.generation, violationIndex: 0 })) as { opened: boolean };
+      assert.equal(ok.opened, true);
+      const openCalls = fake.calls.filter((c) => c.method === "editor.open");
+      assert.equal(openCalls.length, 1);
+      assert.deepEqual(openCalls[0]?.params, { workspaceId: "ws-o", path: "src/ok.py" });
+
+      for (let i = 1; i < violations.length; i += 1) {
+        const res = (await fake.request("riglock.openViolation", { generation: view.generation, violationIndex: i })) as { opened: boolean };
+        assert.equal(res.opened, false, `violation ${i} (${violations[i]?.path}) must be refused`);
+      }
+      assert.equal(fake.calls.filter((c) => c.method === "editor.open").length, 1);
+      deactivate();
+    } finally {
+      await rm(repoDir, { recursive: true, force: true });
+      await rm(outsideDir, { recursive: true, force: true });
+    }
+  });
+
+  it("notifies ONCE on opt-in exact-workspace idle/pass -> fail transition and resets on switch", async () => {
+    const repoDir = await mkCanonicalTemp("riglock-recheck-");
+    try {
+      const sequence: Array<{ status: RigLockSnapshot["status"]; count: number; exit: number }> = [
+        { status: "pass", count: 0, exit: 0 }, // baseline on enable (no notif)
+        { status: "fail", count: 2, exit: 1 }, // pass -> fail (NOTIF #1!)
+        { status: "fail", count: 3, exit: 1 }, // consecutive fail (silent)
+        { status: "stale", count: 0, exit: 2 }, // stale (silent)
+        { status: "pass", count: 0, exit: 0 }, // recovery (silent)
+        { status: "fail", count: 1, exit: 1 }, // pass -> fail again (NOTIF #2!)
+      ];
+      let idx = 0;
+      configureWorkerForTests({
+        cliCommand: process.execPath,
+        exec: async () => {
+          const item = sequence[Math.min(idx, sequence.length - 1)]!;
+          idx += 1;
+          return {
+            stdout: JSON.stringify(
+              makeSnapshot({
+                repo_root: repoDir,
+                status: item.status,
+                violation_count: item.count,
+                violations: item.count
+                  ? [{ rule: "R1", path: "secret/path.py", line: 1, message: "m", fix_hint: "" }]
+                  : [],
+                remaining_violations: Math.max(0, item.count - 1),
+              }),
+            ),
+            stderr: "",
+            exitCode: item.exit,
+            timedOut: false,
+            truncated: false,
+            spawnError: null,
+          };
+        },
+      });
+      const fake = createFakeOrca([{ id: "ws-rc", name: "proj-x", path: repoDir, hostId: "local" }], "ws-rc");
+      activate(fake.orca);
+      const initView = (await fake.request("riglock.refresh", { details: false })) as { generation: number };
+      idx = 0; // align baseline
+      const enabled = (await fake.request("riglock.setRecheck", { enabled: true, generation: initView.generation })) as { enabled: boolean };
+      assert.equal(enabled.enabled, true);
+
+      const baseTs = Date.now() + 1000;
+      // Missing workspaceListId or mismatched workspaceListId must be ignored
+      fake.emit("agent.status.changed", { state: "done", paneKey: "p0", receivedAt: baseTs + 1 });
+      fake.emit("agent.status.changed", { state: "done", workspaceListId: "other-ws", paneKey: "p0", receivedAt: baseTs + 2 });
+      await fake.flush();
+      assert.equal(fake.calls.filter((c) => c.method === "notifications.show").length, 0);
+
+      // Exact match -> pass -> fail triggers notif #1; duplicate ignored
+      fake.emit("agent.status.changed", { state: "done", workspaceListId: "ws-rc", paneKey: "p1", receivedAt: baseTs + 10 });
+      fake.emit("agent.status.changed", { state: "done", workspaceListId: "ws-rc", paneKey: "p1", receivedAt: baseTs + 10 });
+      await fake.flush();
+      // Consecutive fail -> silent
+      fake.emit("agent.status.changed", { state: "done", workspaceListId: "ws-rc", paneKey: "p1", receivedAt: baseTs + 20 });
+      await fake.flush();
+      // Stale -> silent and resets baseline
+      fake.emit("agent.status.changed", { state: "done", workspaceListId: "ws-rc", paneKey: "p1", receivedAt: baseTs + 30 });
+      await fake.flush();
+      // Pass -> silent and re-establishes baseline
+      fake.emit("agent.status.changed", { state: "done", workspaceListId: "ws-rc", paneKey: "p1", receivedAt: baseTs + 40 });
+      await fake.flush();
+      // Pass -> fail -> notif #2
+      fake.emit("agent.status.changed", { state: "done", workspaceListId: "ws-rc", paneKey: "p1", receivedAt: baseTs + 50 });
+      await fake.flush();
+
+      const notifs = fake.calls.filter((c) => c.method === "notifications.show");
+      assert.equal(notifs.length, 2);
+      const body1 = String((notifs[0]?.params as { body?: string })?.body ?? "");
+      assert.match(body1, /proj-x/);
+      assert.match(body1, /2 staged violation/);
+      assert.doesNotMatch(body1, /secret\/path\.py/);
+
+      // Check dir cleanup sanity
+      const entries = await readdir(repoDir);
+      assert.deepEqual(entries, []);
+      deactivate();
+    } finally {
+      await rm(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("B3: advances generation on same-workspace refresh and invalidates focus synchronously while workspace.list is pending", async () => {
+    const dirA = await mkCanonicalTemp("riglock-b3a-");
+    const dirB = await mkCanonicalTemp("riglock-b3b-");
+    try {
+      await writeFile(join(dirA, "old.py"), "x\n", "utf8");
+      await writeFile(join(dirA, "new.py"), "y\n", "utf8");
+      let currentFile = "old.py";
+      configureWorkerForTests({
+        cliCommand: process.execPath,
+        exec: async () => ({
+          stdout: JSON.stringify(
+            makeSnapshot({
+              repo_root: dirA,
+              status: "fail",
+              violation_count: 1,
+              violations: [{ rule: "R1", path: currentFile, line: 1, message: "m", fix_hint: "" }],
+            }),
+          ),
+          stderr: "",
+          exitCode: 1,
+          timedOut: false,
+          truncated: false,
+          spawnError: null,
+        }),
+      });
+      let pendingList: Promise<unknown> | null = null;
+      const listPayload = {
+        workspaces: [
+          { id: "ws-a", name: "A", path: dirA, hostId: "local" },
+          { id: "ws-b", name: "B", path: dirB, hostId: "local" },
+        ],
       };
+      const fake = createFakeOrca(listPayload.workspaces, "ws-a");
+      const origCall = fake.orca.host.call;
+      const wrappedOrca: OrcaWorkerLike = {
+        ...fake.orca,
+        host: {
+          has: fake.orca.host.has,
+          call: async (method, params) => {
+            if (method === "workspace.list" && pendingList) return pendingList;
+            return origCall(method, params);
+          },
+        },
+      };
+      activate(wrappedOrca);
+      const v1 = (await fake.request("riglock.refresh", { details: false })) as { generation: number };
+      currentFile = "new.py";
+      const v2 = (await fake.request("riglock.refresh", { details: false })) as { generation: number };
+      assert.ok(v2.generation > v1.generation, "same-workspace refresh must advance generation");
 
-      const deadline = Date.now() + 1000;
-      while (isAlive(childPid) && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 25));
-      }
-      assert.equal(isAlive(childPid), false, `descendant PID ${childPid} was still alive after timeout`);
+      const staleOpen = (await fake.request("riglock.openViolation", {
+        generation: v1.generation,
+        violationIndex: 0,
+      })) as { opened: boolean };
+      assert.equal(staleOpen.opened, false);
+      assert.equal(fake.calls.filter((c) => c.method === "editor.open").length, 0);
+
+      let resolveList!: (val: unknown) => void;
+      pendingList = new Promise((r) => { resolveList = r; });
+      fake.emit("workspace.changed", { context: { workspaceId: "ws-b" } });
+      const midSwitchOpen = (await fake.request("riglock.openViolation", {
+        generation: v2.generation,
+        violationIndex: 0,
+      })) as { opened: boolean };
+      assert.equal(midSwitchOpen.opened, false);
+      assert.equal(fake.calls.filter((c) => c.method === "editor.open").length, 0);
+      resolveList(listPayload);
+      await fake.flush();
     } finally {
-      if (childPid !== null && childPid > 0) {
-        try {
-          process.kill(childPid, "SIGKILL");
-        } catch {
-          // Descendant already terminated.
-        }
-      }
-      await rm(tempDir, { recursive: true, force: true });
+      await rm(dirA, { recursive: true, force: true });
+      await rm(dirB, { recursive: true, force: true });
     }
   });
 
-  it("coalesces overlapping refreshes and wires activate/deactivate commands", async () => {
-    let checkCalls = 0;
-    const exec: CommandExecutor = async (_cmd, args) => {
-      if (args[0] === "check") {
-        checkCalls += 1;
-        await new Promise((r) => setTimeout(r, 20));
-        return makeOkResult(makeEnvelope());
-      }
-      if (args[0] === "stats") {
-        return makeOkResult(JSON.stringify({ ledger_verified: false }));
-      }
-      if (args[0] === "hotspots") {
-        return makeOkResult(
-          JSON.stringify({ schema: HOTSPOTS_SCHEMA, commits_analyzed: 0, hotspots: [] }),
-        );
-      }
-      if (args[0] === "pack") return makeOkResult(JSON.stringify({ packs: [] }));
-      if (args[0] === "claim") return makeOkResult(JSON.stringify({ claims: [] }));
-      if (args[0] === "land") return makeOkResult(JSON.stringify({ entries: [] }));
-      return makeOkResult("{}");
-    };
+  it("B4: resets baseline on STALE, rejects pre-opt-in done events, and rejects relative PATH entries", async () => {
+    const repoDir = await mkCanonicalTemp("riglock-b4-");
+    const relBin = await mkdtemp(join(process.cwd(), "tmp-rel-path-"));
+    try {
+      await writeFile(join(relBin, process.platform === "win32" ? "riglock.exe" : "riglock"), "stub", {
+        encoding: "utf8",
+        mode: 0o755,
+      });
+      const relDir = relBin.slice(process.cwd().length + 1);
+      const resolved = resolveCliInvocation("riglock", [], { PATH: relDir });
+      assert.equal(resolved.command, null, "relative PATH entries must be rejected");
+      assert.equal(resolved.missing, true);
 
-    const commands = new Map<string, () => void | Promise<void>>();
-    const lifecycle = new Map<LifecycleEventName, () => void | Promise<void>>();
-    let lastChip: StatusBarChipModel | null = null;
-    let lastCards: RightPanelCards | null = null;
-    let panelOpened = 0;
+      const seq: Array<{ status: RigLockSnapshot["status"]; count: number; exit: number }> = [
+        { status: "pass", count: 0, exit: 0 }, // baseline
+        { status: "stale", count: 0, exit: 2 }, // clears baseline
+        { status: "fail", count: 1, exit: 1 }, // first sample after stale -> silent!
+      ];
+      let idx = 0;
+      let execCount = 0;
+      configureWorkerForTests({
+        cliCommand: process.execPath,
+        exec: async () => {
+          execCount += 1;
+          const item = seq[Math.min(idx, seq.length - 1)]!;
+          idx += 1;
+          return {
+            stdout: JSON.stringify(
+              makeSnapshot({
+                repo_root: repoDir,
+                status: item.status,
+                violation_count: item.count,
+                violations: item.count
+                  ? [{ rule: "R1", path: "a.py", line: 1, message: "m", fix_hint: "" }]
+                  : [],
+              }),
+            ),
+            stderr: "",
+            exitCode: item.exit,
+            timedOut: false,
+            truncated: false,
+            spawnError: null,
+          };
+        },
+      });
+      const fake = createFakeOrca([{ id: "ws-b4", name: "b4", path: repoDir, hostId: "local" }], "ws-b4");
+      activate(fake.orca);
+      const initView = (await fake.request("riglock.refresh", { details: false })) as { generation: number };
+      idx = 0;
+      await fake.request("riglock.setRecheck", { enabled: true, generation: initView.generation });
+      const execAfterOptIn = execCount;
 
-    const host: OrcaHostApi = {
-      workspacePath: tmpdir(),
-      updateStatusBarChip: (chip) => {
-        lastChip = chip;
-      },
-      updateRightPanelCards: (cards) => {
-        lastCards = cards;
-      },
-      openRightPanel: () => {
-        panelOpened += 1;
-      },
-      registerCommand: (id, handler) => {
-        commands.set(id, handler);
-      },
-      onLifecycleEvent: (event, handler) => {
-        lifecycle.set(event, handler);
-      },
-    };
+      // Delayed pre-opt-in event must not trigger CLI or notification.
+      fake.emit("agent.status.changed", {
+        state: "done",
+        workspaceListId: "ws-b4",
+        paneKey: "old",
+        receivedAt: Date.now() - 60_000,
+      });
+      await fake.flush();
+      assert.equal(execCount, execAfterOptIn);
 
-    const plugin = activate(host, {
-      exec,
-      checksDir: join(tmpdir(), "nonexistent-orca-riglock-dir"),
-      refreshOnActivate: false,
+      // PASS -> STALE -> FAIL must stay silent.
+      const futureTs = Date.now() + 1000;
+      fake.emit("agent.status.changed", { state: "done", workspaceListId: "ws-b4", paneKey: "p1", receivedAt: futureTs });
+      await fake.flush();
+      fake.emit("agent.status.changed", { state: "done", workspaceListId: "ws-b4", paneKey: "p1", receivedAt: futureTs + 10 });
+      await fake.flush();
+      assert.equal(fake.calls.filter((c) => c.method === "notifications.show").length, 0);
+    } finally {
+      await rm(repoDir, { recursive: true, force: true });
+      await rm(relBin, { recursive: true, force: true });
+    }
+  });
+
+  it("B6: forwards AbortSignal from panel request context into generateReport runner", async () => {
+    const repoDir = await mkCanonicalTemp("riglock-b6-");
+    try {
+      let receivedSignal: AbortSignal | undefined;
+      configureWorkerForTests({
+        cliCommand: process.execPath,
+        exec: async (_cmd, _args, opts) => {
+          receivedSignal = opts.signal;
+          return {
+            stdout: JSON.stringify({ ledger_verified: true }),
+            stderr: "",
+            exitCode: 0,
+            timedOut: Boolean(opts.signal?.aborted),
+            truncated: false,
+            spawnError: null,
+          };
+        },
+      });
+      const fake = createFakeOrca([{ id: "ws-b6", name: "b6", path: repoDir, hostId: "local" }], "ws-b6");
+      activate(fake.orca);
+      const view = (await fake.request("riglock.refresh", { details: false })) as { generation: number };
+
+      const preAborted = new AbortController();
+      preAborted.abort();
+      const cancelled = (await fake.request(
+        "riglock.generateReport",
+        { generation: view.generation },
+        { signal: preAborted.signal },
+      )) as { status: string; error?: string };
+      assert.equal(cancelled.status, "unavailable");
+      assert.match(cancelled.error ?? "", /cancelled/i);
+
+      const live = new AbortController();
+      await fake.request("riglock.generateReport", { generation: view.generation }, { signal: live.signal });
+      assert.equal(receivedSignal, live.signal);
+    } finally {
+      await rm(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves multibyte UTF-8 characters split across stdout chunks and uses trusted cwd", async () => {
+    const script =
+      "const b = Buffer.from('src/你好.py', 'utf8');" +
+      "process.stdout.write(b.subarray(0, 5));" +
+      "setTimeout(() => process.stdout.write(b.subarray(5)), 10);";
+    const res = await defaultExecutor(process.execPath, ["-e", script], {
+      cwd: tmpdir(),
+      timeoutMs: 5_000,
+      maxOutputBytes: 1024,
     });
-    assert.equal(plugin.id, PLUGIN_ID);
-    assert.equal(commands.has(CMD_REFRESH), true);
-    assert.equal(commands.has(CMD_OPEN_PANEL), true);
-    assert.equal(commands.has(CMD_REFRESH_AND_OPEN), true);
-    assert.equal(lifecycle.has("git.indexChanged"), true);
+    assert.equal(res.exitCode, 0);
+    assert.equal(res.stdout, "src/你好.py");
 
-    await Promise.all([plugin.refresh(), plugin.refresh()]);
-    assert.equal(checkCalls, 2);
-    assert.ok(lastChip);
-    assert.equal((lastChip as StatusBarChipModel).status, "PASS");
-    assert.ok(lastCards);
-    assert.equal((lastCards as RightPanelCards)[1].integrityBadge.value, "UNVERIFIED");
-
-    await commands.get(CMD_REFRESH_AND_OPEN)?.();
-    assert.equal(panelOpened, 1);
-
-    deactivate(plugin);
-  });
-});
-
-// CHANGED Exercise the actual manifest worker, including late workspace.list replies.
-it("discards stale focus lookups and clears the previous PASS on missing focus", async (t) => {
-  const paths = [join(tmpdir(), "a"), join(tmpdir(), "b")];
-  const workspaces = paths.map((path, i) => ({ id: String(i), path }));
-  const handlers = new Map<string, (input: unknown) => unknown>();
-  const register = (key: string, fn: (input: unknown) => unknown) => {
-    handlers.set(key, fn);
-    return { dispose() {} };
-  };
-  let resume!: (result: unknown) => void;
-  let delayed = false;
-  t.mock.method(SilentRefreshHook.prototype, "refresh", async function (this: { repoPath: string; onUpdate: (...args: unknown[]) => void }) {
-    const status = this.repoPath === paths[0] ? "pass" : "fail";
-    const chip = renderStatusChip(parseEnvelopeJson(makeEnvelope({ status })));
-    const snapshot = { refreshedAt: "" };
-    this.onUpdate(chip, [], snapshot);
-    return { chip, cards: [], snapshot };
-  });
-  startWorker({
-    host: {
-      has: (key) => key === "workspace.list",
-      call: async () => delayed ? new Promise((resolve) => { resume = resolve; }) : { workspaces },
-    },
-    panels: { handle: register, post() {} },
-    events: { on: register },
-    commands: { register },
-    log() {},
-  });
-  t.after(stopWorker);
-  const refresh = async () => (await handlers.get("riglock.refresh")!(null)) as WorkerViewPayload;
-  const focus = (workspaceId: string) => handlers.get("workspace.changed")!({ context: { workspaceId } });
-  const initial = await handlers.get("riglock.getState")!(null) as WorkerViewPayload;
-  assert.equal(initial.chip.status, "UNMEASURED");
-  focus("0");
-  assert.equal((await refresh()).chip.status, "PASS");
-  delayed = true;
-  const stale = refresh();
-  delayed = false;
-  focus("1");
-  assert.equal((await refresh()).chip.status, "FAIL");
-  resume({ workspaces });
-  assert.equal((await stale).chip.status, "FAIL");
-  focus("missing");
-  assert.equal((await refresh()).chip.status, "UNMEASURED");
-  handlers.get("workspace.changed")!({ context: null });
-  assert.equal((await refresh()).chip.status, "UNMEASURED");
-});
-
-it("expands home and preserves repository-relative custom state roots", async () => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), "state-root-")));
-  try {
-    const env = { HOME: root, USERPROFILE: root, PED_TASK_STATE_ROOT: "~/legacy" };
-    assert.equal(dirname(dirname(resolveChecksDir(root, env))), join(root, "legacy"));
-    for (const value of ["local-state", "   ", " spaced"]) {
-      const expected = process.platform === "win32" ? value.trimEnd() : value;
-      const checks = resolveChecksDir(root, { ...env, RIGLOCK_TASK_STATE_ROOT: value });
-      assert.equal(dirname(dirname(checks)), join(root, expected));
-    }
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-// CHANGED A passing first row must never supply an absent focus.
-it("keeps panel and command neutral before focus and after a null focus event", async (t) => {
-  const handlers = new Map<string, (input: unknown) => unknown>();
-  const register = (key: string, fn: (input: unknown) => unknown) => {
-    handlers.set(key, fn);
-    return { dispose() {} };
-  };
-  const calls: string[] = [];
-  const posts: string[] = [];
-  startWorker({
-    host: {
-      has: () => true,
-      call: async (method, params) => {
-        calls.push(method);
-        if (method === "statusBar.update") posts.push((params as { text: string }).text);
-        return method === "workspace.list" ? { workspaces: [{ id: "0", path: tmpdir() }] } : null;
+    let seenCwd = "";
+    const fakeRepo = "/untrusted/workspace/path";
+    await runSnapshotCli(fakeRepo, {
+      cliCommand: process.execPath,
+      exec: async (_cmd, _args, opts) => {
+        seenCwd = opts.cwd;
+        return {
+          stdout: JSON.stringify(makeSnapshot({ repo_root: fakeRepo, status: "idle", staged_files: 0, checked_files: 0 })),
+          stderr: "",
+          exitCode: 0,
+          timedOut: false,
+          truncated: false,
+          spawnError: null,
+        };
       },
-    },
-    panels: { handle: register, post: (_, value) => posts.push((value as WorkerViewPayload).chip.text) },
-    events: { on: register },
-    commands: { register },
-    log() {},
+    });
+    assert.notEqual(seenCwd, fakeRepo);
   });
-  t.after(stopWorker);
-  const manual = await handlers.get("riglock.refresh")!(null) as WorkerViewPayload;
-  assert.equal(manual.chip.status, "UNMEASURED");
-  handlers.get("workspace.changed")!({ context: null });
-  assert.match(String(await handlers.get("refresh")!(null)), /UNMEASURED/);
-  assert.ok(!calls.includes("workspace.list"));
-  assert.ok(posts.length > 0 && posts.every((text) => text.includes("UNMEASURED")));
+
+  it("R1: coalesced recheckPending triggers exactly 1 follow-up on same workspace and 0 if focus switched mid-flight", async () => {
+    const dirA = await mkCanonicalTemp("riglock-r1a-");
+    const dirB = await mkCanonicalTemp("riglock-r1b-");
+    try {
+      let releaseRun!: () => void;
+      let gate: Promise<void> | null = null;
+      let execCount = 0;
+      configureWorkerForTests({
+        cliCommand: process.execPath,
+        exec: async (_cmd, args) => {
+          execCount += 1;
+          if (gate) await gate;
+          const repoArg = args[args.indexOf("--repo") + 1] ?? dirA;
+          return {
+            stdout: JSON.stringify(
+              makeSnapshot({
+                repo_root: repoArg,
+                status: execCount === 4 ? "fail" : "pass",
+                violation_count: execCount === 4 ? 1 : 0,
+                violations: execCount === 4 ? [{ rule: "R1", path: "a.py", line: 1, message: "m", fix_hint: "" }] : [],
+              }),
+            ),
+            stderr: "",
+            exitCode: execCount === 4 ? 1 : 0,
+            timedOut: false,
+            truncated: false,
+            spawnError: null,
+          };
+        },
+      });
+      const fake = createFakeOrca(
+        [
+          { id: "ws-a", name: "A", path: dirA, hostId: "local" },
+          { id: "ws-b", name: "B", path: dirB, hostId: "local" },
+        ],
+        "ws-a",
+      );
+      activate(fake.orca);
+      const init = (await fake.request("riglock.refresh", { details: false })) as { generation: number };
+      await fake.request("riglock.setRecheck", { enabled: true, generation: init.generation });
+      const baseExec = execCount;
+
+      // Pause first overlapping refresh; emit two done events while it is in flight.
+      gate = new Promise<void>((r) => { releaseRun = r; });
+      const p1 = fake.request("riglock.refresh", { details: false });
+      await fake.flush();
+      const ts = Date.now() + 1000;
+      fake.emit("agent.status.changed", { state: "done", workspaceListId: "ws-a", paneKey: "p1", receivedAt: ts });
+      fake.emit("agent.status.changed", { state: "done", workspaceListId: "ws-a", paneKey: "p1", receivedAt: ts + 1 });
+      gate = null;
+      releaseRun();
+      await p1;
+      await fake.flush();
+      assert.equal(execCount - baseExec, 2, "expected initial refresh + exactly 1 coalesced follow-up");
+      assert.equal(fake.calls.filter((c) => c.method === "notifications.show").length, 1);
+
+      // Pause second refresh, emit done event, then switch focus mid-flight -> 0 follow-ups.
+      const beforeSwitch = execCount;
+      let releaseSwitch!: () => void;
+      gate = new Promise<void>((r) => { releaseSwitch = r; });
+      const p2 = fake.request("riglock.refresh", { details: false });
+      await fake.flush();
+      fake.emit("agent.status.changed", { state: "done", workspaceListId: "ws-a", paneKey: "p2", receivedAt: ts + 10 });
+      fake.emit("workspace.changed", { context: { workspaceId: "ws-b" } });
+      await fake.flush();
+      gate = null;
+      releaseSwitch();
+      await p2;
+      await fake.flush();
+      assert.equal(execCount - beforeSwitch, 1, "mid-flight focus switch must suppress coalesced follow-up");
+    } finally {
+      await rm(dirA, { recursive: true, force: true });
+      await rm(dirB, { recursive: true, force: true });
+    }
+  });
+
+  it("Step 1-4 regressions: ambiguous host IDs, details coalescing, cache markers, ..valid.py, and report focus guard", async () => {
+    const dirA = await mkCanonicalTemp("riglock-reg-a-");
+    const dirB = await mkCanonicalTemp("riglock-reg-b-");
+    try {
+      await writeFile(join(dirA, "..valid.py"), "x = 1\n", "utf8");
+
+      // P1-2: ambiguous duplicate ID rejected in both orderings and truncated=true rejected
+      for (const rows of [
+        [
+          { id: "dup", name: "A", path: dirA, hostId: "local" },
+          { id: "dup", name: "A-remote", path: dirB, hostId: "ssh:box" },
+        ],
+        [
+          { id: "dup", name: "A-remote", path: dirB, hostId: "ssh:box" },
+          { id: "dup", name: "A", path: dirA, hostId: "local" },
+        ],
+      ]) {
+        const dupFake = createFakeOrca(rows, "dup");
+        activate(dupFake.orca);
+        const view = (await dupFake.request("riglock.refresh", { details: false })) as { error: string | null };
+        assert.match(view.error ?? "", /No focused local workspace/);
+        deactivate();
+      }
+      {
+        const truncFake = createFakeOrca([{ id: "ws-t", name: "T", path: dirA, hostId: "local" }], "ws-t");
+        const origCall = truncFake.orca.host.call;
+        const wrappedOrca: OrcaWorkerLike = {
+          ...truncFake.orca,
+          host: {
+            has: truncFake.orca.host.has,
+            call: async (method, params) => {
+              if (method === "workspace.list") {
+                return { workspaces: [{ id: "ws-t", name: "T", path: dirA, hostId: "local" }], truncated: true };
+              }
+              return origCall(method, params);
+            },
+          },
+        };
+        activate(wrappedOrca);
+        const view = (await truncFake.request("riglock.refresh", { details: false })) as { error: string | null };
+        assert.match(view.error ?? "", /No focused local workspace/);
+        deactivate();
+      }
+
+      // CR#6: coalesced details=true queues 1 follow-up with --details
+      const seenDetails: boolean[] = [];
+      let releaseFirst!: () => void;
+      const firstGate = new Promise<void>((r) => { releaseFirst = r; });
+      configureWorkerForTests({
+        cliCommand: process.execPath,
+        exec: async (_cmd, args) => {
+          const hasDetails = args.includes("--details");
+          seenDetails.push(hasDetails);
+          if (seenDetails.length === 1) await firstGate;
+          return {
+            stdout: JSON.stringify(
+              makeSnapshot({
+                repo_root: args[args.indexOf("--repo") + 1] ?? dirA,
+                status: "fail",
+                violation_count: 1,
+                violations: [{ rule: "R1", path: "..valid.py", line: 1, message: "m", fix_hint: "" }],
+                ...(hasDetails
+                  ? {
+                      coordination: {
+                        observed_at: "2026-12-31T15:00:00Z",
+                        source_status: "empty",
+                        active_claims: 0,
+                        queued_land: 0,
+                        error: null,
+                      },
+                    }
+                  : {}),
+              }),
+            ),
+            stderr: "",
+            exitCode: 1,
+            timedOut: false,
+            truncated: false,
+            spawnError: null,
+          };
+        },
+      });
+      const fake = createFakeOrca(
+        [
+          { id: "ws-a", name: "A", path: dirA, hostId: "local" },
+          { id: "ws-b", name: "B", path: dirB, hostId: "local" },
+        ],
+        "ws-a",
+      );
+      activate(fake.orca);
+      const pNoDet = fake.request("riglock.refresh", { details: false });
+      await fake.flush();
+      const pDet = fake.request("riglock.refresh", { details: true }) as Promise<{ snapshot: RigLockSnapshot; generation: number }>;
+      releaseFirst();
+      await pNoDet;
+      const detView = await pDet;
+      assert.deepEqual(seenDetails, [false, true]);
+      assert.equal(detView.snapshot.coordination?.source_status, "empty");
+
+      // CR#8: ..valid.py inside repo root is allowed by openViolation
+      const openDotDot = (await fake.request("riglock.openViolation", {
+        generation: detView.generation,
+        violationIndex: 0,
+      })) as { opened: boolean };
+      assert.equal(openDotDot.opened, true);
+
+      // CR#7: background recheck marks detailsStale, survives A->B->A cache round trip
+      await fake.request("riglock.setRecheck", { enabled: true, generation: detView.generation });
+      await fake.request("riglock.refresh", { details: true });
+      fake.emit("agent.status.changed", {
+        state: "done",
+        workspaceListId: "ws-a",
+        paneKey: "p1",
+        receivedAt: Date.now() + 1000,
+      });
+      await fake.flush();
+      const beforeSwitch = (await fake.request("riglock.getState")) as { detailsStale: boolean };
+      assert.equal(beforeSwitch.detailsStale, true);
+      fake.emit("workspace.changed", { context: { workspaceId: "ws-b" } });
+      await fake.flush();
+      fake.emit("workspace.changed", { context: { workspaceId: "ws-a" } });
+      await fake.flush();
+      const afterSwitch = (await fake.request("riglock.getState")) as {
+        detailsStale: boolean;
+        fromCache: boolean;
+        statusLabel: string;
+      };
+      assert.equal(afterSwitch.fromCache, true);
+      assert.equal(afterSwitch.detailsStale, true);
+      assert.match(afterSwitch.statusLabel, /\[CACHED\]/);
+
+      // Cached PASS chip is never fresh green success
+      const cachedChip = renderStatusChip(makeSnapshot({ status: "pass" }), true, { fromCache: true });
+      assert.equal(cachedChip.tone, "neutral");
+      assert.match(cachedChip.text, /\[CACHED\]/);
+      const missingChip = renderStatusChip(makeSnapshot({ status: "pass" }), true, { cliMissing: true });
+      assert.equal(missingChip.tone, "warning");
+      assert.equal(missingChip.text, "RigLock: UNAVAILABLE");
+
+      // CR#9: same-workspace refresh during report generation keeps report ok; switch discards
+      let releaseReport!: () => void;
+      const repGate = new Promise<void>((r) => { releaseReport = r; });
+      configureWorkerForTests({
+        cliCommand: process.execPath,
+        exec: async (_cmd, args) => {
+          if (args.includes("stats")) {
+            await repGate;
+            const htmlPath = args[args.indexOf("--html") + 1] ?? "";
+            await writeFile(htmlPath, "<html>report</html>", "utf8");
+            return { stdout: JSON.stringify({ ledger_verified: true }), stderr: "", exitCode: 0, timedOut: false, truncated: false, spawnError: null };
+          }
+          return {
+            stdout: JSON.stringify(makeSnapshot({ repo_root: dirA, status: "pass" })),
+            stderr: "",
+            exitCode: 0,
+            timedOut: false,
+            truncated: false,
+            spawnError: null,
+          };
+        },
+      });
+      const rInit = (await fake.request("riglock.refresh", { details: false })) as { generation: number };
+      const repPromise = fake.request("riglock.generateReport", { generation: rInit.generation }) as Promise<{ status: string }>;
+      await fake.flush();
+      await fake.request("riglock.refresh", { details: false });
+      releaseReport();
+      const repRes = await repPromise;
+      assert.equal(repRes.status, "ok");
+
+      deactivate();
+    } finally {
+      await rm(dirA, { recursive: true, force: true });
+      await rm(dirB, { recursive: true, force: true });
+    }
+  });
+
+  it("audit eb7e643: dynamic cross-host duplicate ID invalidates active view and A late finally cannot clobber B details", async () => {
+    const dirA = await mkCanonicalTemp("riglock-eb-a-");
+    const dirB = await mkCanonicalTemp("riglock-eb-b-");
+    try {
+      const rows: Array<{ id: string; name?: string; path: string; hostId?: string | null }> = [
+        { id: "x", name: "A", path: dirA, hostId: "local" },
+      ];
+      const fake = createFakeOrca(rows, "x");
+      const calls: Array<[string, boolean]> = [];
+      const waiters: Array<Promise<void>> = [];
+      configureWorkerForTests({
+        cliCommand: process.execPath,
+        exec: async (_cmd, args) => {
+          const root = args[args.indexOf("--repo") + 1] ?? dirA;
+          const hasDetails = args.includes("--details");
+          calls.push([root, hasDetails]);
+          if (waiters.length > 0) {
+            await waiters.shift();
+          }
+          return {
+            stdout: JSON.stringify(
+              makeSnapshot({
+                repo_root: root,
+                status: "pass",
+                ...(hasDetails
+                  ? {
+                      coordination: {
+                        observed_at: "2026-12-31T15:00:00Z",
+                        source_status: "empty",
+                        active_claims: 0,
+                        queued_land: 0,
+                        error: null,
+                      },
+                    }
+                  : {}),
+              }),
+            ),
+            stderr: "",
+            exitCode: 0,
+            timedOut: false,
+            truncated: false,
+            spawnError: null,
+          };
+        },
+      });
+      activate(fake.orca);
+
+      // 1. Dynamic duplicate ID invalidates active view with zero extra CLI calls.
+      const first = (await fake.request("riglock.refresh", { details: false })) as { statusLabel: string };
+      assert.equal(first.statusLabel, "RigLock: PASS");
+      const callsBeforeDup = calls.length;
+      rows.push({ id: "x", name: "Remote", path: dirB, hostId: "ssh:remote" });
+      fake.emit("workspace.changed", { context: { workspaceId: "x" } });
+      await fake.flush();
+      assert.equal(calls.length, callsBeforeDup, "workspace.changed must execute zero CLI calls");
+      const afterDup = (await fake.request("riglock.refresh", { details: false })) as {
+        statusLabel: string;
+        error: string | null;
+      };
+      assert.equal(afterDup.statusLabel, "RigLock: IDLE");
+      assert.match(afterDup.error ?? "", /No focused local workspace/);
+      assert.equal(calls.length, callsBeforeDup);
+
+      // 2. Late A finally must NOT clobber B pending details request.
+      rows.pop();
+      rows.push({ id: "y", name: "B", path: dirB, hostId: "local" });
+      fake.emit("workspace.changed", { context: { workspaceId: "x" } });
+      await fake.flush();
+
+      let unblockA!: () => void;
+      let unblockB!: () => void;
+      waiters.push(
+        new Promise<void>((r) => { unblockA = r; }),
+        new Promise<void>((r) => { unblockB = r; }),
+      );
+      const beforeRace = calls.length;
+      const oldA = fake.request("riglock.refresh", { details: false });
+      await fake.flush();
+      fake.emit("workspace.changed", { context: { workspaceId: "y" } });
+      await fake.flush();
+      const nextB = fake.request("riglock.refresh", { details: false });
+      await fake.flush();
+      const detailsB = fake.request("riglock.refresh", { details: true }) as Promise<{
+        snapshot: RigLockSnapshot | null;
+      }>;
+      await fake.flush();
+      unblockA();
+      await oldA;
+      await fake.flush();
+      unblockB();
+      await nextB;
+      const detailsResult = await detailsB;
+      assert.deepEqual(
+        calls.slice(beforeRace),
+        [
+          [dirA, false],
+          [dirB, false],
+          [dirB, true],
+        ],
+      );
+      assert.equal(detailsResult.snapshot?.coordination?.source_status, "empty");
+
+      deactivate();
+    } finally {
+      await rm(dirA, { recursive: true, force: true });
+      await rm(dirB, { recursive: true, force: true });
+    }
+  });
+
+  it("Round 2: anchors relative env paths to repoRoot, retries transient workspace.list failures, and preserves coalesced recheck notify", async () => {
+    const dirA = await mkCanonicalTemp("riglock-r2a-");
+    try {
+      // CR #1: relative env paths anchored to canonical repoRoot; ~ and absolute values preserved.
+      let seenEnv: NodeJS.ProcessEnv | undefined;
+      const absHome = join(dirA, "abs-home");
+      await runSnapshotCli(dirA, {
+        cliCommand: process.execPath,
+        env: {
+          PATH: process.env.PATH,
+          RIGLOCK_TASK_STATE_ROOT: "rel-state",
+          PED_TASK_STATE_ROOT: "ped-state",
+          RIGLOCK_HOME: absHome,
+          RIGLOCK_HMAC_KEY_FILE: "~/.riglock/hmac.key",
+          PED_HMAC_KEY_FILE: "keys/ped.key",
+        },
+        exec: async (_cmd, _args, opts) => {
+          seenEnv = opts.env;
+          return {
+            stdout: JSON.stringify(makeSnapshot({ repo_root: dirA, status: "idle", staged_files: 0, checked_files: 0 })),
+            stderr: "",
+            exitCode: 0,
+            timedOut: false,
+            truncated: false,
+            spawnError: null,
+          };
+        },
+      });
+      assert.equal(seenEnv?.RIGLOCK_TASK_STATE_ROOT, join(dirA, "rel-state"));
+      assert.equal(seenEnv?.PED_TASK_STATE_ROOT, join(dirA, "ped-state"));
+      assert.equal(seenEnv?.RIGLOCK_HOME, absHome);
+      assert.equal(seenEnv?.RIGLOCK_HMAC_KEY_FILE, "~/.riglock/hmac.key");
+      assert.equal(seenEnv?.PED_HMAC_KEY_FILE, join(dirA, "keys", "ped.key"));
+
+      // CR #2: transient workspace.list failure recovers on explicit Refresh; explicit unfocus clears ID.
+      let listFails = true;
+      const fake = createFakeOrca([{ id: "ws-r2", name: "R2", path: dirA, hostId: "local" }], "ws-r2");
+      const origCall = fake.orca.host.call;
+      const wrapped: OrcaWorkerLike = {
+        ...fake.orca,
+        host: {
+          has: fake.orca.host.has,
+          call: async (method, params) => {
+            if (method === "workspace.list" && listFails) throw new Error("transient host error");
+            return origCall(method, params);
+          },
+        },
+      };
+      configureWorkerForTests({
+        cliCommand: process.execPath,
+        exec: async (_cmd, args) => {
+          const root = args[args.indexOf("--repo") + 1] ?? dirA;
+          return {
+            stdout: JSON.stringify(makeSnapshot({ repo_root: root, status: "pass" })),
+            stderr: "",
+            exitCode: 0,
+            timedOut: false,
+            truncated: false,
+            spawnError: null,
+          };
+        },
+      });
+      activate(wrapped);
+      fake.emit("workspace.changed", { context: { workspaceId: "ws-r2" } });
+      await fake.flush();
+      const failed = (await fake.request("riglock.refresh", { details: false })) as { error: string | null };
+      assert.match(failed.error ?? "", /No focused local workspace/);
+      listFails = false;
+      const recovered = (await fake.request("riglock.refresh", { details: false })) as {
+        workspaceId: string | null;
+        statusLabel: string;
+      };
+      assert.equal(recovered.workspaceId, "ws-r2");
+      assert.equal(recovered.statusLabel, "RigLock: PASS");
+
+      fake.emit("workspace.changed", { context: { workspaceId: null } });
+      await fake.flush();
+      const unfocused = (await fake.request("riglock.refresh", { details: false })) as { error: string | null };
+      assert.match(unfocused.error ?? "", /No focused local workspace/);
+      deactivate();
+
+      // CR #3: detailsPending + recheckPending coalescing fires PASS->FAIL notification once and keeps detailsStale=false.
+      let releaseFirst!: () => void;
+      const gate = new Promise<void>((r) => { releaseFirst = r; });
+      const seq: Array<{ status: RigLockSnapshot["status"]; count: number; exit: number; hasDetails: boolean }> = [];
+      let callNo = 0;
+      configureWorkerForTests({
+        cliCommand: process.execPath,
+        exec: async (_cmd, args) => {
+          callNo += 1;
+          const hasDetails = args.includes("--details");
+          const isFollowUp = hasDetails && callNo >= 4;
+          const status: RigLockSnapshot["status"] = isFollowUp ? "fail" : "pass";
+          seq.push({ status, count: isFollowUp ? 1 : 0, exit: isFollowUp ? 1 : 0, hasDetails });
+          if (callNo === 3) await gate;
+          return {
+            stdout: JSON.stringify(
+              makeSnapshot({
+                repo_root: dirA,
+                status,
+                violation_count: isFollowUp ? 1 : 0,
+                violations: isFollowUp ? [{ rule: "R1", path: "a.py", line: 1, message: "m", fix_hint: "" }] : [],
+                ...(hasDetails
+                  ? {
+                      coordination: {
+                        observed_at: "2026-12-31T15:00:00Z",
+                        source_status: "empty",
+                        active_claims: 0,
+                        queued_land: 0,
+                        error: null,
+                      },
+                    }
+                  : {}),
+              }),
+            ),
+            stderr: "",
+            exitCode: isFollowUp ? 1 : 0,
+            timedOut: false,
+            truncated: false,
+            spawnError: null,
+          };
+        },
+      });
+      const fake3 = createFakeOrca([{ id: "ws-r3", name: "R3", path: dirA, hostId: "local" }], "ws-r3");
+      activate(fake3.orca);
+      const init = (await fake3.request("riglock.refresh", { details: false })) as { generation: number };
+      await fake3.request("riglock.setRecheck", { enabled: true, generation: init.generation });
+      const p1 = fake3.request("riglock.refresh", { details: false });
+      await fake3.flush();
+      const pDet = fake3.request("riglock.refresh", { details: true }) as Promise<{
+        detailsStale: boolean;
+        snapshot: RigLockSnapshot | null;
+      }>;
+      fake3.emit("agent.status.changed", {
+        state: "done",
+        workspaceListId: "ws-r3",
+        paneKey: "p3",
+        receivedAt: Date.now() + 1000,
+      });
+      releaseFirst();
+      await p1;
+      const detRes = await pDet;
+      await fake3.flush();
+      assert.equal(detRes.detailsStale, false);
+      assert.equal(detRes.snapshot?.coordination?.source_status, "empty");
+      assert.equal(fake3.calls.filter((c) => c.method === "notifications.show").length, 1);
+      deactivate();
+
+      // Round 3 #1: OFF -> ON toggle while a done recheck is in flight suppresses stale toast
+      // for both direct done recheck and coalesced details follow-up, while preserving new session notifications.
+      let releaseDirect!: () => void;
+      let directGate: Promise<void> | null = null;
+      let nextFail = false;
+      configureWorkerForTests({
+        cliCommand: process.execPath,
+        exec: async (_cmd, args) => {
+          const failNow = nextFail;
+          if (directGate) await directGate;
+          const hasDetails = args.includes("--details");
+          return {
+            stdout: JSON.stringify(
+              makeSnapshot({
+                repo_root: dirA,
+                status: failNow ? "fail" : "pass",
+                violation_count: failNow ? 1 : 0,
+                violations: failNow ? [{ rule: "R1", path: "a.py", line: 1, message: "m", fix_hint: "" }] : [],
+                ...(hasDetails
+                  ? {
+                      coordination: {
+                        observed_at: "2026-12-31T15:00:00Z",
+                        source_status: "empty",
+                        active_claims: 0,
+                        queued_land: 0,
+                        error: null,
+                      },
+                    }
+                  : {}),
+              }),
+            ),
+            stderr: "",
+            exitCode: failNow ? 1 : 0,
+            timedOut: false,
+            truncated: false,
+            spawnError: null,
+          };
+        },
+      });
+      const fake4 = createFakeOrca([{ id: "ws-r4", name: "R4", path: dirA, hostId: "local" }], "ws-r4");
+      activate(fake4.orca);
+      const init4 = (await fake4.request("riglock.refresh", { details: false })) as { generation: number };
+      await fake4.request("riglock.setRecheck", { enabled: true, generation: init4.generation });
+
+      // Direct path: start done recheck (returning FAIL), toggle OFF -> ON while in flight -> 0 stale toasts.
+      nextFail = true;
+      directGate = new Promise<void>((r) => { releaseDirect = r; });
+      const ts4 = Date.now() + 2000;
+      fake4.emit("agent.status.changed", { state: "done", workspaceListId: "ws-r4", paneKey: "d1", receivedAt: ts4 });
+      await fake4.flush();
+      const cur4 = (await fake4.request("riglock.getState")) as { generation: number };
+      await fake4.request("riglock.setRecheck", { enabled: false, generation: cur4.generation });
+      const cur4Off = (await fake4.request("riglock.getState")) as { generation: number };
+      const reEnableDirect = fake4.request("riglock.setRecheck", { enabled: true, generation: cur4Off.generation });
+      directGate = null;
+      releaseDirect();
+      await reEnableDirect;
+      await fake4.flush();
+      assert.equal(fake4.calls.filter((c) => c.method === "notifications.show").length, 0);
+
+      // Coalesced details path: establish pass baseline, then queue details + done (returning FAIL), toggle OFF -> ON -> 0 stale toasts.
+      nextFail = false;
+      await fake4.request("riglock.refresh", { details: false });
+      directGate = new Promise<void>((r) => { releaseDirect = r; });
+      const pMan = fake4.request("riglock.refresh", { details: false });
+      await fake4.flush();
+      nextFail = true;
+      const pCoalescedDet = fake4.request("riglock.refresh", { details: true });
+      fake4.emit("agent.status.changed", { state: "done", workspaceListId: "ws-r4", paneKey: "d2", receivedAt: ts4 + 50 });
+      const cur4b = (await fake4.request("riglock.getState")) as { generation: number };
+      await fake4.request("riglock.setRecheck", { enabled: false, generation: cur4b.generation });
+      const cur4bOff = (await fake4.request("riglock.getState")) as { generation: number };
+      const reEnablePromise = fake4.request("riglock.setRecheck", { enabled: true, generation: cur4bOff.generation });
+      directGate = null;
+      releaseDirect();
+      await pMan;
+      await pCoalescedDet;
+      await reEnablePromise;
+      await fake4.flush();
+      assert.equal(fake4.calls.filter((c) => c.method === "notifications.show").length, 0);
+
+      // New session still notifies normally on a fresh PASS -> FAIL transition.
+      nextFail = false;
+      await fake4.request("riglock.refresh", { details: false });
+      nextFail = true;
+      fake4.emit("agent.status.changed", { state: "done", workspaceListId: "ws-r4", paneKey: "d3", receivedAt: ts4 + 100 });
+      await fake4.flush();
+      assert.equal(fake4.calls.filter((c) => c.method === "notifications.show").length, 1);
+      deactivate();
+    } finally {
+      await rm(dirA, { recursive: true, force: true });
+    }
+  });
 });
-
-if (process.platform === "win32") {
-  it("matches Windows named-home expansion and rejects ambiguous sibling profiles", () => {
-    const repo = realpathSync.native(tmpdir());
-    const profile = join(repo, "FixtureUser");
-    const env = { USERNAME: "FixtureUser", USERPROFILE: profile };
-    const root = (value: string, home = profile) => dirname(dirname(resolveChecksDir(repo, {
-      ...env, USERPROFILE: home, RIGLOCK_TASK_STATE_ROOT: value,
-    })));
-    assert.equal(root("~FixtureUser/state"), join(profile, "state"));
-    assert.equal(root("~FixtureUser\\state", repo), join(repo, "state"));
-    assert.equal(root("~Sibling/state"), join(repo, "Sibling", "state"));
-    assert.throws(() => root("~Sibling/state", join(repo, "CustomProfile")), /home directory/);
-  });
-
-  // CHANGED Exercise plain scrubbed objects, where Windows key lookup is not automatic.
-  it("resolves profile variables and drive-qualified fallback like ntpath", () => {
-    const repo = realpathSync.native(tmpdir());
-    const home = join(repo, "FixtureUser");
-    const custom = join(repo, "CustomProfile");
-    const current = "~FixtureUser/state";
-    const root = (env: NodeJS.ProcessEnv, value = current) => dirname(dirname(resolveChecksDir(repo,
-      buildScrubbedEnv({ RIGLOCK_TASK_STATE_ROOT: value, ...env }))));
-    const profile = { USERPROFILE: home, USERNAME: "FixtureUser" };
-    assert.equal(root(profile, "~"), home);
-    assert.equal(root({ ...profile, RIGLOCK_TASK_STATE_ROOT: undefined }), join(home, ".riglock_tasks"));
-    assert.equal(root({ userprofile: home, USERNAME: "FixtureUser" }), join(home, "state"));
-    assert.equal(root({ USERPROFILE: custom, username: "FixtureUser" }), join(custom, "state"));
-    for (const HOMEPATH of [home.slice(2), home]) {
-      assert.equal(root({ HOMEDRIVE: home.slice(0, 2), HOMEPATH, USERNAME: "FixtureUser" }), join(home, "state"));
-    }
-    assert.throws(() => root({ USERNAME: "FixtureUser" }), /Could not determine home directory/);
-    for (const sep of ["/", "\\"]) {
-      assert.throws(() => root({ ...profile, USERPROFILE: home + sep }, "~Sibling/state"), /home directory/);
-    }
-  });
-
-  it("reads the core event through dot-prefixed home roots and keeps relative roots local", async () => {
-    const base = await realpath(await mkdtemp(join(tmpdir(), "root-parity-")));
-    try {
-      const repo = join(base, "café-repo");
-      const home = join(base, "FixtureUser");
-      const state = join(home, "state");
-      await mkdir(repo);
-      const checks = resolveChecksDir(repo, { RIGLOCK_TASK_STATE_ROOT: state });
-      await mkdir(checks, { recursive: true });
-      await writeFile(join(checks, "events.jsonl"), '{"passed":true,"elapsed_ms":12,"timestamp":1}\n');
-      const profile = { USERPROFILE: home, USERNAME: "FixtureUser" };
-      for (const value of ["~fixtureuser/state", "./~FixtureUser/state", ".\\.\\~FixtureUser\\state", "~FixtureUser/state "]) {
-        const env = buildScrubbedEnv({ ...profile, RIGLOCK_TASK_STATE_ROOT: value });
-        assert.equal(resolveChecksDir(repo, env), checks);
-        const tail = await readCheckTails(repo, { env });
-        assert.equal(tail.events.path, join(checks, "events.jsonl"));
-        assert.equal(tail.events.entries.length, 1);
-      }
-      assert.equal(resolveChecksDir(repo, { ...profile, ped_task_state_root: "./~/state" }), checks);
-      await symlink(state, join(repo, "alias"), "junction");
-      for (const [input, expected] of [
-        ["alias/../state", "state"], ["x/../~FixtureUser/state", "~FixtureUser/state"], ["missing ", "missing "],
-      ] as const) {
-        const actual = resolveChecksDir(repo, { ...profile, RIGLOCK_TASK_STATE_ROOT: input });
-        assert.equal(dirname(dirname(actual)), join(repo, expected));
-      }
-    } finally {
-      await rm(base, { recursive: true, force: true });
-    }
-  });
-
-  // CHANGED Resolve Win32 aliases on existing ancestors without rewriting missing names.
-  it("reads events through space and dot aliases of a directory or junction", async () => {
-    const base = await realpath(await mkdtemp(join(tmpdir(), "state-alias-")));
-    try {
-      const repo = join(base, "repo");
-      const ordinary = join(repo, "Existing");
-      const target = join(base, "Target");
-      await mkdir(ordinary, { recursive: true });
-      await mkdir(target);
-      await symlink(target, join(repo, "Link"), "junction");
-      for (const [alias, directory] of [["Existing", ordinary], ["Link", target]] as const) {
-        const checks = resolveChecksDir(repo, { RIGLOCK_TASK_STATE_ROOT: join(directory, "Child") });
-        const before = resolveChecksDir(repo, { RIGLOCK_TASK_STATE_ROOT: alias + " /Child" });
-        assert.equal(before, toNamespacedPath(checks));
-        await mkdir(checks, { recursive: true });
-        await writeFile(join(checks, "events.jsonl"), '{"passed":true,"elapsed_ms":71,"timestamp":19}\n');
-        for (const suffix of [" ", "."]) {
-          const env = { RIGLOCK_TASK_STATE_ROOT: alias + suffix + "/Child" };
-          assert.equal(resolveChecksDir(repo, env), checks);
-          const tail = await readCheckTails(repo, { env });
-          assert.equal(tail.events.path, join(checks, "events.jsonl"));
-          assert.equal(tail.events.entries.length, 1);
-          const missing = resolveChecksDir(repo, { RIGLOCK_TASK_STATE_ROOT: "Missing" + suffix + "/Child" });
-          assert.equal(dirname(dirname(missing)), join(repo, "Missing" + suffix, "Child"));
-        }
-      }
-    } finally {
-      await rm(base, { recursive: true, force: true });
-    }
-  });
-}
