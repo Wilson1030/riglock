@@ -3454,14 +3454,15 @@ def evaluate_staged_read_only(
         ))
     violations.extend(check_custom_diff_rules(repo, policy, ("--cached",), diff_text=cached_diff))
     enforced_packs, pack_digest = failure_packs.snapshot_pack_state(repo)
-    violations.extend(_staged_failure_pack_violations(staged_files, staged_loader, enforced_packs))
+    eval_packs = failure_packs.enforced_pack_ids(repo) if pack_digest == "unreadable" else enforced_packs
+    violations.extend(_staged_failure_pack_violations(staged_files, staged_loader, eval_packs))
     if run_toolchain:
         violations.extend(_staged_toolchain_violations(
             repo, staged_files, policy,
             typecheck=typecheck,
             require_tools=list(require_tools),
         ))
-    checked_files = _applicable_staged_files(staged_files, added_lines, policy, enforced_packs)
+    checked_files = _applicable_staged_files(staged_files, added_lines, policy, eval_packs)
     return {
         "blobs": blobs,
         "staged_files": staged_files,

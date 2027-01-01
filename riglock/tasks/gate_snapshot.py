@@ -68,7 +68,7 @@ def _read_head_state(repo: Path) -> tuple[str | None, bool, str | None]:
     if top.returncode != 0:
         detail = (top.stderr or top.stdout).strip() or "Not a git repository"
         return None, False, detail
-    top_text = top.stdout.strip()
+    top_text = top.stdout.rstrip("\r\n")
     if not top_text:
         return None, False, "Unable to resolve git repository toplevel"
     top_resolved = Path(top_text).resolve()

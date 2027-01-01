@@ -677,6 +677,137 @@ class SnapshotCommandTests(unittest.TestCase):
             self.assertEqual(classify_update_tier("0.6.0", bad), "none", bad)
             self.assertEqual(_classify_tier("0.6.0", bad), "none", bad)
 
+    def test_round2_cr4_mixed_pack_config_never_bypasses_enforcing_gates(self) -> None:
+        from riglock.harnesses import git_gate, tree_index
+        from riglock.policy import failure_packs
+
+        repo = self.root / "mixed-packs-repo"
+        _init_git_repo(repo)
+        (repo / "a.py").write_text("def f(a=[]):\n    return a\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "a.py"], check=True)
+        packs_file = repo / ".riglock" / "packs.json"
+        packs_file.parent.mkdir(parents=True, exist_ok=True)
+        packs_file.write_text(
+            '{"schema":"riglock-packs-v1","packs":{"python-pytest":"enforce","ts-react":"enforc"}}',
+            encoding="utf-8",
+        )
+
+        # Snapshot remains strict and returns unavailable on malformed entry
+        snap = collect_snapshot(repo)
+        self.assertEqual(snap["status"], "unavailable")
+        self.assertEqual(exit_code_for_snapshot_status(snap["status"]), 2)
+
+        # Non-snapshot enforcing callers preserve valid enforced packs
+        self.assertEqual(failure_packs.enforced_pack_ids(repo), ("python-pytest",))
+        raw_diff = subprocess.run(
+            ["git", "-C", str(repo), *tree_index.DIFF_ARGS],
+            capture_output=True, text=True, encoding="utf-8", check=True,
+        ).stdout
+        raw_meta, _, cached_diff = raw_diff.partition("\0\0")
+        eval_res = git_gate.evaluate_staged_read_only(
+            repo, raw_meta, cached_diff, {}, run_toolchain=False,
+        )
+        self.assertEqual(eval_res["pack_digest"], "unreadable")
+        rules = {v["rule_id"] for v in eval_res["violations"]}
+        self.assertIn("PY_MUTABLE_DEFAULT_ARG", rules)
+
+    def test_round2_cr5_no_commit_wal_prevents_torn_read(self) -> None:
+        import struct
+        from typing import Any
+        from riglock.storage.store import _wal_checksum, open_sqlite_zero_write
+
+        db_path = self.root / "nocommit.db"
+        with closing(sqlite3.connect(db_path)) as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("CREATE TABLE items(val INT)")
+            writer.execute("INSERT INTO items VALUES (1)")
+            writer.commit()
+            writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        db_raw = db_path.read_bytes()
+        page_size = struct.unpack_from(">H", db_raw, 16)[0]
+        if page_size == 1:
+            page_size = 65536
+        # Valid 32-byte big-endian WAL header with 0 committed frames
+        header24 = struct.pack(">IIIIII", 0x377F0683, 3007000, page_size, 0, 1, 2)
+        ck0, ck1 = _wal_checksum(header24, 0, 0, True)
+        wal_path = db_path.with_name("nocommit.db-wal")
+        wal_path.write_bytes(header24 + struct.pack(">II", ck0, ck1))
+
+        with open_sqlite_zero_write(db_path, allowed_root=self.root) as ro_conn:
+            first_count = ro_conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+            # Mutate on-disk WAL/DB mid-read; in-memory deserialized snapshot stays consistent
+            with closing(sqlite3.connect(db_path)) as writer:
+                writer.execute("INSERT INTO items VALUES (2)")
+                writer.commit()
+            second_count = ro_conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+        self.assertEqual(first_count, 1)
+        self.assertEqual(second_count, 1)
+
+        # Also verify Python 3.10 fallback (no deserialize) detects concurrent change post-yield
+        with closing(sqlite3.connect(db_path)) as writer:
+            writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        wal_path.write_bytes(header24 + struct.pack(">II", ck0, ck1))
+        real_connect = sqlite3.connect
+
+        class _NoDeserializeConn:
+            def __init__(self, inner: sqlite3.Connection) -> None:
+                self._inner = inner
+
+            @property
+            def row_factory(self) -> object:
+                return self._inner.row_factory
+
+            @row_factory.setter
+            def row_factory(self, value: Any) -> None:
+                self._inner.row_factory = value
+
+            def execute(self, *args: Any, **kwargs: Any) -> sqlite3.Cursor:
+                return self._inner.execute(*args, **kwargs)
+
+            def close(self) -> None:
+                self._inner.close()
+
+        def fake_connect(*args: Any, **kwargs: Any) -> Any:
+            conn = real_connect(*args, **kwargs)
+            if args and args[0] == ":memory:":
+                return _NoDeserializeConn(conn)
+            return conn
+
+        with self.assertRaises(sqlite3.DatabaseError):
+            with patch("riglock.storage.store.sqlite3.connect", side_effect=fake_connect):
+                with open_sqlite_zero_write(db_path, allowed_root=self.root) as ro_conn:
+                    ro_conn.execute("SELECT COUNT(*) FROM items").fetchone()
+                    with closing(real_connect(db_path)) as writer:
+                        writer.execute("INSERT INTO items VALUES (3)")
+                        writer.commit()
+
+    def test_round2_cr6_toplevel_preserves_trailing_space_on_rstrip(self) -> None:
+        from riglock.tasks import gate_snapshot
+
+        repo = self.root / "rstrip-repo"
+        _init_git_repo(repo)
+        fake_proc = subprocess.CompletedProcess(
+            args=["git", "rev-parse", "--show-toplevel"],
+            returncode=0,
+            stdout=f"{repo} \n",
+            stderr="",
+        )
+        seen_paths: list[object] = []
+        real_path = Path
+
+        def recording_path(p: object) -> Path:
+            seen_paths.append(p)
+            return real_path(str(p))
+
+        with patch.object(gate_snapshot, "_git_readonly", return_value=fake_proc), patch.object(
+            gate_snapshot, "Path", side_effect=recording_path
+        ):
+            _head, _unborn, err = gate_snapshot._read_head_state(repo)
+        self.assertIn(f"{repo} ", seen_paths)
+        if os.name != "nt":
+            self.assertIsNotNone(err)
+            self.assertIn("not the git repository root", err or "")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -181,6 +181,85 @@ class TestNodeCliParity(unittest.TestCase):
             self.assertEqual(payload["status"], "idle")
             self.assertEqual(Path(payload["repo_root"]).resolve(), repo.resolve())
 
+    def test_node_cli_trusted_cwd_flag_prefixes_missing_value_tilde_and_env_paths(self) -> None:
+        node_bin = self._require_node_dist()
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            caller = base / "caller"
+            target = base / "target"
+            caller.mkdir()
+            target.mkdir()
+            _init_temp_git_repo(caller)
+            _init_temp_git_repo(target)
+
+            # CR #7: --rep prefix selects target, not caller cwd
+            proc_rep = subprocess.run(
+                [node_bin, str(BIN_RIGLOCK_JS), "snapshot", "--rep", str(target), "--json"],
+                cwd=str(caller),
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_rep.returncode, 0, proc_rep.stderr)
+            self.assertEqual(Path(json.loads(proc_rep.stdout)["repo_root"]).resolve(), target.resolve())
+
+            # Empty --repo= targets caller cwd, never PACKAGE_ROOT
+            proc_empty = subprocess.run(
+                [node_bin, str(BIN_RIGLOCK_JS), "snapshot", "--repo=", "--json"],
+                cwd=str(caller),
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_empty.returncode, 0, proc_empty.stderr)
+            self.assertEqual(Path(json.loads(proc_empty.stdout)["repo_root"]).resolve(), caller.resolve())
+
+            # Astra: stats --html --json MUST fail missing value and NOT create a file named --json
+            proc_missing = subprocess.run(
+                [node_bin, str(BIN_RIGLOCK_JS), "stats", "--html", "--json"],
+                cwd=str(caller),
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertNotEqual(proc_missing.returncode, 0)
+            self.assertFalse((caller / "--json").exists())
+
+            # Astra: stats --ht=out.html writes to caller cwd, not PACKAGE_ROOT
+            proc_ht = subprocess.run(
+                [node_bin, str(BIN_RIGLOCK_JS), "stats", "--ht=out.html", "--json"],
+                cwd=str(caller),
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_ht.returncode, 0, proc_ht.stderr)
+            self.assertTrue((caller / "out.html").is_file())
+            self.assertFalse((REPO_ROOT / "out.html").exists())
+
+            # Tilde expansion must NOT be anchored to caller cwd
+            proc_tilde = subprocess.run(
+                [node_bin, str(BIN_RIGLOCK_JS), "snapshot", "--repo", "~/riglock-nonexistent-tilde-xyz", "--json"],
+                cwd=str(caller),
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_tilde.returncode, 2)
+            reported_root = json.loads(proc_tilde.stdout)["repo_root"]
+            self.assertNotIn(str(caller), reported_root)
+
+            # CR #8: relative RIGLOCK_TASK_STATE_ROOT and PED_TASK_STATE_ROOT resolve against caller cwd
+            from unittest.mock import patch
+            from riglock import events
+
+            rel_state = base / "rel-ledger"
+            env_rel = dict(os.environ)
+            env_rel.pop("RIGLOCK_TASK_STATE_ROOT", None)
+            env_rel["PED_TASK_STATE_ROOT"] = "../rel-ledger"
+            with patch.dict(os.environ, {"RIGLOCK_TASK_STATE_ROOT": str(rel_state)}, clear=False):
+                events.record(caller, "chg1", True, 5.0, [])
+            proc_env = subprocess.run(
+                [node_bin, str(BIN_RIGLOCK_JS), "snapshot", "--details", "--json"],
+                cwd=str(caller),
+                env=env_rel,
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_env.returncode, 0, proc_env.stderr)
+            ledger_info = json.loads(proc_env.stdout)["ledger"]
+            self.assertEqual(ledger_info["source_status"], "ok")
+            self.assertEqual(ledger_info["event_count"], 1)
+
     def test_node_cli_policy_authorize_preserves_hmac_key_file(self) -> None:
         node_bin = self._require_node_dist()
         with tempfile.TemporaryDirectory() as repo_tmp, tempfile.TemporaryDirectory() as key_tmp:

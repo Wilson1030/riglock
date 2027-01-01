@@ -124,6 +124,34 @@ def _ensure_contained_regular_file(path: Path, allowed_root: Path) -> Path:
     return resolved
 
 
+def _verify_stat_unchanged(
+    target: Path,
+    db_before: os.stat_result,
+    wal_candidate: Path,
+    wal_before: os.stat_result | None,
+) -> None:
+    try:
+        db_after = target.stat()
+    except OSError as exc:
+        raise sqlite3.DatabaseError("state changed during read") from exc
+    if (db_before.st_ino, db_before.st_size, db_before.st_mtime_ns) != (
+        db_after.st_ino, db_after.st_size, db_after.st_mtime_ns
+    ):
+        raise sqlite3.DatabaseError("state changed during read")
+    if wal_before is None:
+        if wal_candidate.exists() or wal_candidate.is_symlink():
+            raise sqlite3.DatabaseError("state changed during read")
+        return
+    try:
+        wal_after = wal_candidate.stat()
+    except OSError as exc:
+        raise sqlite3.DatabaseError("state changed during read") from exc
+    if (wal_before.st_ino, wal_before.st_size, wal_before.st_mtime_ns) != (
+        wal_after.st_ino, wal_after.st_size, wal_after.st_mtime_ns
+    ):
+        raise sqlite3.DatabaseError("state changed during read")
+
+
 @contextmanager
 def open_sqlite_zero_write(
     db_path: Path,
@@ -159,34 +187,30 @@ def open_sqlite_zero_write(
         with closing(sqlite3.connect(f"{target.as_uri()}?mode=ro&immutable=1", uri=True)) as conn:
             conn.row_factory = sqlite3.Row
             yield conn
-            db_after = target.stat()
-            if (db_before.st_ino, db_before.st_size, db_before.st_mtime_ns) != (
-                db_after.st_ino, db_after.st_size, db_after.st_mtime_ns
-            ):
-                raise sqlite3.DatabaseError("state changed during read")
-            if wal_before is None and (wal_candidate.exists() or wal_candidate.is_symlink()):
-                raise sqlite3.DatabaseError("state changed during read")
-            if wal_before is not None:
-                wal_after = wal.stat()
-                if (wal_before.st_ino, wal_before.st_size, wal_before.st_mtime_ns) != (
-                    wal_after.st_ino, wal_after.st_size, wal_after.st_mtime_ns
-                ):
-                    raise sqlite3.DatabaseError("state changed during read")
+            _verify_stat_unchanged(target, db_before, wal_candidate, wal_before)
         return
 
     db_bytes = bytearray(target.read_bytes())
     wal_bytes = wal.read_bytes()
-    db_after = target.stat()
-    wal_after = wal.stat()
-    for old, new in ((db_before, db_after), (wal_before, wal_after)):
-        if (old.st_ino, old.st_size, old.st_mtime_ns) != (new.st_ino, new.st_size, new.st_mtime_ns):
-            raise sqlite3.DatabaseError("state changed during read")
+    _verify_stat_unchanged(target, db_before, wal_candidate, wal_before)
 
     has_committed = _overlay_wal_bytes(db_bytes, wal_bytes, max_expanded_bytes=max_expanded_bytes)
     if not has_committed:
+        with closing(sqlite3.connect(":memory:")) as mem_conn:
+            deserialize = getattr(mem_conn, "deserialize", None)
+            if deserialize is not None:
+                if len(db_bytes) >= 100 and db_bytes[18] == 2 and db_bytes[19] == 2:
+                    db_bytes[18] = 1
+                    db_bytes[19] = 1
+                mem_conn.row_factory = sqlite3.Row
+                deserialize(bytes(db_bytes))
+                yield mem_conn
+                return
+        # Python 3.10 fallback without sqlite3.Connection.deserialize: apply post-yield stat checks.
         with closing(sqlite3.connect(f"{target.as_uri()}?mode=ro&immutable=1", uri=True)) as conn:
             conn.row_factory = sqlite3.Row
             yield conn
+            _verify_stat_unchanged(target, db_before, wal_candidate, wal_before)
         return
 
     if len(db_bytes) >= 100 and db_bytes[18] == 2 and db_bytes[19] == 2:

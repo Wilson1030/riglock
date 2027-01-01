@@ -66,6 +66,7 @@ let focusGeneration = 0;
 let lookupSeq = 0;
 let focusExplicitlySet = false;
 let focusTransitionPending = false;
+let requestedWorkspaceId: string | null = null;
 let activeWorkspaceId: string | null = null;
 let activeWorkspaceListId: string | null = null;
 let activeWorkspaceName: string | null = null;
@@ -92,7 +93,7 @@ const snapshotCache = new Map<string, CacheEntry>();
 function canonicalizeLocal(path: string): string | null {
   if (runtimeOpts.canonicalize) return runtimeOpts.canonicalize(path);
   try {
-    return realpathSync(path);
+    return realpathSync.native(path);
   } catch {
     return null;
   }
@@ -251,6 +252,18 @@ async function ensureActiveWorkspace(orca: OrcaWorkerLike): Promise<void> {
     resetToWorkspace(orca, row ? row.id : null, row?.name ?? null, canonical);
     return;
   }
+  if (requestedWorkspaceId) {
+    if (focusTransitionPending) return;
+    const retryId = requestedWorkspaceId;
+    const seq = ++lookupSeq;
+    const row = await lookupWorkspace(orca, retryId);
+    if (seq !== lookupSeq || requestedWorkspaceId !== retryId) return;
+    if (!row) return;
+    const canonical = canonicalizeLocal(row.path);
+    if (!canonical) return;
+    resetToWorkspace(orca, row.id, row.name ?? null, canonical);
+    return;
+  }
   if (focusExplicitlySet) return;
   if (!orca.host.has("workspace.readContext")) return;
   const seq = ++lookupSeq;
@@ -259,6 +272,7 @@ async function ensureActiveWorkspace(orca: OrcaWorkerLike): Promise<void> {
     if (seq !== lookupSeq) return;
     const nextId = ctx?.workspaceId ?? null;
     if (!nextId) return;
+    requestedWorkspaceId = nextId;
     const row = await lookupWorkspace(orca, nextId);
     if (seq !== lookupSeq) return;
     const canonical = row ? canonicalizeLocal(row.path) : null;
@@ -271,8 +285,9 @@ async function ensureActiveWorkspace(orca: OrcaWorkerLike): Promise<void> {
 
 async function runRefresh(
   orca: OrcaWorkerLike,
-  opts: { details: boolean; fromRecheck: boolean },
+  opts: { details: boolean; fromRecheck: boolean; notifyOnTransition?: boolean },
 ): Promise<WorkerViewState> {
+  const notifyOnTransition = opts.notifyOnTransition ?? opts.fromRecheck;
   if (!inFlightPromise && !opts.fromRecheck) {
     await ensureActiveWorkspace(orca);
   }
@@ -314,7 +329,8 @@ async function runRefresh(
         return buildViewState();
       }
       const hadDetails = Boolean(activeSnapshot?.coordination || activeSnapshot?.ledger);
-      const nextSnapshot = opts.fromRecheck && hadDetails && !result.snapshot.coordination
+      const retainPriorDetails = !opts.details && opts.fromRecheck && hadDetails && !result.snapshot.coordination;
+      const nextSnapshot = retainPriorDetails
         ? {
             ...result.snapshot,
             ...(activeSnapshot?.coordination ? { coordination: activeSnapshot.coordination } : {}),
@@ -329,7 +345,7 @@ async function runRefresh(
       activeFromCache = false;
       activeCliMissing = result.cliMissing;
       activeError = result.error;
-      activeDetailsStale = opts.fromRecheck ? hadDetails : false;
+      activeDetailsStale = retainPriorDetails;
       snapshotCache.set(runRoot, {
         snapshot: nextSnapshot,
         detailsStale: activeDetailsStale,
@@ -350,7 +366,7 @@ async function runRefresh(
       }
 
       if (
-        opts.fromRecheck &&
+        notifyOnTransition &&
         recheckEnabled &&
         (prevStatus === "idle" || prevStatus === "pass") &&
         nextStatus === "fail" &&
@@ -374,10 +390,10 @@ async function runRefresh(
           runFocusGen === focusGeneration &&
           runRoot === activeCanonicalRoot &&
           !focusTransitionPending;
+        const carryRecheck = recheckPending && recheckEnabled;
         const wantRecheckFollowUp =
           !wantDetailsFollowUp &&
-          recheckPending &&
-          recheckEnabled &&
+          carryRecheck &&
           runFocusGen === focusGeneration &&
           runRoot === activeCanonicalRoot &&
           !focusTransitionPending;
@@ -390,7 +406,11 @@ async function runRefresh(
           const resolveWaiter = resolvePendingDetails;
           resolvePendingDetails = null;
           pendingDetailsPromise = null;
-          const followUp = runRefresh(orca, { details: true, fromRecheck: false });
+          const followUp = runRefresh(orca, {
+            details: true,
+            fromRecheck: false,
+            notifyOnTransition: carryRecheck,
+          });
           if (resolveWaiter) {
             void followUp.then(resolveWaiter);
           }
@@ -552,11 +572,13 @@ export default function activate(orca: OrcaWorkerLike): void {
     const nextId = ctx?.workspaceId ?? null;
     if (!nextId) {
       lookupSeq += 1;
+      requestedWorkspaceId = null;
       focusTransitionPending = false;
       if (activeWorkspaceId === null && activeCanonicalRoot === null) return;
       resetToWorkspace(orca, null, null, null);
       return;
     }
+    requestedWorkspaceId = nextId;
     if (nextId === activeWorkspaceId && !focusTransitionPending && activeCanonicalRoot !== null) {
       // Re-verify uniqueness on same-ID events without resetting state when identity is unchanged.
       const checkId = nextId;
@@ -627,6 +649,7 @@ export function deactivate(): void {
   lookupSeq += 1;
   focusExplicitlySet = false;
   focusTransitionPending = false;
+  requestedWorkspaceId = null;
   activeWorkspaceId = null;
   activeWorkspaceListId = null;
   activeWorkspaceName = null;

@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { lstat, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
@@ -329,17 +329,46 @@ export interface RunnerOptions {
   readonly timeoutMs?: number;
 }
 
+const RELATIVE_PATH_ENV_KEYS = new Set([
+  "RIGLOCK_HOME",
+  "RIGLOCK_WORKTREE_ROOT",
+  "RIGLOCK_TASK_STATE_ROOT",
+  "PED_TASK_STATE_ROOT",
+  "RIGLOCK_HMAC_KEY_FILE",
+  "PED_HMAC_KEY_FILE",
+]);
+
+function canonicalizeExpectedRoot(repoRoot: string): string {
+  try {
+    return realpathSync.native(repoRoot);
+  } catch {
+    return repoRoot;
+  }
+}
+
+function resolveEnvPathsAgainstRepo(env: NodeJS.ProcessEnv, baseDir: string): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = { ...env };
+  for (const key of Object.keys(out)) {
+    const val = out[key];
+    if (val === undefined || !RELATIVE_PATH_ENV_KEYS.has(key.toUpperCase())) continue;
+    if (!val || val.startsWith("~") || isAbsolute(val)) continue;
+    out[key] = resolve(baseDir, val);
+  }
+  return out;
+}
+
 export async function runSnapshotCli(
   repoRoot: string,
   options: RunnerOptions & { readonly details?: boolean } = {},
 ): Promise<{ snapshot: RigLockSnapshot; error: string | null; cliMissing: boolean }> {
-  const env = options.env ?? buildScrubbedEnv();
+  const canonicalRoot = canonicalizeExpectedRoot(repoRoot);
+  const env = resolveEnvPathsAgainstRepo(options.env ?? buildScrubbedEnv(), canonicalRoot);
   const resolved = resolveCliInvocation(options.cliCommand ?? "riglock", options.cliPrefixArgs ?? [], env);
   if (!resolved.command) {
     const err = resolved.error ?? "RigLock CLI unavailable.";
-    return { snapshot: makeUnavailableSnapshot(repoRoot, err), error: err, cliMissing: resolved.missing };
+    return { snapshot: makeUnavailableSnapshot(canonicalRoot, err), error: err, cliMissing: resolved.missing };
   }
-  const args = [...resolved.prefixArgs, "snapshot", "--repo", repoRoot, "--json"];
+  const args = [...resolved.prefixArgs, "snapshot", "--repo", canonicalRoot, "--json"];
   if (options.details) args.push("--details");
   const exec = options.exec ?? defaultExecutor;
   const res = await exec(resolved.command, args, {
@@ -351,17 +380,17 @@ export async function runSnapshotCli(
   });
   if (res.truncated) {
     const err = "riglock snapshot output exceeded 2 MiB limit.";
-    return { snapshot: makeUnavailableSnapshot(repoRoot, err), error: err, cliMissing: false };
+    return { snapshot: makeUnavailableSnapshot(canonicalRoot, err), error: err, cliMissing: false };
   }
   if (res.timedOut) {
     const err = options.signal?.aborted ? "riglock snapshot cancelled." : "riglock snapshot timed out.";
-    return { snapshot: makeUnavailableSnapshot(repoRoot, err), error: err, cliMissing: false };
+    return { snapshot: makeUnavailableSnapshot(canonicalRoot, err), error: err, cliMissing: false };
   }
   if (res.spawnError) {
     const err = `Failed to run riglock: ${sanitizeText(res.spawnError)}`;
-    return { snapshot: makeUnavailableSnapshot(repoRoot, err), error: err, cliMissing: /ENOENT/i.test(res.spawnError) };
+    return { snapshot: makeUnavailableSnapshot(canonicalRoot, err), error: err, cliMissing: /ENOENT/i.test(res.spawnError) };
   }
-  const parsed = parseSnapshotJson(res.stdout, res.exitCode, repoRoot, repoRoot);
+  const parsed = parseSnapshotJson(res.stdout, res.exitCode, canonicalRoot, canonicalRoot);
   return { snapshot: parsed.snapshot, error: parsed.error, cliMissing: false };
 }
 
@@ -369,7 +398,8 @@ export async function runStatsHtmlReportCli(
   repoRoot: string,
   options: RunnerOptions = {},
 ): Promise<ReportResult> {
-  const env = options.env ?? buildScrubbedEnv();
+  const canonicalRoot = canonicalizeExpectedRoot(repoRoot);
+  const env = resolveEnvPathsAgainstRepo(options.env ?? buildScrubbedEnv(), canonicalRoot);
   const resolved = resolveCliInvocation(options.cliCommand ?? "riglock", options.cliPrefixArgs ?? [], env);
   if (!resolved.command) {
     return { status: "unavailable", error: resolved.error ?? "RigLock CLI unavailable." };
@@ -377,7 +407,7 @@ export async function runStatsHtmlReportCli(
   const tempDir = await mkdtemp(join(tmpdir(), "orca-riglock-report-"));
   const htmlPath = join(tempDir, "riglock-report.html");
   try {
-    const args = [...resolved.prefixArgs, "stats", "--repo", repoRoot, "--json", "--html", htmlPath];
+    const args = [...resolved.prefixArgs, "stats", "--repo", canonicalRoot, "--json", "--html", htmlPath];
     const exec = options.exec ?? defaultExecutor;
     const res = await exec(resolved.command, args, {
       cwd: trustedCwdForCli(resolved),

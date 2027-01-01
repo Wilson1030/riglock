@@ -189,14 +189,15 @@ class OrcaRigLockPluginTests(unittest.TestCase):
                 "  details: true,"
                 "  timeoutMs: 15000,"
                 "});"
-                "console.log(JSON.stringify(res.snapshot));"
+                "console.log(JSON.stringify({ snapshot: res.snapshot, error: res.error }));"
             )
             before = db.read_bytes()
             output = subprocess.check_output(
                 [node, "--input-type=module", "-e", js], cwd=PLUGIN_DIR, env=env, timeout=30
             )
-            snap = json.loads(output)
-            self.assertEqual(snap["status"], "idle")
+            out = json.loads(output)
+            snap = out["snapshot"]
+            self.assertEqual(snap["status"], "idle", out.get("error"))
             self.assertEqual(snap["coordination"]["source_status"], "empty")
             self.assertEqual(snap["ledger"]["source_status"], "unverified")
             self.assertIs(snap["ledger"]["ledger_verified"], False)

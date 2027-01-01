@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,6 +20,10 @@ import {
   parseSnapshotJson,
   type RigLockSnapshot,
 } from "../src/protocol.js";
+
+async function mkCanonicalTemp(prefix: string): Promise<string> {
+  return realpathSync.native(await mkdtemp(join(tmpdir(), prefix)));
+}
 import { renderStatusChip } from "../src/statusChip.js";
 import activate, {
   configureWorkerForTests,
@@ -27,10 +31,14 @@ import activate, {
   type OrcaWorkerLike,
 } from "../src/worker.js";
 
+const DEMO_ROOT = process.platform === "win32" ? "C:\\repo\\demo" : "/repo/demo";
+const DEMO_OTHER_ROOT = process.platform === "win32" ? "C:\\repo\\other" : "/repo/other";
+const CLI_TEST_ROOT = process.platform === "win32" ? "C:\\repo" : "/repo";
+
 function makeSnapshot(overrides: Partial<RigLockSnapshot> = {}): RigLockSnapshot {
   return {
     schema: SNAPSHOT_SCHEMA,
-    repo_root: "/repo/demo",
+    repo_root: DEMO_ROOT,
     observed_at: "2026-12-31T15:00:00Z",
     head: "a".repeat(40),
     unborn_head: false,
@@ -196,10 +204,10 @@ describe("protocol parser & safety helpers", () => {
 
   it("rejects contradictory PASS payloads, repo_root mismatches, and contradictory details", () => {
     const wrongRoot = parseSnapshotJson(
-      JSON.stringify(makeSnapshot({ repo_root: "/repo/other" })),
+      JSON.stringify(makeSnapshot({ repo_root: DEMO_OTHER_ROOT })),
       0,
-      "/repo/demo",
-      "/repo/demo",
+      DEMO_ROOT,
+      DEMO_ROOT,
     );
     assert.equal(wrongRoot.snapshot.status, "unavailable");
     assert.match(wrongRoot.error ?? "", /repo_root mismatch/);
@@ -207,32 +215,32 @@ describe("protocol parser & safety helpers", () => {
     const zeroCheckedPass = parseSnapshotJson(
       JSON.stringify(makeSnapshot({ status: "pass", staged_files: 0, checked_files: 0 })),
       0,
-      "/repo/demo",
-      "/repo/demo",
+      DEMO_ROOT,
+      DEMO_ROOT,
     );
     assert.equal(zeroCheckedPass.snapshot.status, "unavailable");
 
     const checkedGtStaged = parseSnapshotJson(
       JSON.stringify(makeSnapshot({ status: "pass", staged_files: 1, checked_files: 2 })),
       0,
-      "/repo/demo",
-      "/repo/demo",
+      DEMO_ROOT,
+      DEMO_ROOT,
     );
     assert.equal(checkedGtStaged.snapshot.status, "unavailable");
 
     const idleNonZero = parseSnapshotJson(
       JSON.stringify(makeSnapshot({ status: "idle", staged_files: 1, checked_files: 0 })),
       0,
-      "/repo/demo",
-      "/repo/demo",
+      DEMO_ROOT,
+      DEMO_ROOT,
     );
     assert.equal(idleNonZero.snapshot.status, "unavailable");
 
     const failZeroViol = parseSnapshotJson(
       JSON.stringify(makeSnapshot({ status: "fail", violation_count: 0 })),
       1,
-      "/repo/demo",
-      "/repo/demo",
+      DEMO_ROOT,
+      DEMO_ROOT,
     );
     assert.equal(failZeroViol.snapshot.status, "unavailable");
 
@@ -250,8 +258,8 @@ describe("protocol parser & safety helpers", () => {
         }),
       ),
       0,
-      "/repo/demo",
-      "/repo/demo",
+      DEMO_ROOT,
+      DEMO_ROOT,
     );
     assert.equal(badLedger.snapshot.status, "unavailable");
     assert.match(badLedger.error ?? "", /Contradictory ledger/);
@@ -259,14 +267,57 @@ describe("protocol parser & safety helpers", () => {
     const badRemaining = parseSnapshotJson(
       JSON.stringify(makeSnapshot({ status: "fail", violation_count: 2, remaining_violations: 0 })),
       1,
-      "/repo/demo",
-      "/repo/demo",
+      DEMO_ROOT,
+      DEMO_ROOT,
     );
     assert.equal(badRemaining.snapshot.status, "unavailable");
+
+    if (process.platform !== "win32") {
+      const backslashDiff = parseSnapshotJson(
+        JSON.stringify(makeSnapshot({ repo_root: "/a\\b" })),
+        0,
+        "/a/b",
+        "/a/b",
+      );
+      assert.equal(backslashDiff.snapshot.status, "unavailable");
+      assert.match(backslashDiff.error ?? "", /repo_root mismatch/);
+
+      const rootVsOther = parseSnapshotJson(
+        JSON.stringify(makeSnapshot({ repo_root: "/other" })),
+        0,
+        "/",
+        "/",
+      );
+      assert.equal(rootVsOther.snapshot.status, "unavailable");
+
+      const rootExact = parseSnapshotJson(
+        JSON.stringify(makeSnapshot({ repo_root: "/" })),
+        0,
+        "/",
+        "/",
+      );
+      assert.equal(rootExact.snapshot.status, "pass");
+    }
+
+    const emptyExpected = parseSnapshotJson(
+      JSON.stringify(makeSnapshot({ repo_root: "" })),
+      0,
+      "/repo/demo",
+      "",
+    );
+    assert.equal(emptyExpected.snapshot.status, "unavailable");
+
+    const relRoot = parseSnapshotJson(
+      JSON.stringify(makeSnapshot({ repo_root: "relative/repo" })),
+      0,
+      "relative/repo",
+      "relative/repo",
+    );
+    assert.equal(relRoot.snapshot.status, "unavailable");
   });
 
   it("resolves Windows .cmd shim without shell and fails closed without backing script", async () => {
-    const root = await mkdtemp(join(tmpdir(), "riglock-shim-"));
+    const root = await mkCanonicalTemp("riglock-shim-");
     try {
       const binDir = join(root, "node_modules", ".bin");
       const jsPath = join(root, "node_modules", "@wilson1030", "riglock", "bin", "riglock.js");
@@ -321,12 +372,12 @@ describe("statusChip", () => {
 describe("cliRunner snapshot and HTML report", () => {
   it("passes --details only when requested and handles truncation/timeout", async () => {
     const seenArgs: Array<readonly string[]> = [];
-    const snap = await runSnapshotCli("/repo", {
+    const snap = await runSnapshotCli(CLI_TEST_ROOT, {
       cliCommand: process.execPath,
       exec: async (_cmd, args) => {
         seenArgs.push(args);
         return {
-          stdout: JSON.stringify(makeSnapshot({ repo_root: "/repo", status: "idle", staged_files: 0, checked_files: 0 })),
+          stdout: JSON.stringify(makeSnapshot({ repo_root: CLI_TEST_ROOT, status: "idle", staged_files: 0, checked_files: 0 })),
           stderr: "",
           exitCode: 0,
           timedOut: false,
@@ -338,13 +389,13 @@ describe("cliRunner snapshot and HTML report", () => {
     assert.equal(snap.snapshot.status, "idle");
     assert.equal(seenArgs[0]?.includes("--details"), false);
 
-    await runSnapshotCli("/repo", {
+    await runSnapshotCli(CLI_TEST_ROOT, {
       cliCommand: process.execPath,
       details: true,
       exec: async (_cmd, args) => {
         seenArgs.push(args);
         return {
-          stdout: JSON.stringify(makeSnapshot({ repo_root: "/repo", status: "pass" })),
+          stdout: JSON.stringify(makeSnapshot({ repo_root: CLI_TEST_ROOT, status: "pass" })),
           stderr: "",
           exitCode: 0,
           timedOut: false,
@@ -436,7 +487,7 @@ describe("worker lifecycle, dedup, safe editor.open, and opt-in recheck", () => 
   });
 
   it("runs zero CLI on activate, focus switch, panel getState, and same-workspace terminal change", async () => {
-    const wsDir = await mkdtemp(join(tmpdir(), "riglock-ws-"));
+    const wsDir = await mkCanonicalTemp("riglock-ws-");
     try {
       let cliCalls = 0;
       configureWorkerForTests({
@@ -471,8 +522,8 @@ describe("worker lifecycle, dedup, safe editor.open, and opt-in recheck", () => 
   });
 
   it("drops late A->B->A responses and refuses remote workspaces", async () => {
-    const dirA = await mkdtemp(join(tmpdir(), "riglock-a-"));
-    const dirB = await mkdtemp(join(tmpdir(), "riglock-b-"));
+    const dirA = await mkCanonicalTemp("riglock-a-");
+    const dirB = await mkCanonicalTemp("riglock-b-");
     try {
       let releaseFirst!: () => void;
       const firstGate = new Promise<void>((r) => { releaseFirst = r; });
@@ -531,8 +582,8 @@ describe("worker lifecycle, dedup, safe editor.open, and opt-in recheck", () => 
   });
 
   it("enforces safe editor.open checks including symlink escapes, traversal, directories, and stale generation", async () => {
-    const repoDir = await mkdtemp(join(tmpdir(), "riglock-open-"));
-    const outsideDir = await mkdtemp(join(tmpdir(), "riglock-outside-"));
+    const repoDir = await mkCanonicalTemp("riglock-open-");
+    const outsideDir = await mkCanonicalTemp("riglock-outside-");
     try {
       await mkdir(join(repoDir, "src"), { recursive: true });
       await writeFile(join(repoDir, "src", "ok.py"), "x = 1\n", "utf8");
@@ -599,7 +650,7 @@ describe("worker lifecycle, dedup, safe editor.open, and opt-in recheck", () => 
   });
 
   it("notifies ONCE on opt-in exact-workspace idle/pass -> fail transition and resets on switch", async () => {
-    const repoDir = await mkdtemp(join(tmpdir(), "riglock-recheck-"));
+    const repoDir = await mkCanonicalTemp("riglock-recheck-");
     try {
       const sequence: Array<{ status: RigLockSnapshot["status"]; count: number; exit: number }> = [
         { status: "pass", count: 0, exit: 0 }, // baseline on enable (no notif)
@@ -683,8 +734,8 @@ describe("worker lifecycle, dedup, safe editor.open, and opt-in recheck", () => 
   });
 
   it("B3: advances generation on same-workspace refresh and invalidates focus synchronously while workspace.list is pending", async () => {
-    const dirA = await mkdtemp(join(tmpdir(), "riglock-b3a-"));
-    const dirB = await mkdtemp(join(tmpdir(), "riglock-b3b-"));
+    const dirA = await mkCanonicalTemp("riglock-b3a-");
+    const dirB = await mkCanonicalTemp("riglock-b3b-");
     try {
       await writeFile(join(dirA, "old.py"), "x\n", "utf8");
       await writeFile(join(dirA, "new.py"), "y\n", "utf8");
@@ -757,7 +808,7 @@ describe("worker lifecycle, dedup, safe editor.open, and opt-in recheck", () => 
   });
 
   it("B4: resets baseline on STALE, rejects pre-opt-in done events, and rejects relative PATH entries", async () => {
-    const repoDir = await mkdtemp(join(tmpdir(), "riglock-b4-"));
+    const repoDir = await mkCanonicalTemp("riglock-b4-");
     const relBin = await mkdtemp(join(process.cwd(), "tmp-rel-path-"));
     try {
       await writeFile(join(relBin, process.platform === "win32" ? "riglock.exe" : "riglock"), "stub", {
@@ -832,7 +883,7 @@ describe("worker lifecycle, dedup, safe editor.open, and opt-in recheck", () => 
   });
 
   it("B6: forwards AbortSignal from panel request context into generateReport runner", async () => {
-    const repoDir = await mkdtemp(join(tmpdir(), "riglock-b6-"));
+    const repoDir = await mkCanonicalTemp("riglock-b6-");
     try {
       let receivedSignal: AbortSignal | undefined;
       configureWorkerForTests({
@@ -904,8 +955,8 @@ describe("worker lifecycle, dedup, safe editor.open, and opt-in recheck", () => 
   });
 
   it("R1: coalesced recheckPending triggers exactly 1 follow-up on same workspace and 0 if focus switched mid-flight", async () => {
-    const dirA = await mkdtemp(join(tmpdir(), "riglock-r1a-"));
-    const dirB = await mkdtemp(join(tmpdir(), "riglock-r1b-"));
+    const dirA = await mkCanonicalTemp("riglock-r1a-");
+    const dirB = await mkCanonicalTemp("riglock-r1b-");
     try {
       let releaseRun!: () => void;
       let gate: Promise<void> | null = null;
@@ -980,8 +1031,8 @@ describe("worker lifecycle, dedup, safe editor.open, and opt-in recheck", () => 
   });
 
   it("Step 1-4 regressions: ambiguous host IDs, details coalescing, cache markers, ..valid.py, and report focus guard", async () => {
-    const dirA = await mkdtemp(join(tmpdir(), "riglock-reg-a-"));
-    const dirB = await mkdtemp(join(tmpdir(), "riglock-reg-b-"));
+    const dirA = await mkCanonicalTemp("riglock-reg-a-");
+    const dirB = await mkCanonicalTemp("riglock-reg-b-");
     try {
       await writeFile(join(dirA, "..valid.py"), "x = 1\n", "utf8");
 
@@ -1156,8 +1207,8 @@ describe("worker lifecycle, dedup, safe editor.open, and opt-in recheck", () => 
   });
 
   it("audit eb7e643: dynamic cross-host duplicate ID invalidates active view and A late finally cannot clobber B details", async () => {
-    const dirA = await mkdtemp(join(tmpdir(), "riglock-eb-a-"));
-    const dirB = await mkdtemp(join(tmpdir(), "riglock-eb-b-"));
+    const dirA = await mkCanonicalTemp("riglock-eb-a-");
+    const dirB = await mkCanonicalTemp("riglock-eb-b-");
     try {
       const rows: Array<{ id: string; name?: string; path: string; hostId?: string | null }> = [
         { id: "x", name: "A", path: dirA, hostId: "local" },
@@ -1261,6 +1312,158 @@ describe("worker lifecycle, dedup, safe editor.open, and opt-in recheck", () => 
     } finally {
       await rm(dirA, { recursive: true, force: true });
       await rm(dirB, { recursive: true, force: true });
+    }
+  });
+
+  it("Round 2: anchors relative env paths to repoRoot, retries transient workspace.list failures, and preserves coalesced recheck notify", async () => {
+    const dirA = await mkCanonicalTemp("riglock-r2a-");
+    try {
+      // CR #1: relative env paths anchored to canonical repoRoot; ~ and absolute values preserved.
+      let seenEnv: NodeJS.ProcessEnv | undefined;
+      const absHome = join(dirA, "abs-home");
+      await runSnapshotCli(dirA, {
+        cliCommand: process.execPath,
+        env: {
+          PATH: process.env.PATH,
+          RIGLOCK_TASK_STATE_ROOT: "rel-state",
+          PED_TASK_STATE_ROOT: "ped-state",
+          RIGLOCK_HOME: absHome,
+          RIGLOCK_HMAC_KEY_FILE: "~/.riglock/hmac.key",
+          PED_HMAC_KEY_FILE: "keys/ped.key",
+        },
+        exec: async (_cmd, _args, opts) => {
+          seenEnv = opts.env;
+          return {
+            stdout: JSON.stringify(makeSnapshot({ repo_root: dirA, status: "idle", staged_files: 0, checked_files: 0 })),
+            stderr: "",
+            exitCode: 0,
+            timedOut: false,
+            truncated: false,
+            spawnError: null,
+          };
+        },
+      });
+      assert.equal(seenEnv?.RIGLOCK_TASK_STATE_ROOT, join(dirA, "rel-state"));
+      assert.equal(seenEnv?.PED_TASK_STATE_ROOT, join(dirA, "ped-state"));
+      assert.equal(seenEnv?.RIGLOCK_HOME, absHome);
+      assert.equal(seenEnv?.RIGLOCK_HMAC_KEY_FILE, "~/.riglock/hmac.key");
+      assert.equal(seenEnv?.PED_HMAC_KEY_FILE, join(dirA, "keys", "ped.key"));
+
+      // CR #2: transient workspace.list failure recovers on explicit Refresh; explicit unfocus clears ID.
+      let listFails = true;
+      const fake = createFakeOrca([{ id: "ws-r2", name: "R2", path: dirA, hostId: "local" }], "ws-r2");
+      const origCall = fake.orca.host.call;
+      const wrapped: OrcaWorkerLike = {
+        ...fake.orca,
+        host: {
+          has: fake.orca.host.has,
+          call: async (method, params) => {
+            if (method === "workspace.list" && listFails) throw new Error("transient host error");
+            return origCall(method, params);
+          },
+        },
+      };
+      configureWorkerForTests({
+        cliCommand: process.execPath,
+        exec: async (_cmd, args) => {
+          const root = args[args.indexOf("--repo") + 1] ?? dirA;
+          return {
+            stdout: JSON.stringify(makeSnapshot({ repo_root: root, status: "pass" })),
+            stderr: "",
+            exitCode: 0,
+            timedOut: false,
+            truncated: false,
+            spawnError: null,
+          };
+        },
+      });
+      activate(wrapped);
+      fake.emit("workspace.changed", { context: { workspaceId: "ws-r2" } });
+      await fake.flush();
+      const failed = (await fake.request("riglock.refresh", { details: false })) as { error: string | null };
+      assert.match(failed.error ?? "", /No focused local workspace/);
+      listFails = false;
+      const recovered = (await fake.request("riglock.refresh", { details: false })) as {
+        workspaceId: string | null;
+        statusLabel: string;
+      };
+      assert.equal(recovered.workspaceId, "ws-r2");
+      assert.equal(recovered.statusLabel, "RigLock: PASS");
+
+      fake.emit("workspace.changed", { context: { workspaceId: null } });
+      await fake.flush();
+      const unfocused = (await fake.request("riglock.refresh", { details: false })) as { error: string | null };
+      assert.match(unfocused.error ?? "", /No focused local workspace/);
+      deactivate();
+
+      // CR #3: detailsPending + recheckPending coalescing fires PASS->FAIL notification once and keeps detailsStale=false.
+      let releaseFirst!: () => void;
+      const gate = new Promise<void>((r) => { releaseFirst = r; });
+      const seq: Array<{ status: RigLockSnapshot["status"]; count: number; exit: number; hasDetails: boolean }> = [];
+      let callNo = 0;
+      configureWorkerForTests({
+        cliCommand: process.execPath,
+        exec: async (_cmd, args) => {
+          callNo += 1;
+          const hasDetails = args.includes("--details");
+          const isFollowUp = hasDetails && callNo >= 4;
+          const status: RigLockSnapshot["status"] = isFollowUp ? "fail" : "pass";
+          seq.push({ status, count: isFollowUp ? 1 : 0, exit: isFollowUp ? 1 : 0, hasDetails });
+          if (callNo === 3) await gate;
+          return {
+            stdout: JSON.stringify(
+              makeSnapshot({
+                repo_root: dirA,
+                status,
+                violation_count: isFollowUp ? 1 : 0,
+                violations: isFollowUp ? [{ rule: "R1", path: "a.py", line: 1, message: "m", fix_hint: "" }] : [],
+                ...(hasDetails
+                  ? {
+                      coordination: {
+                        observed_at: "2026-12-31T15:00:00Z",
+                        source_status: "empty",
+                        active_claims: 0,
+                        queued_land: 0,
+                        error: null,
+                      },
+                    }
+                  : {}),
+              }),
+            ),
+            stderr: "",
+            exitCode: isFollowUp ? 1 : 0,
+            timedOut: false,
+            truncated: false,
+            spawnError: null,
+          };
+        },
+      });
+      const fake3 = createFakeOrca([{ id: "ws-r3", name: "R3", path: dirA, hostId: "local" }], "ws-r3");
+      activate(fake3.orca);
+      const init = (await fake3.request("riglock.refresh", { details: false })) as { generation: number };
+      await fake3.request("riglock.setRecheck", { enabled: true, generation: init.generation });
+      const p1 = fake3.request("riglock.refresh", { details: false });
+      await fake3.flush();
+      const pDet = fake3.request("riglock.refresh", { details: true }) as Promise<{
+        detailsStale: boolean;
+        snapshot: RigLockSnapshot | null;
+      }>;
+      fake3.emit("agent.status.changed", {
+        state: "done",
+        workspaceListId: "ws-r3",
+        paneKey: "p3",
+        receivedAt: Date.now() + 1000,
+      });
+      releaseFirst();
+      await p1;
+      const detRes = await pDet;
+      await fake3.flush();
+      assert.equal(detRes.detailsStale, false);
+      assert.equal(detRes.snapshot?.coordination?.source_status, "empty");
+      assert.equal(fake3.calls.filter((c) => c.method === "notifications.show").length, 1);
+      deactivate();
+    } finally {
+      await rm(dirA, { recursive: true, force: true });
     }
   });
 });

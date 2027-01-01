@@ -375,8 +375,14 @@ def snapshot_pack_state(repo: str | Path) -> tuple[tuple[str, ...], str]:
 
 
 def enforced_pack_ids(repo: str | Path) -> tuple[str, ...]:
-    """Return sorted built-in pack IDs currently set to ``enforce`` for *repo*."""
-    return snapshot_pack_state(repo)[0]
+    """Return sorted built-in pack IDs currently set to ``enforce`` for *repo*.
+
+    Uses tolerant parsing so a malformed entry in one pack never silently disables
+    other valid enforced packs in pre-commit, worktree, or static quality gates.
+    Callers that must fail closed on any unreadable config should use ``snapshot_pack_state``.
+    """
+    state = load_pack_state(repo)
+    return tuple(pid for pid, mode in sorted(state.items()) if mode == "enforce")
 
 
 def pack_state_digest(repo: str | Path) -> str:

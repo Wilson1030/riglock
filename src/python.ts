@@ -34,7 +34,7 @@ const SAFE_ENV_KEYS = new Set([
   "LOGNAME", "SHELL", "PWD", "SHLVL",
   "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
   "GIT_TERMINAL_PROMPT",  // CHANGED
-  "RIGLOCK_HOME", "RIGLOCK_WORKTREE_ROOT", "RIGLOCK_TASK_STATE_ROOT",
+  "RIGLOCK_HOME", "RIGLOCK_WORKTREE_ROOT", "RIGLOCK_TASK_STATE_ROOT", "PED_TASK_STATE_ROOT",
   "RIGLOCK_HMAC_KEY_FILE", "PED_HMAC_KEY_FILE",
   "RIGLOCK_NO_UPDATE_CHECK", "RIGLOCK_NO_UPDATE", "RIGLOCK_NO_AUTO_UPDATE",
   "RIGLOCK_DISABLE_AUTO_UPDATE", "RIGLOCK_ORCA_PROVENANCE", "RIGLOCK_TELEMETRY",
@@ -95,7 +95,37 @@ function collectDetectedApiKeyNames(source: NodeJS.ProcessEnv): string[] {
 }
 
 const TRUSTED_CWD_COMMANDS = new Set(["snapshot", "stats"]);
-const PATH_VALUE_FLAGS = new Set(["--repo", "--html", "--telemetry", "--log-dir"]);
+const RELATIVE_PATH_ENV_KEYS = new Set([
+  "RIGLOCK_HOME",
+  "RIGLOCK_WORKTREE_ROOT",
+  "RIGLOCK_TASK_STATE_ROOT",
+  "PED_TASK_STATE_ROOT",
+  "RIGLOCK_HMAC_KEY_FILE",
+  "PED_HMAC_KEY_FILE",
+]);
+
+interface CommandFlagSpec {
+  readonly pathFlags: readonly string[];
+  readonly otherValueFlags: readonly string[];
+  readonly allLongFlags: readonly string[];
+}
+
+const COMMAND_FLAG_SPECS: Record<string, CommandFlagSpec> = {
+  snapshot: {
+    pathFlags: ["--repo"],
+    otherValueFlags: [],
+    allLongFlags: ["--repo", "--json", "--details", "--help"],
+  },
+  stats: {
+    pathFlags: ["--repo", "--html", "--telemetry", "--log-dir"],
+    otherValueFlags: ["--since", "--max-doc-bytes", "--theme"],
+    allLongFlags: [
+      "--repo", "--html", "--telemetry", "--log-dir",
+      "--since", "--max-doc-bytes", "--theme",
+      "--no-color", "--json", "--help",
+    ],
+  },
+};
 
 function sanitizePythonPath(raw: string | undefined): string {
   const sep = process.platform === "win32" ? ";" : ":";
@@ -106,34 +136,95 @@ function sanitizePythonPath(raw: string | undefined): string {
   return [PACKAGE_ROOT, ...extras].join(sep);
 }
 
+function matchUnambiguousLongFlag(token: string, allLongFlags: readonly string[]): string | null {
+  if (!token.startsWith("--") || token.length < 3) return null;
+  if (allLongFlags.includes(token)) return token;
+  const matches = allLongFlags.filter((flag) => flag.startsWith(token));
+  return matches.length === 1 ? matches[0]! : null;
+}
+
+function resolveCallerPath(raw: string, callerCwd: string, { emptyToCwd = false } = {}): string {
+  if (!raw) return emptyToCwd ? callerCwd : raw;
+  if (raw.startsWith("~") || isAbsolute(raw)) return raw;
+  return resolve(callerCwd, raw);
+}
+
+function resolveEnvPathsForTrustedCwd(env: NodeJS.ProcessEnv, callerCwd: string): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = { ...env };
+  for (const key of Object.keys(out)) {
+    const val = out[key];
+    if (val === undefined || !RELATIVE_PATH_ENV_KEYS.has(key.toUpperCase())) continue;
+    if (!val || val.startsWith("~") || isAbsolute(val)) continue;
+    out[key] = resolve(callerCwd, val);
+  }
+  return out;
+}
+
 function resolveArgsForTrustedCwd(args: string[], callerCwd: string): string[] {
-  const out: string[] = [];
+  const spec = COMMAND_FLAG_SPECS[args[0] ?? ""] ?? COMMAND_FLAG_SPECS.snapshot!;
+  const pathFlags = new Set(spec.pathFlags);
+  const otherValueFlags = new Set(spec.otherValueFlags);
+  const out: string[] = args.length > 0 ? [args[0]!] : [];
   let hasRepo = false;
   let hasHelp = false;
-  for (let i = 0; i < args.length; i += 1) {
+  let afterDoubleDash = false;
+  for (let i = 1; i < args.length; i += 1) {
     const token = args[i]!;
-    if (token === "-h" || token === "--help") {
+    if (afterDoubleDash) {
+      out.push(token);
+      continue;
+    }
+    if (token === "--") {
+      afterDoubleDash = true;
+      out.push(token);
+      continue;
+    }
+    if (token === "-h") {
       hasHelp = true;
       out.push(token);
       continue;
     }
     const eqIdx = token.indexOf("=");
     if (eqIdx !== -1) {
-      const flag = token.slice(0, eqIdx);
-      const val = token.slice(eqIdx + 1);
-      if (PATH_VALUE_FLAGS.has(flag)) {
-        if (flag === "--repo") hasRepo = true;
-        out.push(`${flag}=${val ? resolve(callerCwd, val) : val}`);
+      const flagPart = token.slice(0, eqIdx);
+      const valPart = token.slice(eqIdx + 1);
+      const matched = matchUnambiguousLongFlag(flagPart, spec.allLongFlags);
+      if (matched && pathFlags.has(matched)) {
+        if (matched === "--repo") hasRepo = true;
+        const resolved = resolveCallerPath(valPart, callerCwd, { emptyToCwd: matched === "--repo" });
+        out.push(`${matched}=${resolved}`);
         continue;
       }
+      if (matched === "--help") hasHelp = true;
       out.push(token);
       continue;
     }
-    if (PATH_VALUE_FLAGS.has(token) && i + 1 < args.length) {
-      if (token === "--repo") hasRepo = true;
-      const next = args[i + 1]!;
-      out.push(token, next ? resolve(callerCwd, next) : next);
+    const matched = matchUnambiguousLongFlag(token, spec.allLongFlags);
+    if (matched === "--help") {
+      hasHelp = true;
+      out.push(token);
+      continue;
+    }
+    if (matched && pathFlags.has(matched)) {
+      if (matched === "--repo") hasRepo = true;
+      const next = i + 1 < args.length ? args[i + 1] : undefined;
+      if (next === undefined || (next.startsWith("-") && next !== "-")) {
+        // Leave missing-value or option-like next token intact for Python argparse to reject.
+        out.push(matched);
+        continue;
+      }
+      const resolved = resolveCallerPath(next, callerCwd, { emptyToCwd: matched === "--repo" });
+      out.push(matched, resolved);
       i += 1;
+      continue;
+    }
+    if (matched && otherValueFlags.has(matched)) {
+      out.push(token);
+      const next = i + 1 < args.length ? args[i + 1] : undefined;
+      if (next !== undefined && !(next.startsWith("-") && next !== "-")) {
+        out.push(next);
+        i += 1;
+      }
       continue;
     }
     out.push(token);
@@ -144,10 +235,7 @@ function resolveArgsForTrustedCwd(args: string[], callerCwd: string): string[] {
   return out;
 }
 
-export function buildPythonEnv(
-  source: NodeJS.ProcessEnv = process.env,
-  options?: { readonly pinPackageRootOnly?: boolean },
-): NodeJS.ProcessEnv {
+export function buildPythonEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(source)) {
     if (value === undefined) continue;
@@ -165,9 +253,7 @@ export function buildPythonEnv(
     PYTHONIOENCODING: "utf-8",
     PYTHONDONTWRITEBYTECODE: "1",
     PYTHONSAFEPATH: "1",
-    PYTHONPATH: options?.pinPackageRootOnly
-      ? PACKAGE_ROOT
-      : sanitizePythonPath(source.PYTHONPATH),
+    PYTHONPATH: sanitizePythonPath(source.PYTHONPATH),
   };
 }
 
@@ -207,11 +293,14 @@ export function runRiglock(args: string[]): { status: number; stdout: string; st
   const py = findPython();
   const cmd = args[0] ?? "";
   const useTrustedCwd = TRUSTED_CWD_COMMANDS.has(cmd);
+  const callerCwd = process.cwd();
   const env =
     cmd === "detect"
       ? buildDetectPythonEnv()
-      : buildPythonEnv(process.env, { pinPackageRootOnly: useTrustedCwd });
-  const finalArgs = useTrustedCwd ? resolveArgsForTrustedCwd(args, process.cwd()) : args;
+      : useTrustedCwd
+        ? { ...resolveEnvPathsForTrustedCwd(buildPythonEnv(process.env), callerCwd), PYTHONPATH: PACKAGE_ROOT }
+        : buildPythonEnv(process.env);
+  const finalArgs = useTrustedCwd ? resolveArgsForTrustedCwd(args, callerCwd) : args;
   const res = spawnSync(py.cmd, [...py.prefixArgs, "-B", "-m", "riglock", ...finalArgs], {
     cwd: useTrustedCwd ? PACKAGE_ROOT : undefined,
     encoding: "utf-8",

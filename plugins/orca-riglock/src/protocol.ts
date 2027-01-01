@@ -154,9 +154,25 @@ function isNonNegativeSafeInt(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
-function normalizeRootForCompare(p: string): string {
-  const normalized = p.replace(/\\/g, "/").replace(/\/+$/, "");
-  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+function isAbsoluteRootString(p: string): boolean {
+  if (!p) return false;
+  if (process.platform === "win32") {
+    return /^[a-zA-Z]:[\\/]/.test(p) || /^\\\\[^\\]+[\\][^\\]+/.test(p);
+  }
+  return p.startsWith("/");
+}
+
+function normalizeRootForCompare(p: string): string | null {
+  if (!isAbsoluteRootString(p)) return null;
+  if (process.platform === "win32") {
+    const slash = p.replace(/\\/g, "/");
+    if (/^[a-zA-Z]:\/+$/.test(slash)) {
+      return `${slash[0]!.toLowerCase()}:/`;
+    }
+    return slash.replace(/\/+$/, "").toLowerCase();
+  }
+  const stripped = p.replace(/\/+$/, "");
+  return stripped.length === 0 ? "/" : stripped;
 }
 
 function parseCoordination(raw: unknown): { value: CoordinationDetails | undefined; error: string | null } {
@@ -288,9 +304,13 @@ export function parseSnapshotJson(
     const err = "Snapshot JSON is missing required or valid riglock-snapshot-v1 fields.";
     return { snapshot: makeUnavailableSnapshot(fallbackRepo, err), error: err };
   }
-  if (expectedRoot && normalizeRootForCompare(raw.repo_root) !== normalizeRootForCompare(expectedRoot)) {
-    const err = `Snapshot repo_root mismatch: expected '${expectedRoot}', got '${raw.repo_root}'.`;
-    return { snapshot: makeUnavailableSnapshot(fallbackRepo, err), error: err };
+  if (expectedRoot !== undefined) {
+    const expectedNorm = normalizeRootForCompare(expectedRoot);
+    const actualNorm = normalizeRootForCompare(raw.repo_root);
+    if (!expectedNorm || !actualNorm || actualNorm !== expectedNorm) {
+      const err = `Snapshot repo_root mismatch: expected '${expectedRoot}', got '${raw.repo_root}'.`;
+      return { snapshot: makeUnavailableSnapshot(fallbackRepo, err), error: err };
+    }
   }
   const stagedFiles = raw.staged_files;
   const checkedFiles = raw.checked_files;
