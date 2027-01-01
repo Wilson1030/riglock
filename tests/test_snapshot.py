@@ -286,7 +286,12 @@ class SnapshotCommandTests(unittest.TestCase):
             snap = collect_snapshot(repo, details=True)
             after = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in sorted(db_path.parent.iterdir())}
             self.assertEqual(snap["status"], "fail")
-            self.assertEqual(snap["coordination"]["active_claims"], 1)
+            if hasattr(sqlite3.Connection, "deserialize"):
+                self.assertEqual(snap["coordination"]["active_claims"], 1)
+            else:
+                self.assertEqual(snap["coordination"]["source_status"], "error")
+                self.assertIsNone(snap["coordination"]["active_claims"])
+                self.assertIsNone(snap["coordination"]["queued_land"])
             self.assertEqual(before, after)
             self.assertEqual(tracked, [], f"Unexpected filesystem writes during snapshot: {tracked}")
         finally:
@@ -733,15 +738,16 @@ class SnapshotCommandTests(unittest.TestCase):
         wal_path = db_path.with_name("nocommit.db-wal")
         wal_path.write_bytes(header24 + struct.pack(">II", ck0, ck1))
 
-        with open_sqlite_zero_write(db_path, allowed_root=self.root) as ro_conn:
-            first_count = ro_conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
-            # Mutate on-disk WAL/DB mid-read; in-memory deserialized snapshot stays consistent
-            with closing(sqlite3.connect(db_path)) as writer:
-                writer.execute("INSERT INTO items VALUES (2)")
-                writer.commit()
-            second_count = ro_conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
-        self.assertEqual(first_count, 1)
-        self.assertEqual(second_count, 1)
+        if hasattr(sqlite3.Connection, "deserialize"):
+            with open_sqlite_zero_write(db_path, allowed_root=self.root) as ro_conn:
+                first_count = ro_conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+                # Mutate on-disk WAL/DB mid-read; in-memory deserialized snapshot stays consistent
+                with closing(sqlite3.connect(db_path)) as writer:
+                    writer.execute("INSERT INTO items VALUES (2)")
+                    writer.commit()
+                second_count = ro_conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+            self.assertEqual(first_count, 1)
+            self.assertEqual(second_count, 1)
 
         # Also verify Python 3.10 fallback (no deserialize) detects concurrent change post-yield
         with closing(sqlite3.connect(db_path)) as writer:
@@ -807,6 +813,43 @@ class SnapshotCommandTests(unittest.TestCase):
         if os.name != "nt":
             self.assertIsNotNone(err)
             self.assertIn("not the git repository root", err or "")
+
+    def test_round3_unscannable_pack_file_is_unavailable_not_pass(self) -> None:
+        repo = self.root / "unscannable-pack-repo"
+        _init_git_repo(repo)
+        policy = repo / ".project" / "RISK_POLICY.json"
+        policy.parent.mkdir(parents=True, exist_ok=True)
+        policy.write_text('{"comment_noise": false}', encoding="utf-8")
+        packs_file = repo / ".riglock" / "packs.json"
+        packs_file.parent.mkdir(parents=True, exist_ok=True)
+        packs_file.write_text('{"schema":"riglock-packs-v1","packs":{"ts-react":"enforce"}}', encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", ".project/RISK_POLICY.json"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "policy"], check=True, capture_output=True)
+
+        # Oversized (>512 KiB) pack-only staged file must produce checked_files=0 -> unavailable
+        ui = repo / "ui.tsx"
+        ui.write_text("export const x = <div dangerouslySetInnerHTML={{__html: s}} />;\n" + (" " * (512 * 1024 + 64)), encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "ui.tsx"], check=True)
+        big_snap = collect_snapshot(repo)
+        self.assertEqual(big_snap["status"], "unavailable")
+        self.assertEqual(big_snap["checked_files"], 0)
+        self.assertEqual(exit_code_for_snapshot_status(big_snap["status"]), 2)
+
+        # NUL-containing pack-only staged file must also produce checked_files=0 -> unavailable
+        ui.write_bytes(b"export const x = 1;\x00\n")
+        subprocess.run(["git", "-C", str(repo), "add", "ui.tsx"], check=True)
+        nul_snap = collect_snapshot(repo)
+        self.assertEqual(nul_snap["status"], "unavailable")
+        self.assertEqual(nul_snap["checked_files"], 0)
+
+        # Mixed staged files: only the scannable pack file is counted as checked
+        small = repo / "small.tsx"
+        small.write_text("export const ok = 1;\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "small.tsx"], check=True)
+        mixed_snap = collect_snapshot(repo)
+        self.assertEqual(mixed_snap["status"], "pass")
+        self.assertEqual(mixed_snap["staged_files"], 2)
+        self.assertEqual(mixed_snap["checked_files"], 1)
 
 
 if __name__ == "__main__":

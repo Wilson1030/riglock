@@ -3263,6 +3263,8 @@ def _staged_failure_pack_violations(
     staged_files: list[str],
     source_loader: Callable[[str], str],
     pack_ids: Sequence[str],
+    *,
+    scanned_paths: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Evaluate enforced Failure Packs against staged git index blob contents."""
     if not pack_ids:
@@ -3274,6 +3276,8 @@ def _staged_failure_pack_violations(
         text = source_loader(rel).replace("\r\n", "\n")
         if not failure_packs.is_scannable_text(text):
             continue
+        if scanned_paths is not None:
+            scanned_paths.add(normalize_posix_path(rel))
         for hit in failure_packs.evaluate_enabled_packs_on_text(pack_ids, rel, text):
             violations.append(_format_pack_gate_violation(hit))
     return violations
@@ -3391,6 +3395,8 @@ def _applicable_staged_files(
     added_lines: dict[str, set[int]],
     policy: dict[str, Any],
     enforced_packs: Sequence[str],
+    *,
+    scanned_pack_paths: set[str] | None = None,
 ) -> list[str]:
     """Return staged files that had at least one applicable read-only check."""
     try:
@@ -3411,7 +3417,11 @@ def _applicable_staged_files(
             applicable.append(norm)
         elif comment_noise_on and has_added and norm.endswith(static_quality_gate.COMMENT_SCAN_SUFFIXES):
             applicable.append(norm)
-        elif enforced_packs and failure_packs.pack_matches_path(enforced_packs, norm):
+        elif (
+            enforced_packs
+            and failure_packs.pack_matches_path(enforced_packs, norm)
+            and (scanned_pack_paths is None or norm in scanned_pack_paths)
+        ):
             applicable.append(norm)
         elif has_added and compiled_rules and any(
             any(pr.match(norm) for pr in path_regexes) for _rule, path_regexes, _rx in compiled_rules
@@ -3455,14 +3465,19 @@ def evaluate_staged_read_only(
     violations.extend(check_custom_diff_rules(repo, policy, ("--cached",), diff_text=cached_diff))
     enforced_packs, pack_digest = failure_packs.snapshot_pack_state(repo)
     eval_packs = failure_packs.enforced_pack_ids(repo) if pack_digest == "unreadable" else enforced_packs
-    violations.extend(_staged_failure_pack_violations(staged_files, staged_loader, eval_packs))
+    scanned_pack_paths: set[str] = set()
+    violations.extend(_staged_failure_pack_violations(
+        staged_files, staged_loader, eval_packs, scanned_paths=scanned_pack_paths,
+    ))
     if run_toolchain:
         violations.extend(_staged_toolchain_violations(
             repo, staged_files, policy,
             typecheck=typecheck,
             require_tools=list(require_tools),
         ))
-    checked_files = _applicable_staged_files(staged_files, added_lines, policy, eval_packs)
+    checked_files = _applicable_staged_files(
+        staged_files, added_lines, policy, eval_packs, scanned_pack_paths=scanned_pack_paths,
+    )
     return {
         "blobs": blobs,
         "staged_files": staged_files,

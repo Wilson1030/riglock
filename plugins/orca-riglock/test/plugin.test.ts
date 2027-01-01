@@ -1473,6 +1473,96 @@ describe("worker lifecycle, dedup, safe editor.open, and opt-in recheck", () => 
       assert.equal(detRes.snapshot?.coordination?.source_status, "empty");
       assert.equal(fake3.calls.filter((c) => c.method === "notifications.show").length, 1);
       deactivate();
+
+      // Round 3 #1: OFF -> ON toggle while a done recheck is in flight suppresses stale toast
+      // for both direct done recheck and coalesced details follow-up, while preserving new session notifications.
+      let releaseDirect!: () => void;
+      let directGate: Promise<void> | null = null;
+      let nextFail = false;
+      configureWorkerForTests({
+        cliCommand: process.execPath,
+        exec: async (_cmd, args) => {
+          const failNow = nextFail;
+          if (directGate) await directGate;
+          const hasDetails = args.includes("--details");
+          return {
+            stdout: JSON.stringify(
+              makeSnapshot({
+                repo_root: dirA,
+                status: failNow ? "fail" : "pass",
+                violation_count: failNow ? 1 : 0,
+                violations: failNow ? [{ rule: "R1", path: "a.py", line: 1, message: "m", fix_hint: "" }] : [],
+                ...(hasDetails
+                  ? {
+                      coordination: {
+                        observed_at: "2026-12-31T15:00:00Z",
+                        source_status: "empty",
+                        active_claims: 0,
+                        queued_land: 0,
+                        error: null,
+                      },
+                    }
+                  : {}),
+              }),
+            ),
+            stderr: "",
+            exitCode: failNow ? 1 : 0,
+            timedOut: false,
+            truncated: false,
+            spawnError: null,
+          };
+        },
+      });
+      const fake4 = createFakeOrca([{ id: "ws-r4", name: "R4", path: dirA, hostId: "local" }], "ws-r4");
+      activate(fake4.orca);
+      const init4 = (await fake4.request("riglock.refresh", { details: false })) as { generation: number };
+      await fake4.request("riglock.setRecheck", { enabled: true, generation: init4.generation });
+
+      // Direct path: start done recheck (returning FAIL), toggle OFF -> ON while in flight -> 0 stale toasts.
+      nextFail = true;
+      directGate = new Promise<void>((r) => { releaseDirect = r; });
+      const ts4 = Date.now() + 2000;
+      fake4.emit("agent.status.changed", { state: "done", workspaceListId: "ws-r4", paneKey: "d1", receivedAt: ts4 });
+      await fake4.flush();
+      const cur4 = (await fake4.request("riglock.getState")) as { generation: number };
+      await fake4.request("riglock.setRecheck", { enabled: false, generation: cur4.generation });
+      const cur4Off = (await fake4.request("riglock.getState")) as { generation: number };
+      const reEnableDirect = fake4.request("riglock.setRecheck", { enabled: true, generation: cur4Off.generation });
+      directGate = null;
+      releaseDirect();
+      await reEnableDirect;
+      await fake4.flush();
+      assert.equal(fake4.calls.filter((c) => c.method === "notifications.show").length, 0);
+
+      // Coalesced details path: establish pass baseline, then queue details + done (returning FAIL), toggle OFF -> ON -> 0 stale toasts.
+      nextFail = false;
+      await fake4.request("riglock.refresh", { details: false });
+      directGate = new Promise<void>((r) => { releaseDirect = r; });
+      const pMan = fake4.request("riglock.refresh", { details: false });
+      await fake4.flush();
+      nextFail = true;
+      const pCoalescedDet = fake4.request("riglock.refresh", { details: true });
+      fake4.emit("agent.status.changed", { state: "done", workspaceListId: "ws-r4", paneKey: "d2", receivedAt: ts4 + 50 });
+      const cur4b = (await fake4.request("riglock.getState")) as { generation: number };
+      await fake4.request("riglock.setRecheck", { enabled: false, generation: cur4b.generation });
+      const cur4bOff = (await fake4.request("riglock.getState")) as { generation: number };
+      const reEnablePromise = fake4.request("riglock.setRecheck", { enabled: true, generation: cur4bOff.generation });
+      directGate = null;
+      releaseDirect();
+      await pMan;
+      await pCoalescedDet;
+      await reEnablePromise;
+      await fake4.flush();
+      assert.equal(fake4.calls.filter((c) => c.method === "notifications.show").length, 0);
+
+      // New session still notifies normally on a fresh PASS -> FAIL transition.
+      nextFail = false;
+      await fake4.request("riglock.refresh", { details: false });
+      nextFail = true;
+      fake4.emit("agent.status.changed", { state: "done", workspaceListId: "ws-r4", paneKey: "d3", receivedAt: ts4 + 100 });
+      await fake4.flush();
+      assert.equal(fake4.calls.filter((c) => c.method === "notifications.show").length, 1);
+      deactivate();
     } finally {
       await rm(dirA, { recursive: true, force: true });
     }

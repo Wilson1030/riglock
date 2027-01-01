@@ -79,6 +79,7 @@ let activeDetailsStale = false;
 let activeError: string | null = null;
 let recheckEnabled = false;
 let recheckEnabledAt = 0;
+let recheckSessionId = 0;
 let lastKnownGateStatus: SnapshotStatus | null = null;
 let inFlightController: AbortController | null = null;
 let inFlightPromise: Promise<WorkerViewState> | null = null;
@@ -87,6 +88,7 @@ let pendingDetailsPromise: Promise<WorkerViewState> | null = null;
 let resolvePendingDetails: ((v: WorkerViewState) => void) | null = null;
 let detailsPending = false;
 let recheckPending = false;
+let recheckPendingSessionId: number | null = null;
 const seenDoneEvents = new Set<string>();
 const snapshotCache = new Map<string, CacheEntry>();
 
@@ -177,6 +179,7 @@ function cancelInFlight(): void {
   inFlightHasDetails = false;
   detailsPending = false;
   recheckPending = false;
+  recheckPendingSessionId = null;
   settlePendingDetails(buildViewState());
 }
 
@@ -196,6 +199,8 @@ function resetToWorkspace(
   focusTransitionPending = false;
   recheckEnabled = false;
   recheckEnabledAt = 0;
+  recheckSessionId += 1;
+  recheckPendingSessionId = null;
   lastKnownGateStatus = null;
   activeDetailsStale = false;
   activeError = null;
@@ -285,9 +290,17 @@ async function ensureActiveWorkspace(orca: OrcaWorkerLike): Promise<void> {
 
 async function runRefresh(
   orca: OrcaWorkerLike,
-  opts: { details: boolean; fromRecheck: boolean; notifyOnTransition?: boolean },
+  opts: {
+    details: boolean;
+    fromRecheck: boolean;
+    notifyOnTransition?: boolean;
+    recheckSessionId?: number;
+  },
 ): Promise<WorkerViewState> {
   const notifyOnTransition = opts.notifyOnTransition ?? opts.fromRecheck;
+  const capturedRecheckSessionId = notifyOnTransition
+    ? (opts.recheckSessionId ?? recheckSessionId)
+    : null;
   if (!inFlightPromise && !opts.fromRecheck) {
     await ensureActiveWorkspace(orca);
   }
@@ -305,7 +318,10 @@ async function runRefresh(
       }
       return pendingDetailsPromise;
     }
-    if (opts.fromRecheck) recheckPending = true;
+    if (opts.fromRecheck) {
+      recheckPending = true;
+      recheckPendingSessionId = capturedRecheckSessionId;
+    }
     return inFlightPromise;
   }
 
@@ -368,6 +384,8 @@ async function runRefresh(
       if (
         notifyOnTransition &&
         recheckEnabled &&
+        capturedRecheckSessionId !== null &&
+        capturedRecheckSessionId === recheckSessionId &&
         (prevStatus === "idle" || prevStatus === "pass") &&
         nextStatus === "fail" &&
         orca.host.has("notifications.show")
@@ -390,7 +408,12 @@ async function runRefresh(
           runFocusGen === focusGeneration &&
           runRoot === activeCanonicalRoot &&
           !focusTransitionPending;
-        const carryRecheck = recheckPending && recheckEnabled;
+        const carryRecheck =
+          recheckPending &&
+          recheckEnabled &&
+          recheckPendingSessionId !== null &&
+          recheckPendingSessionId === recheckSessionId;
+        const carryRecheckSessionId = carryRecheck ? recheckPendingSessionId : null;
         const wantRecheckFollowUp =
           !wantDetailsFollowUp &&
           carryRecheck &&
@@ -403,6 +426,7 @@ async function runRefresh(
         if (wantDetailsFollowUp) {
           detailsPending = false;
           recheckPending = false;
+          recheckPendingSessionId = null;
           const resolveWaiter = resolvePendingDetails;
           resolvePendingDetails = null;
           pendingDetailsPromise = null;
@@ -410,13 +434,19 @@ async function runRefresh(
             details: true,
             fromRecheck: false,
             notifyOnTransition: carryRecheck,
+            ...(carryRecheckSessionId !== null ? { recheckSessionId: carryRecheckSessionId } : {}),
           });
           if (resolveWaiter) {
             void followUp.then(resolveWaiter);
           }
         } else if (wantRecheckFollowUp) {
           recheckPending = false;
-          void runRefresh(orca, { details: false, fromRecheck: true });
+          recheckPendingSessionId = null;
+          void runRefresh(orca, {
+            details: false,
+            fromRecheck: true,
+            ...(carryRecheckSessionId !== null ? { recheckSessionId: carryRecheckSessionId } : {}),
+          });
         } else if (detailsPending) {
           detailsPending = false;
           settlePendingDetails(buildViewState());
@@ -516,9 +546,11 @@ async function handleSetRecheck(
   }
   const wantEnabled = Boolean(req.enabled);
   if (!wantEnabled) {
+    recheckSessionId += 1;
     recheckEnabled = false;
     recheckEnabledAt = 0;
     recheckPending = false;
+    recheckPendingSessionId = null;
     syncUi(orca);
     return { enabled: false };
   }
@@ -528,8 +560,11 @@ async function handleSetRecheck(
   if (activeCliMissing || !isCliAvailable()) {
     return { enabled: false, error: "Compatible RigLock CLI is unavailable." };
   }
+  recheckSessionId += 1;
   recheckEnabled = true;
   recheckEnabledAt = Date.now();
+  recheckPending = false;
+  recheckPendingSessionId = null;
   seenDoneEvents.clear();
   syncUi(orca);
   await runRefresh(orca, { details: false, fromRecheck: false });
@@ -662,6 +697,8 @@ export function deactivate(): void {
   activeError = null;
   recheckEnabled = false;
   recheckEnabledAt = 0;
+  recheckSessionId += 1;
+  recheckPendingSessionId = null;
   lastKnownGateStatus = null;
   seenDoneEvents.clear();
   snapshotCache.clear();

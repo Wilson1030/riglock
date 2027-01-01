@@ -314,6 +314,27 @@ class TestNodeCliParity(unittest.TestCase):
             self.assertFalse((caller / "-2.").exists())
             self.assertFalse((REPO_ROOT / "-2.").exists())
 
+            # Audit Round 3 #3: dash-prefixed tokens containing a space are operands per CPython argparse
+            proc_stats_dash_space = subprocess.run(
+                [node_bin, str(BIN_RIGLOCK_JS), "stats", "--html", "-draft report.html", "--lo", "logs", "--json"],
+                cwd=str(caller),
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_stats_dash_space.returncode, 0, proc_stats_dash_space.stderr)
+            self.assertTrue((caller / "-draft report.html").is_file())
+            self.assertFalse((REPO_ROOT / "-draft report.html").exists())
+
+            proc_snap_dash_space = subprocess.run(
+                [node_bin, str(BIN_RIGLOCK_JS), "snapshot", "--repo", "-draft repo", "--json"],
+                cwd=str(caller),
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_snap_dash_space.returncode, 2)
+            self.assertEqual(
+                Path(json.loads(proc_snap_dash_space.stdout)["repo_root"]).resolve(),
+                (caller / "-draft repo").resolve(),
+            )
+
     def test_node_cli_policy_authorize_preserves_hmac_key_file(self) -> None:
         node_bin = self._require_node_dist()
         with tempfile.TemporaryDirectory() as repo_tmp, tempfile.TemporaryDirectory() as key_tmp:

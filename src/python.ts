@@ -134,8 +134,18 @@ const COMMAND_FLAG_SPECS: Record<string, CommandFlagSpec> = {
 // Exact parity with CPython argparse._negative_number_matcher.
 const NEGATIVE_NUMBER_RE = /^-\p{Nd}+$|^-\p{Nd}*\.\p{Nd}+$/u;
 
-function isOptionLikeToken(token: string): boolean {
-  return token.startsWith("-") && token !== "-" && !NEGATIVE_NUMBER_RE.test(token);
+function isOptionLikeToken(token: string, allLongFlags: readonly string[]): boolean {
+  if (!token.startsWith("-") || token === "-") return false;
+  if (NEGATIVE_NUMBER_RE.test(token)) return false;
+  if (token.includes(" ")) {
+    // Match CPython argparse._parse_optional: dash+space tokens are operands unless
+    // they match -h (or -h...) or a known long flag / prefix (including --flag=val).
+    if (token.startsWith("-h")) return true;
+    const eqIdx = token.indexOf("=");
+    const candidate = eqIdx !== -1 ? token.slice(0, eqIdx) : token;
+    return matchUnambiguousLongFlag(candidate, allLongFlags) !== null;
+  }
+  return true;
 }
 
 function sanitizePythonPath(raw: string | undefined): string {
@@ -226,7 +236,7 @@ function resolveArgsForTrustedCwd(args: string[], callerCwd: string): string[] {
     if (matched && pathFlags.has(matched)) {
       if (matched === "--repo") hasRepo = true;
       const next = i + 1 < args.length ? args[i + 1] : undefined;
-      if (next === undefined || isOptionLikeToken(next)) {
+      if (next === undefined || isOptionLikeToken(next, spec.allLongFlags)) {
         // Leave missing-value or option-like next token intact for Python argparse to reject.
         out.push(matched);
         continue;
@@ -242,7 +252,7 @@ function resolveArgsForTrustedCwd(args: string[], callerCwd: string): string[] {
     if (matched && otherValueFlags.has(matched)) {
       out.push(token);
       const next = i + 1 < args.length ? args[i + 1] : undefined;
-      if (next !== undefined && !isOptionLikeToken(next)) {
+      if (next !== undefined && !isOptionLikeToken(next, spec.allLongFlags)) {
         out.push(next);
         i += 1;
       }
