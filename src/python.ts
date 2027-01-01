@@ -131,7 +131,8 @@ const COMMAND_FLAG_SPECS: Record<string, CommandFlagSpec> = {
   },
 };
 
-const NEGATIVE_NUMBER_RE = /^-(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$/;
+// Exact parity with CPython argparse._negative_number_matcher.
+const NEGATIVE_NUMBER_RE = /^-\p{Nd}+$|^-\p{Nd}*\.\p{Nd}+$/u;
 
 function isOptionLikeToken(token: string): boolean {
   return token.startsWith("-") && token !== "-" && !NEGATIVE_NUMBER_RE.test(token);

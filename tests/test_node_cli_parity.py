@@ -295,6 +295,25 @@ class TestNodeCliParity(unittest.TestCase):
                 (caller / "-1").resolve(),
             )
 
+            # Audit bae2b26: exact CPython argparse._negative_number_matcher parity
+            proc_stats_fw = subprocess.run(
+                [node_bin, str(BIN_RIGLOCK_JS), "stats", "--html", "-\uff11", "--lo", "logs", "--json"],
+                cwd=str(caller),
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(proc_stats_fw.returncode, 0, proc_stats_fw.stderr)
+            self.assertTrue((caller / "-\uff11").is_file())
+            self.assertFalse((REPO_ROOT / "-\uff11").exists())
+
+            proc_stats_dot = subprocess.run(
+                [node_bin, str(BIN_RIGLOCK_JS), "stats", "--html", "-2.", "--json"],
+                cwd=str(caller),
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertNotEqual(proc_stats_dot.returncode, 0)
+            self.assertFalse((caller / "-2.").exists())
+            self.assertFalse((REPO_ROOT / "-2.").exists())
+
     def test_node_cli_policy_authorize_preserves_hmac_key_file(self) -> None:
         node_bin = self._require_node_dist()
         with tempfile.TemporaryDirectory() as repo_tmp, tempfile.TemporaryDirectory() as key_tmp:
