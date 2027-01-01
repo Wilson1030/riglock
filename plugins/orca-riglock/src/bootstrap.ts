@@ -1395,6 +1395,43 @@ export async function installCoreArchive(
       }
     };
 
+    const quarantineAndDeleteManagedDir = async (
+      target: string,
+      label: string,
+    ): Promise<string | null> => {
+      if (!existsSync(target)) return null;
+      if (!isManagedInstall(target)) {
+        return `Refusing to delete unmarked ${label} directory.`;
+      }
+      const quarantine = join(riglockHome, `.app.discard.${randomUUID()}`);
+      try {
+        await renameWithRetry(target, quarantine);
+      } catch (err) {
+        return `Failed to quarantine ${label}: ${sanitizeText(err instanceof Error ? err.message : String(err), 240)}`;
+      }
+      if (!isManagedInstall(quarantine)) {
+        try {
+          await renameWithRetry(quarantine, target);
+        } catch {
+          // best effort restore of unmarked directory
+        }
+        return `Managed marker disappeared from ${label} during async check; restored original directory untouched.`;
+      }
+      try {
+        await rmDirWithRetry(quarantine);
+      } catch (err) {
+        try {
+          if (!existsSync(target)) {
+            await renameWithRetry(quarantine, target);
+          }
+        } catch {
+          // best effort restore
+        }
+        return `Failed to remove quarantined ${label}: ${sanitizeText(err instanceof Error ? err.message : String(err), 240)}`;
+      }
+      return null;
+    };
+
     // Never blindly delete .app.prev.tmp based on file existence alone: require app to PASS
     // the actual health check first. If app is missing/unhealthy, recover from .app.prev.tmp
     // before attempting any new swap; if recovery fails, abort leaving .app.prev.tmp intact.
@@ -1411,14 +1448,9 @@ export async function installCoreArchive(
           ? (await runHealthCheckSafe(appDir, readInstalledVersion(appDir) ?? "")).ok
           : false;
       if (existingAppHealthy) {
-        try {
-          await rmDirWithRetry(tempBackupDir);
-        } catch (err) {
-          return {
-            ok: false,
-            errorCode: "io_error",
-            errorDetail: `Failed to clear stale .app.prev.tmp: ${sanitizeText(err instanceof Error ? err.message : String(err), 240)}`,
-          };
+        const delTmpErr = await quarantineAndDeleteManagedDir(tempBackupDir, "~/.riglock/.app.prev.tmp");
+        if (delTmpErr) {
+          return { ok: false, errorCode: "io_error", errorDetail: delTmpErr };
         }
       } else {
         const tmpHealthy = isValidRigLockAppDir(tempBackupDir)
@@ -1431,16 +1463,26 @@ export async function installCoreArchive(
             errorDetail: "Recoverable managed backup exists in ~/.riglock/.app.prev.tmp while app is missing or unhealthy; refusing to delete it.",
           };
         }
-        if (appExistsNow) {
-          try {
-            await rmDirWithRetry(appDir);
-          } catch (err) {
-            return {
-              ok: false,
-              errorCode: "io_error",
-              errorDetail: `Failed to remove unhealthy app before recovering .app.prev.tmp: ${sanitizeText(err instanceof Error ? err.message : String(err), 240)}`,
-            };
+        // Re-verify ownership on both app and .app.prev.tmp AFTER awaiting async health checks.
+        if (existsSync(tempBackupDir) && !isManagedInstall(tempBackupDir)) {
+          return {
+            ok: false,
+            errorCode: "io_error",
+            errorDetail: "Managed marker disappeared from ~/.riglock/.app.prev.tmp during async check; aborting recovery.",
+          };
+        }
+        if (existsSync(appDir)) {
+          const delAppErr = await quarantineAndDeleteManagedDir(appDir, "~/.riglock/app");
+          if (delAppErr) {
+            return { ok: false, errorCode: "io_error", errorDetail: delAppErr };
           }
+        }
+        if (!existsSync(tempBackupDir) || !isManagedInstall(tempBackupDir)) {
+          return {
+            ok: false,
+            errorCode: "io_error",
+            errorDetail: "Managed backup ~/.riglock/.app.prev.tmp changed during async check; aborting recovery.",
+          };
         }
         try {
           await renameWithRetry(tempBackupDir, appDir);

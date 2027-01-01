@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, realpathSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -2623,10 +2623,12 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
   it("AUDIT RECHECK ROUND 3 P1: incomplete rollback + retry broken candidate recovers and preserves working app", async () => {
     const realPy = await getRealPythonForTests();
     const root = await mkCanonicalTemp("riglock-r3-broken-");
-    let releaseMarkerHolder: (() => Promise<void>) | null = null;
+    let releaseBlocker: (() => Promise<void>) | null = null;
     try {
       const releaseDir = join(root, "rel");
       const home = join(root, "home");
+      const checkingFlag = join(root, "checking.flag");
+      const gateFlag = join(root, "gate.flag");
       await mkdir(home, { recursive: true });
 
       const buildRes = spawnSync(
@@ -2637,13 +2639,28 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
       assert.equal(buildRes.status, 0, buildRes.stderr || buildRes.stdout);
 
       const version = JSON.parse(readFileSync(join(REPO_ROOT_FOR_TESTS, "package.json"), "utf8")).version as string;
-      const archName = `riglock-v${version}.zip`;
-      const goodZipPath = join(releaseDir, archName);
+      const ext = process.platform === "win32" ? "zip" : "tar.gz";
+      const archName = `riglock-v${version}.${ext}`;
+      const goodZipName = `riglock-v${version}.zip`;
+      const goodZipPath = join(releaseDir, goodZipName);
       const goodZipBytes = readFileSync(goodZipPath);
       const goodSumsBytes = readFileSync(join(releaseDir, "SHA256SUMS.txt"));
 
-      // Build a broken copy of the real ZIP whose riglock/__main__.py sleeps briefly then exits 1.
-      const brokenZipPath = join(root, `broken-${archName}`);
+      // Base64-encode broken __main__.py to avoid multi-layer string escaping bugs.
+      // Signals checking.flag, waits up to 5s for gate.flag, prints BROKEN_CLI, exits 1.
+      const brokenMainSource = [
+        "import os, sys, time",
+        `open(${JSON.stringify(checkingFlag)}, 'w').write('checking')`,
+        "deadline = time.monotonic() + 5.0",
+        `while time.monotonic() < deadline and not os.path.exists(${JSON.stringify(gateFlag)}):`,
+        "    time.sleep(0.02)",
+        "print('BROKEN_CLI', flush=True)",
+        "sys.exit(1)",
+        "",
+      ].join("\n");
+      const brokenMainB64 = Buffer.from(brokenMainSource, "utf8").toString("base64");
+
+      const brokenZipPath = join(root, `broken-${goodZipName}`);
       const makeBroken = spawnSync(
         realPy.command,
         [
@@ -2654,23 +2671,31 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
           "-B",
           "-c",
           [
-            "import sys, zipfile",
-            "src, dst = sys.argv[1], sys.argv[2]",
+            "import base64, sys, zipfile",
+            "src, dst, b64 = sys.argv[1], sys.argv[2], sys.argv[3]",
+            "payload = base64.b64decode(b64)",
             "with zipfile.ZipFile(src, 'r') as zin, zipfile.ZipFile(dst, 'w', zipfile.ZIP_DEFLATED) as zout:",
             "    for info in zin.infolist():",
-            "        data = zin.read(info.filename)",
-            "        if info.filename.endswith('/riglock/__main__.py'):",
-            "            data = b'import sys, time\\ntime.sleep(0.8)\\nsys.stderr.write(\"BROKEN_CLI\\n\")\\nsys.exit(1)\\n'",
+            "        data = payload if info.filename.endswith('/riglock/__main__.py') else zin.read(info.filename)",
             "        zout.writestr(info, data)",
           ].join("\n"),
           goodZipPath,
           brokenZipPath,
+          brokenMainB64,
         ],
         { encoding: "utf8" },
       );
       assert.equal(makeBroken.status, 0, makeBroken.stderr);
       const brokenBytes = readFileSync(brokenZipPath);
-      const brokenSums = Buffer.from(`${sha256Hex(brokenBytes)}  ${archName}\n`, "utf8");
+      const brokenSums = Buffer.from(`${sha256Hex(brokenBytes)}  ${goodZipName}\n`, "utf8");
+
+      // Sanity-check the generated broken __main__.py compiles cleanly with zero SyntaxError.
+      const syntaxCheck = spawnSync(
+        realPy.command,
+        [...realPy.prefixArgs, "-X", "utf8", "-I", "-B", "-c", "import base64, sys; compile(base64.b64decode(sys.argv[1]), '<broken>', 'exec')", brokenMainB64],
+        { encoding: "utf8" },
+      );
+      assert.equal(syntaxCheck.status, 0, syntaxCheck.stderr);
 
       // Install real good ZIP twice so both app and app.prev exist, and mark current app uniquely.
       const goodFetcher = async (u: string) => (u.endsWith("SHA256SUMS.txt") ? goodSumsBytes : goodZipBytes);
@@ -2690,13 +2715,14 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
         fetcher: goodFetcher,
       });
       assert.equal(i2.ok, true, i2.ok ? "" : i2.errorDetail);
+      assert.ok(archName);
 
       const appDir = join(home, "app");
       const tmpPrevDir = join(home, ".app.prev.tmp");
       const prevDir = join(home, "app.prev");
       await writeFile(join(appDir, "current.txt"), "WORKING-CURRENT", "utf8");
 
-      // Attempt broken upgrade and lock the NEW app/.riglock-managed-install during the 0.8s health check.
+      // Attempt broken upgrade; block removal of NEW app deterministically per OS.
       const brokenFetcher = async (u: string) => (u.endsWith("SHA256SUMS.txt") ? brokenSums : brokenBytes);
       const attempt1Promise = installCoreArchive(version, {
         env: { RIGLOCK_HOME: home },
@@ -2706,57 +2732,87 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
         fetcher: brokenFetcher,
       });
 
-      // Wait until .app.prev.tmp/current.txt appears (meaning broken candidate is swapped into app).
-      for (let i = 0; i < 100; i += 1) {
-        if (existsSync(join(tmpPrevDir, "current.txt")) && existsSync(join(appDir, MANAGED_MARKER))) break;
+      // Wait until the broken candidate actually starts its health check (checking.flag exists).
+      for (let i = 0; i < 250; i += 1) {
+        if (existsSync(checkingFlag) && existsSync(join(tmpPrevDir, "current.txt"))) break;
         await new Promise((r) => setTimeout(r, 20));
       }
+      assert.equal(existsSync(checkingFlag), true, "broken candidate health check must have started");
       assert.equal(existsSync(join(tmpPrevDir, "current.txt")), true, "displaced good app should be in .app.prev.tmp");
 
-      const h = spawn(
-        realPy.command,
-        [
-          ...realPy.prefixArgs,
-          "-X",
-          "utf8",
-          "-I",
-          "-B",
-          "-c",
-          "import sys; fh = open(sys.argv[1], 'ab'); sys.stdout.write('LOCKED\\n'); sys.stdout.flush(); sys.stdin.read(); fh.close()",
-          join(appDir, MANAGED_MARKER),
-        ],
-        { stdio: ["pipe", "pipe", "pipe"] },
-      );
-      h.stderr.resume();
-      const hClosed = new Promise<void>((r) => h.once("close", () => r()));
-      releaseMarkerHolder = async () => {
-        h.stdin.end();
-        h.stdout.resume();
-        await hClosed;
-      };
-      await new Promise<void>((resolveLocked, rejectLocked) => {
-        let out = "";
-        h.stdout.on("data", (c: Buffer) => {
-          out += c.toString("utf8");
-          if (out.includes("LOCKED")) resolveLocked();
+      const canEnforcePosixChmod = process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0;
+      if (process.platform === "win32") {
+        const h = spawn(
+          realPy.command,
+          [
+            ...realPy.prefixArgs,
+            "-X",
+            "utf8",
+            "-I",
+            "-B",
+            "-c",
+            "import sys; fh = open(sys.argv[1], 'ab'); print('LOCKED', flush=True); sys.stdin.read(); fh.close()",
+            join(appDir, MANAGED_MARKER),
+          ],
+          { stdio: ["pipe", "pipe", "pipe"] },
+        );
+        h.stderr.resume();
+        const hClosed = new Promise<void>((r) => h.once("close", () => r()));
+        releaseBlocker = async () => {
+          h.stdin.end();
+          h.stdout.resume();
+          await hClosed;
+        };
+        await new Promise<void>((resolveLocked, rejectLocked) => {
+          let out = "";
+          let settled = false;
+          h.stdout.on("data", (c: Buffer) => {
+            out += c.toString("utf8");
+            if (!settled && out.includes("LOCKED")) {
+              settled = true;
+              resolveLocked();
+            }
+          });
+          h.once("error", (err) => {
+            if (!settled) {
+              settled = true;
+              rejectLocked(err);
+            }
+          });
+          h.once("close", (code) => {
+            if (!settled) {
+              settled = true;
+              rejectLocked(new Error(`Marker holder exited early with code ${String(code)}`));
+            }
+          });
         });
-        h.once("error", rejectLocked);
-      });
+      } else if (canEnforcePosixChmod) {
+        chmodSync(appDir, 0o555);
+        releaseBlocker = async () => {
+          chmodSync(appDir, 0o755);
+        };
+      }
+
+      // Release broken __main__.py so health check exits 1 while app removal is blocked.
+      await writeFile(gateFlag, "go", "utf8");
 
       const attempt1 = await attempt1Promise;
       assert.equal(attempt1.ok, false);
       if (!attempt1.ok) {
         assert.equal(attempt1.errorCode, "health_check_failed");
-        assert.match(attempt1.errorDetail, /rollback incomplete/);
+        if (process.platform === "win32" || canEnforcePosixChmod) {
+          assert.match(attempt1.errorDetail, /rollback incomplete/);
+          assert.equal(existsSync(join(tmpPrevDir, "current.txt")), true);
+          assert.equal(existsSync(prevDir), true);
+        }
       }
-      // Good copy stays in .app.prev.tmp and old app.prev was restored (not deleted inside stageRoot!).
-      assert.equal(existsSync(join(tmpPrevDir, "current.txt")), true);
-      assert.equal(existsSync(prevDir), true);
 
-      // Release handle on locked broken app marker, then retry the EXACT same broken ZIP!
-      await releaseMarkerHolder();
-      releaseMarkerHolder = null;
+      if (releaseBlocker) {
+        await releaseBlocker();
+        releaseBlocker = null;
+      }
 
+      // Retry the EXACT same broken ZIP: must recover working app first, fail check, and report rolled back.
       const attempt2 = await installCoreArchive(version, {
         env: { RIGLOCK_HOME: home },
         platform: "win32",
@@ -2769,7 +2825,6 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
         assert.equal(attempt2.errorCode, "health_check_failed", attempt2.errorDetail);
         assert.match(attempt2.errorDetail, /rolled back/);
       }
-      // Working install MUST be back in app with current.txt intact and runnable --version exit 0!
       assert.equal(readFileSync(join(appDir, "current.txt"), "utf8"), "WORKING-CURRENT");
       const verCheck = spawnSync(realPy.command, buildRigLockCliArgs(appDir, realPy.prefixArgs, ["--version"]), {
         encoding: "utf8",
@@ -2777,11 +2832,52 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
       assert.equal(verCheck.status, 0, verCheck.stderr);
       assert.match(verCheck.stdout, new RegExp(version.replace(/\./g, "\\.")));
     } finally {
-      if (releaseMarkerHolder) {
-        const fn: () => Promise<void> = releaseMarkerHolder;
+      if (releaseBlocker) {
+        const fn: () => Promise<void> = releaseBlocker;
         await fn();
       }
       await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("AUDIT ROUND 4 P1: revoking app managed marker during async recovery health check aborts cleanly and keeps app/mine + .app.prev.tmp", async () => {
+    const realPy = await getRealPythonForTests();
+    const home = await mkCanonicalTemp("riglock-r4-race-");
+    try {
+      const appDir = join(home, "app");
+      const tmpPrevDir = join(home, ".app.prev.tmp");
+      await mkdir(join(appDir, "riglock"), { recursive: true });
+      await mkdir(join(tmpPrevDir, "riglock"), { recursive: true });
+      await writeFile(join(appDir, "riglock", "__init__.py"), '__version__ = "0.6.1"\n', "utf8");
+      await writeFile(join(appDir, "riglock", "__main__.py"), "# broken\n", "utf8");
+      await writeFile(join(appDir, MANAGED_MARKER), MANAGED_MARKER_VALUE, "utf8");
+      await writeFile(join(tmpPrevDir, "riglock", "__init__.py"), '__version__ = "0.6.0"\n', "utf8");
+      await writeFile(join(tmpPrevDir, "riglock", "__main__.py"), "# good\n", "utf8");
+      await writeFile(join(tmpPrevDir, MANAGED_MARKER), MANAGED_MARKER_VALUE, "utf8");
+      await writeFile(join(tmpPrevDir, "current.txt"), "KEEP-TMP", "utf8");
+
+      const v2 = makeFakeReleaseArchive("0.6.1", process.platform);
+      const res = await installCoreArchive("0.6.1", {
+        env: { RIGLOCK_HOME: home },
+        riglockHome: home,
+        pythonProbe: async () => realPy,
+        healthCheck: async (_py, dir) => {
+          if (dir === appDir) {
+            // Simulate concurrent revocation of management on app during async health check!
+            await rm(join(appDir, MANAGED_MARKER), { force: true });
+            await writeFile(join(appDir, "mine.txt"), "UNMANAGED-KEEP", "utf8");
+            return { ok: false, output: "", error: "broken app" };
+          }
+          return { ok: true, output: "riglock 0.6.0" };
+        },
+        fetcher: async (u) => (u.endsWith("SHA256SUMS.txt") ? v2.sums : v2.bytes),
+      });
+      assert.equal(res.ok, false);
+      if (!res.ok) assert.equal(res.errorCode, "io_error");
+      assert.equal(readFileSync(join(appDir, "mine.txt"), "utf8"), "UNMANAGED-KEEP");
+      assert.equal(readFileSync(join(tmpPrevDir, "current.txt"), "utf8"), "KEEP-TMP");
+    } finally {
+      await rm(home, { recursive: true, force: true });
     }
   });
 });
