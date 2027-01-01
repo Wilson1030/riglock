@@ -106,11 +106,17 @@ def _overlay_wal_bytes(
 
 
 def _ensure_contained_regular_file(path: Path, allowed_root: Path) -> Path:
-    if path.is_symlink():
-        raise sqlite3.DatabaseError(f"Refusing symlink SQLite file: {path.name}")
+    is_junction = bool(getattr(path, "is_junction", lambda: False)())
+    if path.is_symlink() or is_junction:
+        raise sqlite3.DatabaseError(f"Refusing symlink/junction SQLite file: {path.name}")
+    parent = path.parent
+    parent_is_junction = bool(getattr(parent, "is_junction", lambda: False)())
+    if parent.is_symlink() or parent_is_junction:
+        raise sqlite3.DatabaseError(f"Refusing symlink/junction SQLite parent directory: {parent.name}")
+    root_resolved = allowed_root.resolve()
     resolved = path.resolve()
     try:
-        resolved.relative_to(allowed_root)
+        resolved.relative_to(root_resolved)
     except ValueError as exc:
         raise sqlite3.DatabaseError(f"SQLite file escapes allowed directory: {path.name}") from exc
     if not resolved.is_file():

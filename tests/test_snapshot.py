@@ -594,6 +594,89 @@ class SnapshotCommandTests(unittest.TestCase):
             maybe_notify_update(interactive_tty=False, stream=io.StringIO())
         self.assertEqual(journal_path.read_bytes(), orig_journal)
 
+    def test_audit_eb7e643_pack_schema_strictness(self) -> None:
+        repo = self.root / "pack-schema-repo"
+        _init_git_repo(repo)
+        (repo / "a.py").write_text("def f(a=[]):\n    return a\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "a.py"], check=True)
+        packs_file = repo / ".riglock" / "packs.json"
+        packs_file.parent.mkdir(parents=True, exist_ok=True)
+
+        # Valid enforced config catches PY_MUTABLE_DEFAULT_ARG
+        packs_file.write_text('{"schema":"riglock-packs-v1","packs":{"python-pytest":"enforce"}}', encoding="utf-8")
+        enforced_snap = collect_snapshot(repo)
+        self.assertEqual(enforced_snap["status"], "fail")
+
+        # Corrupted container or invalid mode on known pack MUST return unavailable (never pass)
+        for bad_content in (
+            '{"schema":"riglock-packs-v1","packs":[]}',
+            '{"schema":"riglock-packs-v1","packs":{"python-pytest":"enforc"}}',
+            '{"schema":"riglock-packs-v1","packs":{"python-pytest":123}}',
+            '{"python-pytest":"enforc"}',
+        ):
+            packs_file.write_text(bad_content, encoding="utf-8")
+            snap = collect_snapshot(repo)
+            self.assertEqual(snap["status"], "unavailable", bad_content)
+            self.assertEqual(exit_code_for_snapshot_status(snap["status"]), 2)
+
+        # Valid empty configs and valid legacy flat config remain supported
+        for ok_empty in ('{"schema":"riglock-packs-v1","packs":{}}', "{}"):
+            packs_file.write_text(ok_empty, encoding="utf-8")
+            snap = collect_snapshot(repo)
+            self.assertEqual(snap["status"], "pass", ok_empty)
+        packs_file.write_text('{"python-pytest":"enforce"}', encoding="utf-8")
+        self.assertEqual(collect_snapshot(repo)["status"], "fail")
+
+    def test_audit_eb7e643_riglock_dir_junction_escape_degrades_coordination(self) -> None:
+        repo = self.root / "junction-repo"
+        outside = self.root / "outside-db-dir"
+        _init_git_repo(repo)
+        outside.mkdir()
+        (repo / "ok.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "ok.py"], check=True)
+        ext_db = outside / "state.db"
+        with closing(sqlite3.connect(ext_db)) as conn:
+            conn.execute("CREATE TABLE land_queue(status TEXT)")
+            conn.execute("INSERT INTO land_queue VALUES ('queued')")
+            conn.commit()
+
+        riglock_link = repo / ".riglock"
+        if sys.platform == "win32":
+            subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    f"New-Item -ItemType Junction -Path '{riglock_link}' -Target '{outside}' | Out-Null",
+                ],
+                check=True,
+                capture_output=True,
+            )
+        else:
+            riglock_link.symlink_to(outside, target_is_directory=True)
+        try:
+            snap = collect_snapshot(repo, details=True)
+            self.assertEqual(snap["status"], "pass")
+            self.assertEqual(snap["coordination"]["source_status"], "error")
+            self.assertIsNone(snap["coordination"]["queued_land"])
+        finally:
+            if riglock_link.is_symlink():
+                riglock_link.unlink()
+            elif riglock_link.exists():
+                riglock_link.rmdir()
+
+    def test_audit_eb7e643_ascii_only_semver_digits(self) -> None:
+        from riglock.selfupdate import _is_stable_semver, _parse_semver_key
+        from riglock.updater import is_stable_semver, parse_semver_key
+
+        for bad in ("0.6.1\u0662", "\u0661.0.0", "0.\u0666.0", "0.6.1-rc.\u0661", "0.6.1\uff12"):
+            self.assertFalse(is_stable_semver(bad), bad)
+            self.assertFalse(_is_stable_semver(bad), bad)
+            self.assertIsNone(parse_semver_key(bad), bad)
+            self.assertIsNone(_parse_semver_key(bad), bad)
+            self.assertEqual(classify_update_tier("0.6.0", bad), "none", bad)
+            self.assertEqual(_classify_tier("0.6.0", bad), "none", bad)
+
 
 if __name__ == "__main__":
     unittest.main()

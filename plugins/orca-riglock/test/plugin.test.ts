@@ -1154,4 +1154,113 @@ describe("worker lifecycle, dedup, safe editor.open, and opt-in recheck", () => 
       await rm(dirB, { recursive: true, force: true });
     }
   });
+
+  it("audit eb7e643: dynamic cross-host duplicate ID invalidates active view and A late finally cannot clobber B details", async () => {
+    const dirA = await mkdtemp(join(tmpdir(), "riglock-eb-a-"));
+    const dirB = await mkdtemp(join(tmpdir(), "riglock-eb-b-"));
+    try {
+      const rows: Array<{ id: string; name?: string; path: string; hostId?: string | null }> = [
+        { id: "x", name: "A", path: dirA, hostId: "local" },
+      ];
+      const fake = createFakeOrca(rows, "x");
+      const calls: Array<[string, boolean]> = [];
+      const waiters: Array<Promise<void>> = [];
+      configureWorkerForTests({
+        cliCommand: process.execPath,
+        exec: async (_cmd, args) => {
+          const root = args[args.indexOf("--repo") + 1] ?? dirA;
+          const hasDetails = args.includes("--details");
+          calls.push([root, hasDetails]);
+          if (waiters.length > 0) {
+            await waiters.shift();
+          }
+          return {
+            stdout: JSON.stringify(
+              makeSnapshot({
+                repo_root: root,
+                status: "pass",
+                ...(hasDetails
+                  ? {
+                      coordination: {
+                        observed_at: "2026-12-31T15:00:00Z",
+                        source_status: "empty",
+                        active_claims: 0,
+                        queued_land: 0,
+                        error: null,
+                      },
+                    }
+                  : {}),
+              }),
+            ),
+            stderr: "",
+            exitCode: 0,
+            timedOut: false,
+            truncated: false,
+            spawnError: null,
+          };
+        },
+      });
+      activate(fake.orca);
+
+      // 1. Dynamic duplicate ID invalidates active view with zero extra CLI calls.
+      const first = (await fake.request("riglock.refresh", { details: false })) as { statusLabel: string };
+      assert.equal(first.statusLabel, "RigLock: PASS");
+      const callsBeforeDup = calls.length;
+      rows.push({ id: "x", name: "Remote", path: dirB, hostId: "ssh:remote" });
+      fake.emit("workspace.changed", { context: { workspaceId: "x" } });
+      await fake.flush();
+      assert.equal(calls.length, callsBeforeDup, "workspace.changed must execute zero CLI calls");
+      const afterDup = (await fake.request("riglock.refresh", { details: false })) as {
+        statusLabel: string;
+        error: string | null;
+      };
+      assert.equal(afterDup.statusLabel, "RigLock: IDLE");
+      assert.match(afterDup.error ?? "", /No focused local workspace/);
+      assert.equal(calls.length, callsBeforeDup);
+
+      // 2. Late A finally must NOT clobber B pending details request.
+      rows.pop();
+      rows.push({ id: "y", name: "B", path: dirB, hostId: "local" });
+      fake.emit("workspace.changed", { context: { workspaceId: "x" } });
+      await fake.flush();
+
+      let unblockA!: () => void;
+      let unblockB!: () => void;
+      waiters.push(
+        new Promise<void>((r) => { unblockA = r; }),
+        new Promise<void>((r) => { unblockB = r; }),
+      );
+      const beforeRace = calls.length;
+      const oldA = fake.request("riglock.refresh", { details: false });
+      await fake.flush();
+      fake.emit("workspace.changed", { context: { workspaceId: "y" } });
+      await fake.flush();
+      const nextB = fake.request("riglock.refresh", { details: false });
+      await fake.flush();
+      const detailsB = fake.request("riglock.refresh", { details: true }) as Promise<{
+        snapshot: RigLockSnapshot | null;
+      }>;
+      await fake.flush();
+      unblockA();
+      await oldA;
+      await fake.flush();
+      unblockB();
+      await nextB;
+      const detailsResult = await detailsB;
+      assert.deepEqual(
+        calls.slice(beforeRace),
+        [
+          [dirA, false],
+          [dirB, false],
+          [dirB, true],
+        ],
+      );
+      assert.equal(detailsResult.snapshot?.coordination?.source_status, "empty");
+
+      deactivate();
+    } finally {
+      await rm(dirA, { recursive: true, force: true });
+      await rm(dirB, { recursive: true, force: true });
+    }
+  });
 });

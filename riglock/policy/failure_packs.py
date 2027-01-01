@@ -302,13 +302,33 @@ def _parse_pack_modes(raw: bytes, *, strict: bool = False) -> dict[str, str]:
         if strict:
             raise ValueError("Failure pack configuration must be a JSON object.")
         return state
-    inner = decoded.get("packs")
-    packs: Mapping[Any, Any] = inner if isinstance(inner, Mapping) else decoded
+    if "packs" in decoded:
+        inner = decoded["packs"]
+        if not isinstance(inner, Mapping):
+            if strict:
+                raise ValueError("Failure pack 'packs' field must be a JSON object.")
+            return state
+        packs: Mapping[Any, Any] = inner
+    else:
+        packs = decoded
     for pid, mode in packs.items():
-        key = str(pid).strip().lower()
-        val = str(mode).strip().lower()
-        if key in state and val in {"shadow", "enforce"}:
-            state[key] = val
+        if not isinstance(pid, str):
+            if strict:
+                raise ValueError("Failure pack id must be a string.")
+            continue
+        key = pid.strip().lower()
+        if key not in state:
+            continue
+        if not isinstance(mode, str):
+            if strict:
+                raise ValueError(f"Invalid mode {mode!r} for failure pack {key!r}.")
+            continue
+        val = mode.strip().lower()
+        if val not in {"shadow", "enforce"}:
+            if strict:
+                raise ValueError(f"Invalid mode {mode!r} for failure pack {key!r}.")
+            continue
+        state[key] = val
     return state
 
 

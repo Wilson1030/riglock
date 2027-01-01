@@ -177,8 +177,26 @@ def _collect_coordination_details(repo: Path) -> dict[str, Any]:
     """Read-only active scope_claims and queued land_queue counts with zero temp or sidecar writes."""
     observed_at = _utc_now()
     try:
-        shared_root = claims._shared_repo_root(repo)
+        shared_root = claims._shared_repo_root(repo).resolve()
         riglock_dir = shared_root / ".riglock"
+        if not riglock_dir.exists() and not riglock_dir.is_symlink():
+            return {
+                "observed_at": observed_at,
+                "source_status": "missing",
+                "active_claims": None,
+                "queued_land": None,
+                "error": None,
+            }
+        is_junction = bool(getattr(riglock_dir, "is_junction", lambda: False)())
+        if riglock_dir.is_symlink() or is_junction:
+            raise sqlite3.DatabaseError("Refusing symlink or junction .riglock directory.")
+        riglock_resolved = riglock_dir.resolve()
+        try:
+            riglock_resolved.relative_to(shared_root)
+        except ValueError as exc:
+            raise sqlite3.DatabaseError(".riglock directory escapes shared repository root.") from exc
+        if not riglock_resolved.is_dir():
+            raise sqlite3.DatabaseError(".riglock path is not a directory.")
         db_path = riglock_dir / "state.db"
         if not db_path.exists() and not db_path.is_symlink():
             return {
@@ -189,7 +207,7 @@ def _collect_coordination_details(repo: Path) -> dict[str, Any]:
                 "error": None,
             }
         now_ts = time.time()
-        with _open_state_zero_write(db_path, allowed_root=riglock_dir) as conn:
+        with _open_state_zero_write(db_path, allowed_root=shared_root) as conn:
             tables = {
                 str(row[0])
                 for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()

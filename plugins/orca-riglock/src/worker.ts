@@ -235,7 +235,23 @@ async function lookupWorkspace(orca: OrcaWorkerLike, id: string): Promise<Worksp
 }
 
 async function ensureActiveWorkspace(orca: OrcaWorkerLike): Promise<void> {
-  if (focusExplicitlySet || (activeWorkspaceId && activeCanonicalRoot)) return;
+  if (activeWorkspaceId && activeCanonicalRoot) {
+    const checkFocusGen = focusGeneration;
+    const checkId = activeWorkspaceId;
+    const checkRoot = activeCanonicalRoot;
+    const checkName = activeWorkspaceName;
+    const row = await lookupWorkspace(orca, checkId);
+    if (checkFocusGen !== focusGeneration || activeWorkspaceId !== checkId || activeCanonicalRoot !== checkRoot) {
+      return;
+    }
+    const canonical = row ? canonicalizeLocal(row.path) : null;
+    if (row && canonical && row.id === checkId && canonical === checkRoot && (row.name ?? null) === checkName) {
+      return;
+    }
+    resetToWorkspace(orca, row ? row.id : null, row?.name ?? null, canonical);
+    return;
+  }
+  if (focusExplicitlySet) return;
   if (!orca.host.has("workspace.readContext")) return;
   const seq = ++lookupSeq;
   try {
@@ -257,7 +273,7 @@ async function runRefresh(
   orca: OrcaWorkerLike,
   opts: { details: boolean; fromRecheck: boolean },
 ): Promise<WorkerViewState> {
-  if (!opts.fromRecheck) {
+  if (!inFlightPromise && !opts.fromRecheck) {
     await ensureActiveWorkspace(orca);
   }
   if (!activeWorkspaceId || !activeCanonicalRoot) {
@@ -351,40 +367,40 @@ async function runRefresh(
 
       return syncUi(orca);
     } finally {
-      const wantDetailsFollowUp =
-        detailsPending &&
-        !opts.details &&
-        runFocusGen === focusGeneration &&
-        runRoot === activeCanonicalRoot &&
-        !focusTransitionPending;
-      const wantRecheckFollowUp =
-        !wantDetailsFollowUp &&
-        recheckPending &&
-        recheckEnabled &&
-        runFocusGen === focusGeneration &&
-        runRoot === activeCanonicalRoot &&
-        !focusTransitionPending;
       if (inFlightController === controller) {
+        const wantDetailsFollowUp =
+          detailsPending &&
+          !opts.details &&
+          runFocusGen === focusGeneration &&
+          runRoot === activeCanonicalRoot &&
+          !focusTransitionPending;
+        const wantRecheckFollowUp =
+          !wantDetailsFollowUp &&
+          recheckPending &&
+          recheckEnabled &&
+          runFocusGen === focusGeneration &&
+          runRoot === activeCanonicalRoot &&
+          !focusTransitionPending;
         inFlightController = null;
         inFlightPromise = null;
         inFlightHasDetails = false;
-      }
-      if (wantDetailsFollowUp) {
-        detailsPending = false;
-        recheckPending = false;
-        const resolveWaiter = resolvePendingDetails;
-        resolvePendingDetails = null;
-        pendingDetailsPromise = null;
-        const followUp = runRefresh(orca, { details: true, fromRecheck: false });
-        if (resolveWaiter) {
-          void followUp.then(resolveWaiter);
+        if (wantDetailsFollowUp) {
+          detailsPending = false;
+          recheckPending = false;
+          const resolveWaiter = resolvePendingDetails;
+          resolvePendingDetails = null;
+          pendingDetailsPromise = null;
+          const followUp = runRefresh(orca, { details: true, fromRecheck: false });
+          if (resolveWaiter) {
+            void followUp.then(resolveWaiter);
+          }
+        } else if (wantRecheckFollowUp) {
+          recheckPending = false;
+          void runRefresh(orca, { details: false, fromRecheck: true });
+        } else if (detailsPending) {
+          detailsPending = false;
+          settlePendingDetails(buildViewState());
         }
-      } else if (wantRecheckFollowUp) {
-        recheckPending = false;
-        void runRefresh(orca, { details: false, fromRecheck: true });
-      } else if (detailsPending) {
-        detailsPending = false;
-        settlePendingDetails(buildViewState());
       }
     }
   })();
@@ -542,7 +558,25 @@ export default function activate(orca: OrcaWorkerLike): void {
       return;
     }
     if (nextId === activeWorkspaceId && !focusTransitionPending && activeCanonicalRoot !== null) {
-      // Dedup same-workspace terminal open/close/rename events.
+      // Re-verify uniqueness on same-ID events without resetting state when identity is unchanged.
+      const checkId = nextId;
+      const checkRoot = activeCanonicalRoot;
+      const checkName = activeWorkspaceName;
+      const seq = ++lookupSeq;
+      void lookupWorkspace(orca, checkId).then((row) => {
+        if (seq !== lookupSeq) return;
+        const nextCanonical = row ? canonicalizeLocal(row.path) : null;
+        if (
+          row &&
+          nextCanonical &&
+          row.id === checkId &&
+          nextCanonical === checkRoot &&
+          (row.name ?? null) === checkName
+        ) {
+          return;
+        }
+        resetToWorkspace(orca, row ? row.id : null, row?.name ?? null, nextCanonical);
+      });
       return;
     }
     // Synchronously invalidate previous workspace state before awaiting workspace.list.

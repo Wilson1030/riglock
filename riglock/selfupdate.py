@@ -38,8 +38,8 @@ GITHUB_LATEST_URL = "https://api.github.com/repos/Wilson1030/RigLock/releases/la
 GITHUB_RELEASE_BASE = "https://github.com/Wilson1030/RigLock/releases/download"
 MANAGED_MARKER = ".riglock-managed-install"
 MANAGED_MARKER_VALUE = "riglock-installer-v1"
-_NUM_ID = r"(?:0|[1-9]\d*)"
-_PRE_ID = r"(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)"
+_NUM_ID = r"(?:0|[1-9][0-9]*)"
+_PRE_ID = r"(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
 _SEMVER_RE = re.compile(
     rf"^[vV]?({_NUM_ID})\.({_NUM_ID})\.({_NUM_ID})(?:-({_PRE_ID}(?:\.{_PRE_ID})*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
 )
@@ -105,7 +105,7 @@ def _parse_semver_key(version: str) -> tuple[int, int, int, int, tuple[tuple[int
         return (core[0], core[1], core[2], 1, ())
     ids: list[tuple[int, int, str]] = []
     for ident in pre_raw.split("."):
-        if ident.isdigit():
+        if ident.isascii() and ident.isdigit():
             ids.append((0, int(ident), ""))
         else:
             ids.append((1, 0, ident))
