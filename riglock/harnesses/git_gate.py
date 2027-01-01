@@ -3401,6 +3401,7 @@ def _applicable_staged_files(
     enforced_packs: Sequence[str],
     *,
     scanned_pack_paths: set[str] | None = None,
+    hunk_paths: set[str] | None = None,
 ) -> list[str]:
     """Return staged files that had at least one applicable read-only check."""
     try:
@@ -3415,9 +3416,9 @@ def _applicable_staged_files(
         has_added = bool(added_lines.get(norm))
         if norm.endswith(".py"):
             applicable.append(norm)
-        elif is_anti_gaming_test_file(norm):
+        elif is_anti_gaming_test_file(norm) and (hunk_paths is None or norm in hunk_paths):
             applicable.append(norm)
-        elif _is_test_runner_config_file(norm):
+        elif _is_test_runner_config_file(norm) and has_added:
             applicable.append(norm)
         elif comment_noise_on and has_added and norm.endswith(static_quality_gate.COMMENT_SCAN_SUFFIXES):
             applicable.append(norm)
@@ -3487,8 +3488,18 @@ def evaluate_staged_read_only(
             typecheck=typecheck,
             require_tools=list(require_tools),
         ))
+    hunk_paths: set[str] = {
+        fp
+        for op, new_file, old_file, _ln, _text in iter_unified_diff_lines(repo, ("--cached",), diff_text=cached_diff)
+        if (fp := (new_file if op == "+" else (new_file or old_file)))
+    }
     checked_files = _applicable_staged_files(
-        staged_files, added_lines, policy, eval_packs, scanned_pack_paths=scanned_pack_paths,
+        staged_files,
+        added_lines,
+        policy,
+        eval_packs,
+        scanned_pack_paths=scanned_pack_paths,
+        hunk_paths=hunk_paths,
     )
     return {
         "blobs": blobs,

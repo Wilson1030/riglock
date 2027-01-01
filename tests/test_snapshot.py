@@ -879,6 +879,37 @@ class SnapshotCommandTests(unittest.TestCase):
         self.assertEqual(mixed_snap["staged_files"], 2)
         self.assertEqual(mixed_snap["checked_files"], 1)
 
+    def test_round4_chmod_only_not_counted_as_checked(self) -> None:
+        repo = self.root / "chmod-repo"
+        _init_git_repo(repo)
+        (repo / "tests").mkdir()
+        (repo / "tests" / "fixture.txt").write_text("hello\n", encoding="utf-8")
+        (repo / ".pytest.ini").write_text("[pytest]\naddopts = -q\n", encoding="utf-8")
+        (repo / "plain.txt").write_text("plain\n", encoding="utf-8")
+        (repo / "tests" / "drop.test.ts").write_text("expect(1).toBe(1);\nexpect(2).toBe(2);\n", encoding="utf-8")
+        subprocess.run(
+            ["git", "-C", str(repo), "add", "tests/fixture.txt", ".pytest.ini", "plain.txt", "tests/drop.test.ts"],
+            check=True,
+        )
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "fixtures"], check=True, capture_output=True)
+
+        # Metadata-only mode changes (no diff hunks) must NOT be counted as checked
+        for rel in ("tests/fixture.txt", ".pytest.ini", "plain.txt"):
+            subprocess.run(["git", "-C", str(repo), "update-index", "--chmod=+x", rel], check=True)
+            snap = collect_snapshot(repo)
+            self.assertEqual(snap["status"], "unavailable", rel)
+            self.assertEqual(snap["checked_files"], 0, rel)
+            self.assertEqual(exit_code_for_snapshot_status(snap["status"]), 2, rel)
+            subprocess.run(["git", "-C", str(repo), "update-index", "--chmod=-x", rel], check=True)
+
+        # Deletion-only assertion removal in a non-.py test file MUST still be checked and fail
+        (repo / "tests" / "drop.test.ts").write_text("expect(1).toBe(1);\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "tests/drop.test.ts"], check=True)
+        drop_snap = collect_snapshot(repo)
+        self.assertEqual(drop_snap["status"], "fail")
+        self.assertEqual(drop_snap["checked_files"], 1)
+        self.assertEqual(drop_snap["violations"][0]["rule"], "anti_gaming_assertion_drop")
+
 
 if __name__ == "__main__":
     unittest.main()
