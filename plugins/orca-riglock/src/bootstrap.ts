@@ -963,7 +963,7 @@ function extractZipSafe(archiveBytes: Buffer, destDir: string): void {
     const collisionKey = validated.toLowerCase();
     const targetPath = assertInsideDir(absDest, validated);
     if (isDirectory) {
-      if (seenFiles.has(collisionKey)) {
+      if (seenFiles.has(collisionKey) || seenDirs.has(collisionKey)) {
         throw new BootstrapError("archive_invalid", `Duplicate archive entry path: ${rawName}`);
       }
       seenDirs.add(collisionKey);
@@ -1107,7 +1107,7 @@ function extractTarGzSafe(archiveBytes: Buffer, destDir: string): void {
     const collisionKey = validated.toLowerCase();
     const targetPath = assertInsideDir(absDest, validated);
     if (typeFlag === "5") {
-      if (seenFiles.has(collisionKey)) {
+      if (seenFiles.has(collisionKey) || seenDirs.has(collisionKey)) {
         throw new BootstrapError("archive_invalid", `Duplicate archive entry path: ${rawName}`);
       }
       seenDirs.add(collisionKey);
@@ -1350,7 +1350,21 @@ export async function installCoreArchive(
 
     writeFileSync(join(payloadDir, MANAGED_MARKER), MANAGED_MARKER_VALUE, "utf8");
 
-    // Atomic swap with Windows AV retry backoff + rollback on failure
+    // Re-check managed markers immediately before swap to close TOCTOU window during download.
+    const preSwapErr = checkUnmanagedTargets();
+    if (preSwapErr) {
+      return { ok: false, errorCode: "io_error", errorDetail: preSwapErr };
+    }
+    const appExistsNow = existsSync(appDir);
+    if (appExistsNow !== hadExistingApp) {
+      return {
+        ok: false,
+        errorCode: "io_error",
+        errorDetail: "Target ~/.riglock/app state changed during download; aborting swap.",
+      };
+    }
+
+    // Never blindly delete .app.prev.tmp if it may hold the only recoverable managed copy.
     if (existsSync(tempBackupDir)) {
       if (!isManagedInstall(tempBackupDir)) {
         return {
@@ -1359,26 +1373,103 @@ export async function installCoreArchive(
           errorDetail: "Refusing to remove unmarked ~/.riglock/.app.prev.tmp directory.",
         };
       }
-      rmSync(tempBackupDir, { recursive: true, force: true });
+      if (!appExistsNow || !isValidRigLockAppDir(appDir)) {
+        return {
+          ok: false,
+          errorCode: "io_error",
+          errorDetail: "Recoverable managed backup exists in ~/.riglock/.app.prev.tmp while app is missing or invalid; refusing to delete it.",
+        };
+      }
+      try {
+        rmSync(tempBackupDir, { recursive: true, force: true });
+      } catch (err) {
+        return {
+          ok: false,
+          errorCode: "io_error",
+          errorDetail: `Failed to clear stale .app.prev.tmp: ${sanitizeText(err instanceof Error ? err.message : String(err), 240)}`,
+        };
+      }
     }
-    let movedOldToTemp = false;
+
+    // Rotate existing app.prev out atomically BEFORE touching app, so a locked app.prev
+    // aborts cleanly without displacing or losing the currently working app.
+    const oldBackupTrash = join(stageRoot, "old-app-prev");
+    let movedOldBackupToTrash = false;
+    if (appExistsNow && existsSync(backupDir)) {
+      if (!isManagedInstall(backupDir)) {
+        return {
+          ok: false,
+          errorCode: "io_error",
+          errorDetail: "Refusing to overwrite unmarked ~/.riglock/app.prev directory.",
+        };
+      }
+      try {
+        await renameWithRetry(backupDir, oldBackupTrash);
+        movedOldBackupToTrash = true;
+      } catch (err) {
+        return {
+          ok: false,
+          errorCode: "io_error",
+          errorDetail: `Failed to rotate existing app.prev: ${sanitizeText(err instanceof Error ? err.message : String(err), 240)}`,
+        };
+      }
+    }
+
+    const restoreOldBackupIfMoved = async (): Promise<void> => {
+      if (movedOldBackupToTrash && !existsSync(backupDir) && existsSync(oldBackupTrash)) {
+        try {
+          await renameWithRetry(oldBackupTrash, backupDir);
+          movedOldBackupToTrash = false;
+        } catch {
+          // best effort restore of prior backup
+        }
+      }
+    };
+
+    let displacedPath: string | null = null;
+    let placedNewApp = false;
+
+    const rollbackFromDisplaced = async (): Promise<{ restored: boolean; valid: boolean }> => {
+      if (placedNewApp && existsSync(appDir) && isManagedInstall(appDir)) {
+        try {
+          rmSync(appDir, { recursive: true, force: true });
+          placedNewApp = false;
+        } catch {
+          return { restored: false, valid: false };
+        }
+      }
+      if (displacedPath && existsSync(displacedPath)) {
+        try {
+          await renameWithRetry(displacedPath, appDir);
+          displacedPath = null;
+          await restoreOldBackupIfMoved();
+          return { restored: true, valid: isValidRigLockAppDir(appDir) };
+        } catch {
+          return { restored: false, valid: false };
+        }
+      }
+      await restoreOldBackupIfMoved();
+      return { restored: !appExistsNow, valid: !appExistsNow || isValidRigLockAppDir(appDir) };
+    };
+
     try {
-      if (hadExistingApp) {
+      if (appExistsNow) {
         await renameWithRetry(appDir, tempBackupDir);
-        movedOldToTemp = true;
+        displacedPath = tempBackupDir;
+        // Post-move TOCTOU check: confirm the moved directory still carries our managed marker.
+        if (!isManagedInstall(displacedPath)) {
+          await rollbackFromDisplaced();
+          return {
+            ok: false,
+            errorCode: "io_error",
+            errorDetail: "Managed marker disappeared from ~/.riglock/app during swap; restored original directory.",
+          };
+        }
       }
       await renameWithRetry(payloadDir, appDir);
+      placedNewApp = true;
     } catch (err) {
-      try {
-        if (existsSync(appDir) && movedOldToTemp && isManagedInstall(appDir)) {
-          rmSync(appDir, { recursive: true, force: true });
-        }
-        if (movedOldToTemp && existsSync(tempBackupDir)) {
-          await renameWithRetry(tempBackupDir, appDir);
-        }
-      } catch {
-        // leave best effort recovery state
-      }
+      await rollbackFromDisplaced();
       return {
         ok: false,
         errorCode: "io_error",
@@ -1386,22 +1477,7 @@ export async function installCoreArchive(
       };
     }
 
-    // Rotate .app.prev.tmp -> app.prev so rollback is available (only overwriting managed backups)
-    if (movedOldToTemp && existsSync(tempBackupDir)) {
-      try {
-        if (existsSync(backupDir)) {
-          if (!isManagedInstall(backupDir)) {
-            throw new Error("Unmarked app.prev directory appeared during swap.");
-          }
-          rmSync(backupDir, { recursive: true, force: true });
-        }
-        await renameWithRetry(tempBackupDir, backupDir);
-      } catch {
-        // keep tempBackupDir intact as fallback
-      }
-    }
-
-    // Post-install health check; rollback to previous managed app on failure OR rejection
+    // Post-install health check; rollback strictly from displacedPath (never app.prev) on failure OR rejection.
     let health: HealthCheckerResult;
     try {
       health = await healthCheckFn(python, appDir, ver, env);
@@ -1413,27 +1489,50 @@ export async function installCoreArchive(
       };
     }
     if (!health.ok) {
-      const rollbackSrc =
-        existsSync(backupDir) && isManagedInstall(backupDir)
-          ? backupDir
-          : existsSync(tempBackupDir) && isManagedInstall(tempBackupDir)
-            ? tempBackupDir
-            : null;
-      try {
-        if (existsSync(appDir) && isManagedInstall(appDir)) {
-          rmSync(appDir, { recursive: true, force: true });
-        }
-        if (movedOldToTemp && rollbackSrc) {
-          await renameWithRetry(rollbackSrc, appDir);
-        }
-      } catch {
-        // best effort rollback
-      }
+      const rb = await rollbackFromDisplaced();
+      const suffix =
+        !appExistsNow
+          ? "removed failed install"
+          : rb.restored && rb.valid
+            ? "rolled back"
+            : `rollback incomplete; backup retained at ${displacedPath ?? backupDir}`;
       return {
         ok: false,
         errorCode: "health_check_failed",
-        errorDetail: `Post-install health check failed (rolled back): ${sanitizeText(health.error ?? health.output, 240)}`,
+        errorDetail: `Post-install health check failed (${suffix}): ${sanitizeText(health.error ?? health.output, 240)}`,
       };
+    }
+
+    // Rotate the verified displaced app into app.prev only after the new install passes health check.
+    if (displacedPath && existsSync(displacedPath)) {
+      if (existsSync(backupDir)) {
+        if (!isManagedInstall(backupDir)) {
+          return {
+            ok: false,
+            errorCode: "io_error",
+            errorDetail: "Unmarked app.prev appeared after swap; previous managed install retained at .app.prev.tmp.",
+          };
+        }
+        try {
+          await renameWithRetry(backupDir, join(stageRoot, `old-app-prev-${randomUUID()}`));
+        } catch (err) {
+          return {
+            ok: false,
+            errorCode: "io_error",
+            errorDetail: `New install passed health check, but failed to rotate app.prev (previous install retained at .app.prev.tmp): ${sanitizeText(err instanceof Error ? err.message : String(err), 240)}`,
+          };
+        }
+      }
+      try {
+        await renameWithRetry(displacedPath, backupDir);
+        displacedPath = backupDir;
+      } catch (err) {
+        return {
+          ok: false,
+          errorCode: "io_error",
+          errorDetail: `New install passed health check, but failed to move previous install to app.prev (retained at .app.prev.tmp): ${sanitizeText(err instanceof Error ? err.message : String(err), 240)}`,
+        };
+      }
     }
 
     // Persist shared updater journal
@@ -1455,8 +1554,13 @@ export async function installCoreArchive(
 
     return { ok: true, version: ver, appDir, sha256: expectedSha };
   } finally {
-    rmSync(stageRoot, { recursive: true, force: true });
-    await lock.release();
+    try {
+      rmSync(stageRoot, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup; never mask structured errors or skip lock release.
+    } finally {
+      await lock.release();
+    }
   }
 }
 

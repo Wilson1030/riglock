@@ -1911,6 +1911,18 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
         { name: "riglock/item", content: "file" },
       ]);
       assert.throws(() => extractArchiveSafe(fileDirCollisionZip, "col.zip", join(root, "z6")), /Duplicate archive entry/);
+
+      const dupDirZip = buildSyntheticZip([
+        { name: "p/", content: "" },
+        { name: "P/", content: "" },
+      ]);
+      assert.throws(() => extractArchiveSafe(dupDirZip, "dupdir.zip", join(root, "z7")), /Duplicate archive entry/);
+
+      const dupDirTar = buildSyntheticTarGz([
+        { name: "p/", content: "", typeFlag: "5" },
+        { name: "P/", content: "", typeFlag: "5" },
+      ]);
+      assert.throws(() => extractArchiveSafe(dupDirTar, "dupdir.tar.gz", join(root, "t6")), /Duplicate archive entry/);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -2358,6 +2370,239 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
       assert.ok(afterRelease, "Node should acquire lock after Python releases");
       await afterRelease.release();
       assert.equal(readFileSync(lockPath, "utf8"), "SENTINEL");
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it("AUDIT RECHECK P1: locked app.prev during failing upgrade + retry preserves last working install in app", async () => {
+    const realPy = await getRealPythonForTests();
+    const home = await mkCanonicalTemp("riglock-locked-prev-");
+    try {
+      const appDir = join(home, "app");
+      const prevDir = join(home, "app.prev");
+      const v1 = makeFakeReleaseArchive("0.6.0", process.platform);
+      const v2 = makeFakeReleaseArchive("0.6.1", process.platform);
+      const v3 = makeFakeReleaseArchive("0.6.2", process.platform);
+
+      // Install v1, then v2 so both app (v2) and app.prev (v1) exist and are managed.
+      const i1 = await installCoreArchive("0.6.0", {
+        env: { RIGLOCK_HOME: home },
+        riglockHome: home,
+        pythonProbe: async () => realPy,
+        healthCheck: async (_py, _app, exp) => ({ ok: true, output: `riglock ${exp}` }),
+        fetcher: async (u) => (u.endsWith("SHA256SUMS.txt") ? v1.sums : v1.bytes),
+      });
+      assert.equal(i1.ok, true);
+      const i2 = await installCoreArchive("0.6.1", {
+        env: { RIGLOCK_HOME: home },
+        riglockHome: home,
+        pythonProbe: async () => realPy,
+        healthCheck: async (_py, _app, exp) => ({ ok: true, output: `riglock ${exp}` }),
+        fetcher: async (u) => (u.endsWith("SHA256SUMS.txt") ? v2.sums : v2.bytes),
+      });
+      assert.equal(i2.ok, true);
+      await writeFile(join(appDir, "current-marker.txt"), "CURRENT-V2", "utf8");
+
+      // Hold open file handle on app.prev/.riglock-managed-install via Python subprocess.
+      const prevMarkerPath = join(prevDir, MANAGED_MARKER);
+      const holder = spawn(
+        realPy.command,
+        [
+          ...realPy.prefixArgs,
+          "-X",
+          "utf8",
+          "-I",
+          "-B",
+          "-c",
+          "import sys; fh = open(sys.argv[1], 'ab'); sys.stdout.write('OPEN\\n'); sys.stdout.flush(); sys.stdin.read(); fh.close()",
+          prevMarkerPath,
+        ],
+        { stdio: ["pipe", "pipe", "pipe"] },
+      );
+      holder.stderr.resume();
+      const holderClosed = new Promise<void>((r) => holder.once("close", () => r()));
+      try {
+        await new Promise<void>((resolveOpen, rejectOpen) => {
+          let out = "";
+          holder.stdout.on("data", (c: Buffer) => {
+            out += c.toString("utf8");
+            if (out.includes("OPEN")) resolveOpen();
+          });
+          holder.once("error", rejectOpen);
+        });
+
+        // Attempt upgrade to v3 with rejecting health check while app.prev marker is locked.
+        const rLocked = await installCoreArchive("0.6.2", {
+          env: { RIGLOCK_HOME: home },
+          riglockHome: home,
+          pythonProbe: async () => realPy,
+          healthCheck: async () => {
+            throw new Error("boom");
+          },
+          fetcher: async (u) => (u.endsWith("SHA256SUMS.txt") ? v3.sums : v3.bytes),
+        });
+        assert.equal(rLocked.ok, false);
+        assert.equal(readFileSync(join(appDir, "current-marker.txt"), "utf8"), "CURRENT-V2");
+        assert.equal(existsSync(join(appDir, "riglock", "__main__.py")), true);
+      } finally {
+        holder.stdin.end();
+        holder.stdout.resume();
+        await holderClosed;
+      }
+
+      // Retry after unlock with rejecting health check: app (v2) MUST survive intact!
+      const rRetryFail = await installCoreArchive("0.6.2", {
+        env: { RIGLOCK_HOME: home },
+        riglockHome: home,
+        pythonProbe: async () => realPy,
+        healthCheck: async () => {
+          throw new Error("boom again");
+        },
+        fetcher: async (u) => (u.endsWith("SHA256SUMS.txt") ? v3.sums : v3.bytes),
+      });
+      assert.equal(rRetryFail.ok, false);
+      if (!rRetryFail.ok) assert.equal(rRetryFail.errorCode, "health_check_failed");
+      assert.equal(readFileSync(join(appDir, "current-marker.txt"), "utf8"), "CURRENT-V2");
+      assert.equal(existsSync(join(appDir, "riglock", "__main__.py")), true);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it("AUDIT RECHECK P1: retry refuses to delete recoverable .app.prev.tmp when app is absent", async () => {
+    const realPy = await getRealPythonForTests();
+    const home = await mkCanonicalTemp("riglock-tmp-recover-");
+    try {
+      const tmpPrev = join(home, ".app.prev.tmp");
+      await mkdir(join(tmpPrev, "riglock"), { recursive: true });
+      await writeFile(join(tmpPrev, "riglock", "__init__.py"), '__version__ = "0.6.0"\n', "utf8");
+      await writeFile(join(tmpPrev, "riglock", "__main__.py"), "# cli\n", "utf8");
+      await writeFile(join(tmpPrev, MANAGED_MARKER), MANAGED_MARKER_VALUE, "utf8");
+      await writeFile(join(tmpPrev, "unique.txt"), "SAVE-ME", "utf8");
+
+      const v2 = makeFakeReleaseArchive("0.6.1", process.platform);
+      const res = await installCoreArchive("0.6.1", {
+        env: { RIGLOCK_HOME: home },
+        riglockHome: home,
+        pythonProbe: async () => realPy,
+        healthCheck: async (_py, _app, exp) => ({ ok: true, output: `riglock ${exp}` }),
+        fetcher: async (u) => (u.endsWith("SHA256SUMS.txt") ? v2.sums : v2.bytes),
+      });
+      assert.equal(res.ok, false);
+      if (!res.ok) assert.equal(res.errorCode, "io_error");
+      assert.equal(readFileSync(join(tmpPrev, "unique.txt"), "utf8"), "SAVE-ME");
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it("AUDIT RECHECK P1: stage rmSync EBUSY preserves structured error AND releases lock while Node stays alive", async () => {
+    const realPy = await getRealPythonForTests();
+    const home = await mkCanonicalTemp("riglock-stage-busy-");
+    let releaseHolder: (() => Promise<void>) | null = null;
+    try {
+      const res = await installCoreArchive("0.6.1", {
+        env: { RIGLOCK_HOME: home },
+        riglockHome: home,
+        pythonProbe: async () => realPy,
+        fetcher: async () => {
+          const stages = (await readdir(home)).filter((n) => n.startsWith(".stage-"));
+          assert.equal(stages.length, 1);
+          const busyPath = join(home, stages[0]!, "busy.lock");
+          const h = spawn(
+            realPy.command,
+            [
+              ...realPy.prefixArgs,
+              "-X",
+              "utf8",
+              "-I",
+              "-B",
+              "-c",
+              "import sys; fh = open(sys.argv[1], 'ab'); sys.stdout.write('OPEN\\n'); sys.stdout.flush(); sys.stdin.read(); fh.close()",
+              busyPath,
+            ],
+            { stdio: ["pipe", "pipe", "pipe"] },
+          );
+          h.stderr.resume();
+          const closed = new Promise<void>((r) => h.once("close", () => r()));
+          releaseHolder = async () => {
+            h.stdin.end();
+            h.stdout.resume();
+            await closed;
+          };
+          await new Promise<void>((resolveOpen, rejectOpen) => {
+            let out = "";
+            h.stdout.on("data", (c: Buffer) => {
+              out += c.toString("utf8");
+              if (out.includes("OPEN")) resolveOpen();
+            });
+            h.once("error", rejectOpen);
+          });
+          throw new Error("ENOTFOUND simulated offline");
+        },
+      });
+      assert.equal(res.ok, false);
+      if (!res.ok) assert.equal(res.errorCode, "offline");
+
+      // While THIS Node process is still alive (and busy.lock is still open!), Python MUST acquire updater.lock!
+      const lockPath = join(home, "updater.lock");
+      const pyCheck = spawnSync(
+        realPy.command,
+        [
+          ...realPy.prefixArgs,
+          "-X",
+          "utf8",
+          "-I",
+          "-B",
+          "-c",
+          "import pathlib, sys; sys.path.insert(0, sys.argv[1]); from riglock.updater import acquire_updater_lock\nwith acquire_updater_lock(pathlib.Path(sys.argv[2])) as got:\n    print('ACQUIRED' if got else 'BLOCKED')",
+          REPO_ROOT_FOR_TESTS,
+          lockPath,
+        ],
+        { encoding: "utf8" },
+      );
+      assert.equal(pyCheck.status, 0, pyCheck.stderr);
+      assert.equal(pyCheck.stdout.trim(), "ACQUIRED");
+    } finally {
+      if (releaseHolder) {
+        const fn: () => Promise<void> = releaseHolder;
+        await fn();
+      }
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it("AUDIT RECHECK P1: deleting managed marker during download aborts swap without rotating app", async () => {
+    const realPy = await getRealPythonForTests();
+    const home = await mkCanonicalTemp("riglock-toctou-");
+    try {
+      const appDir = join(home, "app");
+      await mkdir(join(appDir, "riglock"), { recursive: true });
+      await writeFile(join(appDir, "riglock", "__init__.py"), '__version__ = "0.6.0"\n', "utf8");
+      await writeFile(join(appDir, "riglock", "__main__.py"), "# cli\n", "utf8");
+      await writeFile(join(appDir, MANAGED_MARKER), MANAGED_MARKER_VALUE, "utf8");
+      await writeFile(join(appDir, "mine.txt"), "USER-OWNED", "utf8");
+
+      const v2 = makeFakeReleaseArchive("0.6.1", process.platform);
+      let removed = false;
+      const res = await installCoreArchive("0.6.1", {
+        env: { RIGLOCK_HOME: home },
+        riglockHome: home,
+        pythonProbe: async () => realPy,
+        healthCheck: async (_py, _app, exp) => ({ ok: true, output: `riglock ${exp}` }),
+        fetcher: async (u) => {
+          if (!removed) {
+            removed = true;
+            await rm(join(appDir, MANAGED_MARKER), { force: true });
+          }
+          return u.endsWith("SHA256SUMS.txt") ? v2.sums : v2.bytes;
+        },
+      });
+      assert.equal(res.ok, false);
+      if (!res.ok) assert.equal(res.errorCode, "io_error");
+      assert.equal(readFileSync(join(appDir, "mine.txt"), "utf8"), "USER-OWNED");
+      assert.equal(existsSync(join(home, "app.prev")), false);
     } finally {
       await rm(home, { recursive: true, force: true });
     }
