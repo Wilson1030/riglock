@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 from riglock import events
@@ -241,7 +242,16 @@ class SnapshotCommandTests(unittest.TestCase):
                 {"method": "archive", "current_version": "0.6.0", "install_dir": str(self.root)},
             )()
             journal: dict[str, object] = {}
-            with patch("riglock.selfupdate._fetch_latest_version", return_value=("0.6.1", "github", "")) as mock_fetch, patch(
+            with patch(
+                "riglock.selfupdate._fetch_release_versions",
+                return_value={
+                    "source": "github",
+                    "latest_stable": "0.6.1",
+                    "latest_stable_headline": "",
+                    "latest_patch": "0.6.1",
+                    "latest_patch_headline": "",
+                },
+            ) as mock_fetch, patch(
                 "riglock.selfupdate._install_archive_exact"
             ) as mock_inst:
                 out = _handle_auto_mode(
@@ -327,14 +337,56 @@ class SnapshotCommandTests(unittest.TestCase):
             (),
             {"method": "npm-global", "current_version": "0.6.0", "install_dir": str(self.root)},
         )()
-        with patch.dict(os.environ, {"RIGLOCK_NO_AUTO_UPDATE": ""}), patch(
-            "riglock.selfupdate._fetch_latest_version", return_value=("0.6.1-rc.1", "npm", "")
+        with patch.dict(
+            os.environ,
+            {"RIGLOCK_NO_AUTO_UPDATE": "", "CI": "", "GITHUB_ACTIONS": "", "PYTEST_CURRENT_TEST": ""},
+        ), patch(
+            "riglock.selfupdate._fetch_release_versions",
+            return_value={
+                "source": "npm",
+                "latest_stable": "0.6.1-rc.1",
+                "latest_stable_headline": "",
+                "latest_patch": None,
+                "latest_patch_headline": "",
+            },
         ), patch("riglock.selfupdate._install_npm_exact") as mock_inst:
             journal: dict[str, object] = {}
             _handle_auto_mode(
                 fake_args, self.riglock_home, self.root, state_path, {"update_check": True, "auto_update": True}, journal
             )
             mock_inst.assert_not_called()
+
+        # Newer 0.7.0 MUST NOT hide eligible same-line security patch 0.6.2
+        with patch.dict(
+            os.environ,
+            {"RIGLOCK_NO_AUTO_UPDATE": "", "CI": "", "GITHUB_ACTIONS": "", "PYTEST_CURRENT_TEST": ""},
+        ), patch(
+            "riglock.selfupdate._fetch_release_versions",
+            return_value={
+                "source": "github",
+                "latest_stable": "0.7.0",
+                "latest_stable_headline": "New minor",
+                "latest_patch": "0.6.2",
+                "latest_patch_headline": "Security patch",
+            },
+        ), patch(
+            "riglock.selfupdate._install_npm_exact",
+            return_value={"status": "upgraded", "install_method": "npm-global", "latest": "0.6.2"},
+        ) as mock_patch_inst:
+            patch_journal: dict[str, Any] = {}
+            notif = _handle_auto_mode(
+                fake_args,
+                self.riglock_home,
+                self.root,
+                state_path,
+                {"update_check": True, "auto_update": True},
+                patch_journal,
+            )
+            mock_patch_inst.assert_called_once_with("0.6.2")
+            assert notif is not None
+            self.assertEqual(notif["kind"], "minor_installed")
+            self.assertEqual(patch_journal["installed_version"], "0.6.2")
+            self.assertEqual(patch_journal["major_offer"]["version"], "0.7.0")
 
         for target in ("0.7.0", "1.0.0"):
             with patch("riglock.updater.load_journal", return_value={}), patch(
@@ -419,7 +471,6 @@ class SnapshotCommandTests(unittest.TestCase):
             self.assertEqual(exit_code_for_snapshot_status(snap["status"]), 2)
 
         packs_file.write_text('{"schema":"riglock-packs-v1","packs":{}}', encoding="utf-8")
-        from typing import Any
         from riglock.harnesses import git_gate
 
         real_eval = git_gate.evaluate_staged_read_only
@@ -720,7 +771,6 @@ class SnapshotCommandTests(unittest.TestCase):
 
     def test_round2_cr5_no_commit_wal_prevents_torn_read(self) -> None:
         import struct
-        from typing import Any
         from riglock.storage.store import _wal_checksum, open_sqlite_zero_write
 
         db_path = self.root / "nocommit.db"

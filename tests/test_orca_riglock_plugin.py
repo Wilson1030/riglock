@@ -66,7 +66,10 @@ class OrcaRigLockPluginTests(unittest.TestCase):
         self.assertEqual(manifest["engines"]["orca"], ">=1.4.248")
 
         caps = {c["kind"] for c in manifest["capabilities"]}
-        self.assertEqual(caps, {"workspace:read", "workspace:write", "agent:read", "notifications:show"})
+        self.assertEqual(
+            caps,
+            {"workspace:read", "workspace:write", "agent:read", "notifications:show", "settings:own"},
+        )
         self.assertNotIn("hooks", manifest["contributes"])
         self.assertEqual(pkg_json.get("dependencies", {}), {})
         self.assertEqual(pkg_json.get("devDependencies", {}), {})
@@ -79,6 +82,16 @@ class OrcaRigLockPluginTests(unittest.TestCase):
         self.assertEqual(contributes["panels"][0]["ui"], "components")
         self.assertEqual(len(contributes["commands"]), 1)
         self.assertEqual(contributes["commands"][0]["id"], "refresh")
+
+        settings = {s["key"]: s for s in contributes["settings"]}
+        self.assertEqual(settings["autoUpdateMode"]["type"], "string")
+        self.assertEqual(settings["autoUpdateMode"]["enum"], ["patch", "all", "off"])
+        self.assertEqual(settings["autoUpdateMode"]["default"], "patch")
+        self.assertEqual(settings["autoSyncPlugin"]["type"], "boolean")
+        self.assertIs(settings["autoSyncPlugin"]["default"], True)
+        self.assertIn("SHA-256", manifest["description"])
+        self.assertIn("RIGLOCK_NO_AUTO_UPDATE=1", manifest["description"])
+        self.assertIn("RIGLOCK_NO_AUTO_BOOTSTRAP=1", manifest["description"])
 
         orca = shutil.which("orca")
         if orca:

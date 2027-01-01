@@ -3,7 +3,7 @@
   "id": "orca-riglock",
   "name": "RigLock",
   "version": "0.2.0",
-  "description": "Slim read-only Orca plugin surfacing RigLock staged-gate snapshots, safe editor navigation, on-demand collaboration/ledger details, explicit HTML report export, and opt-in same-worktree done-recheck.",
+  "description": "Slim Orca plugin surfacing RigLock staged-gate snapshots, safe editor navigation, on-demand collaboration/ledger details, explicit HTML report export, and opt-in same-worktree done-recheck. On first enable, downloads a SHA-256 verified RigLock release archive into ~/.riglock/app and keeps core updated per settings. Never mutates Git repos or PATH silently; honors RIGLOCK_NO_AUTO_UPDATE=1 and RIGLOCK_NO_AUTO_BOOTSTRAP=1.",
   "engines": {
     "orca": ">=1.4.248"
   },
@@ -35,6 +35,28 @@
         "title": "RigLock: Refresh Staged Check"
       }
     ],
+    "settings": [
+      {
+        "key": "autoUpdateMode",
+        "title": "Core Auto-Update Mode",
+        "description": "Controls automatic updates for managed RigLock core in ~/.riglock/app.",
+        "type": "string",
+        "default": "patch",
+        "enum": ["patch", "all", "off"],
+        "enumLabels": [
+          "Patch only (same major.minor)",
+          "All stable releases",
+          "Off"
+        ]
+      },
+      {
+        "key": "autoSyncPlugin",
+        "title": "Auto-Sync Plugin",
+        "description": "Stored preference for automatic plugin updates (enabled in Phase 2).",
+        "type": "boolean",
+        "default": true
+      }
+    ],
     "events": [
       {
         "on": "workspace.changed"
@@ -56,6 +78,9 @@
     },
     {
       "kind": "notifications:show"
+    },
+    {
+      "kind": "settings:own"
     }
   ]
 }

@@ -1,6 +1,14 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import {
+  clearPythonProbeCache,
+  ensureRigLockReady,
+  installCoreArchive,
+  makeBootstrapState,
+  runCoreAutoSync,
+  type BootstrapOptions,
+} from "./bootstrap.js";
+import {
   resolveCliInvocation,
   runSnapshotCli,
   runStatsHtmlReportCli,
@@ -8,6 +16,8 @@ import {
 } from "./cliRunner.js";
 import {
   isSafeRepoRelativePath,
+  type AutoUpdateMode,
+  type BootstrapState,
   type OpenViolationResult,
   type ReportResult,
   type RigLockSnapshot,
@@ -53,7 +63,12 @@ interface CacheEntry {
 
 export interface WorkerRuntimeOptions extends RunnerOptions {
   readonly canonicalize?: (path: string) => string | null;
+  readonly bootstrap?: BootstrapOptions;
+  readonly coreSyncDelayMs?: number;
+  readonly disableAutoBootstrap?: boolean;
 }
+
+const CORE_SYNC_DELAY_MS = 5_000;
 
 let runtimeOpts: WorkerRuntimeOptions = {};
 
@@ -61,6 +76,10 @@ export function configureWorkerForTests(opts: WorkerRuntimeOptions): void {
   runtimeOpts = opts;
 }
 
+let sessionToken = 0;
+let coreSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let bootstrapInFlight: Promise<BootstrapState> | null = null;
+let activeBootstrap: BootstrapState = makeBootstrapState({ phase: "idle" });
 let generation = 0;
 let focusGeneration = 0;
 let lookupSeq = 0;
@@ -114,6 +133,7 @@ function buildViewStateWithChip(): { view: WorkerViewState; chip: StatusChipUpda
   const chip = renderStatusChip(activeSnapshot, activeHasRun, {
     fromCache: activeFromCache,
     cliMissing: activeCliMissing,
+    bootstrap: activeBootstrap,
   });
   const recheckEligible = Boolean(
     activeWorkspaceId && activeCanonicalRoot && !activeCliMissing && isCliAvailable(),
@@ -133,6 +153,7 @@ function buildViewStateWithChip(): { view: WorkerViewState; chip: StatusChipUpda
     tooltip: chip.tooltip,
     snapshot: activeSnapshot,
     error: activeError,
+    bootstrap: activeBootstrap,
   };
   return { view, chip };
 }
@@ -581,8 +602,174 @@ function recordDoneEvent(key: string): boolean {
   return true;
 }
 
+async function readAutoUpdateMode(orca: OrcaWorkerLike): Promise<AutoUpdateMode> {
+  if (!orca.host.has("settings.get")) return "patch";
+  try {
+    const res = (await orca.host.call("settings.get")) as { settings?: Record<string, unknown> } | null;
+    const raw = res?.settings?.autoUpdateMode;
+    if (raw === "patch" || raw === "all" || raw === "off") {
+      return raw;
+    }
+  } catch {
+    // default to patch
+  }
+  return "patch";
+}
+
+function shouldRunLifecycleBootstrap(): boolean {
+  if (runtimeOpts.disableAutoBootstrap) return false;
+  if (runtimeOpts.bootstrap) return true;
+  if (runtimeOpts.cliCommand && runtimeOpts.cliCommand !== "riglock") return false;
+  return true;
+}
+
+function runBootstrapSequence(orca: OrcaWorkerLike, force = false): Promise<BootstrapState> {
+  if (bootstrapInFlight) return bootstrapInFlight;
+  const capturedSession = sessionToken;
+  if (force) {
+    clearPythonProbeCache();
+  }
+  const baseOpts: BootstrapOptions = {
+    env: runtimeOpts.env ?? process.env,
+    ...runtimeOpts.bootstrap,
+    force,
+    onProgress: (nextState) => {
+      if (capturedSession !== sessionToken) return;
+      activeBootstrap = {
+        ...nextState,
+        upgradeOffer: nextState.upgradeOffer ?? activeBootstrap.upgradeOffer,
+      };
+      syncUi(orca);
+    },
+  };
+  const task = ensureRigLockReady(baseOpts)
+    .then((finalState) => {
+      if (capturedSession !== sessionToken) return finalState;
+      activeBootstrap = {
+        ...finalState,
+        upgradeOffer: activeBootstrap.upgradeOffer,
+      };
+      if (finalState.phase === "ready") {
+        activeCliMissing = false;
+      }
+      syncUi(orca);
+      return activeBootstrap;
+    })
+    .catch((err: unknown) => {
+      const errState = makeBootstrapState({
+        phase: "error",
+        errorCode: "io_error",
+        errorDetail: err instanceof Error ? err.message : String(err),
+        message: "Bootstrap failed unexpectedly.",
+      });
+      if (capturedSession === sessionToken) {
+        activeBootstrap = errState;
+        syncUi(orca);
+      }
+      return errState;
+    })
+    .finally(() => {
+      if (bootstrapInFlight === task) {
+        bootstrapInFlight = null;
+      }
+    });
+  bootstrapInFlight = task;
+  return task;
+}
+
+function scheduleCoreSync(orca: OrcaWorkerLike): void {
+  if (coreSyncTimer) {
+    clearTimeout(coreSyncTimer);
+    coreSyncTimer = null;
+  }
+  const capturedSession = sessionToken;
+  const delayMs = runtimeOpts.coreSyncDelayMs ?? CORE_SYNC_DELAY_MS;
+  coreSyncTimer = setTimeout(() => {
+    coreSyncTimer = null;
+    if (capturedSession !== sessionToken) return;
+    void (async () => {
+      const mode = await readAutoUpdateMode(orca);
+      if (capturedSession !== sessionToken) return;
+      const syncRes = await runCoreAutoSync({
+        env: runtimeOpts.env ?? process.env,
+        ...runtimeOpts.bootstrap,
+        autoUpdateMode: mode,
+      });
+      if (capturedSession !== sessionToken) return;
+      if (syncRes.action === "upgraded" && syncRes.targetVersion) {
+        activeBootstrap = {
+          ...activeBootstrap,
+          phase: "ready",
+          version: syncRes.targetVersion,
+          upgradeOffer: syncRes.upgradeOffer,
+          message: "Ready",
+        };
+        syncUi(orca);
+      } else if (syncRes.upgradeOffer) {
+        activeBootstrap = {
+          ...activeBootstrap,
+          upgradeOffer: syncRes.upgradeOffer,
+        };
+        syncUi(orca);
+      }
+    })().catch((err: unknown) => {
+      orca.log(`core sync failed: ${err instanceof Error ? err.message : String(err)}`);
+    });
+  }, delayMs);
+  coreSyncTimer.unref();
+}
+
+async function handleUpgradeCore(orca: OrcaWorkerLike, input: unknown): Promise<BootstrapState> {
+  const req = (input && typeof input === "object" ? input : {}) as { targetVersion?: unknown };
+  const target =
+    typeof req.targetVersion === "string" && req.targetVersion.trim()
+      ? req.targetVersion.trim()
+      : activeBootstrap.upgradeOffer?.targetVersion ?? "";
+  if (!target) {
+    return activeBootstrap;
+  }
+  const capturedSession = sessionToken;
+  activeBootstrap = {
+    ...activeBootstrap,
+    phase: "installing",
+    version: target,
+    errorCode: null,
+    errorDetail: null,
+    message: `Upgrading to v${target}...`,
+  };
+  syncUi(orca);
+
+  const res = await installCoreArchive(target, {
+    env: runtimeOpts.env ?? process.env,
+    ...runtimeOpts.bootstrap,
+  });
+  if (capturedSession !== sessionToken) return activeBootstrap;
+  if (!res.ok) {
+    activeBootstrap = {
+      ...activeBootstrap,
+      phase: "error",
+      errorCode: res.errorCode,
+      errorDetail: res.errorDetail,
+      message: `Upgrade to v${target} failed (${res.errorCode}).`,
+    };
+    syncUi(orca);
+    return activeBootstrap;
+  }
+  activeBootstrap = makeBootstrapState({
+    phase: "ready",
+    version: res.version,
+    installSource: "managed",
+    message: "Ready",
+    upgradeOffer: null,
+  });
+  activeCliMissing = false;
+  syncUi(orca);
+  return activeBootstrap;
+}
+
 export default function activate(orca: OrcaWorkerLike): void {
   // Zero CLI on activate/idle/focus switch/panel open.
+  sessionToken += 1;
   orca.panels.handle("riglock.getState", () => buildViewState());
   orca.panels.handle("riglock.refresh", (input: unknown) => {
     const details = Boolean(
@@ -595,6 +782,14 @@ export default function activate(orca: OrcaWorkerLike): void {
     handleGenerateReport(input, ctx?.signal),
   );
   orca.panels.handle("riglock.setRecheck", (input: unknown) => handleSetRecheck(orca, input));
+  orca.panels.handle("riglock.retryBootstrap", () => runBootstrapSequence(orca, true));
+  orca.panels.handle("riglock.upgradeCore", (input: unknown) => handleUpgradeCore(orca, input));
+
+  // Fire-and-forget bootstrap + delayed 24h core auto-sync (never blocks activate or getState).
+  if (shouldRunLifecycleBootstrap()) {
+    void runBootstrapSequence(orca, false);
+    scheduleCoreSync(orca);
+  }
 
   orca.commands.register("refresh", async () => {
     const view = await runRefresh(orca, { details: false, fromRecheck: false });
@@ -678,6 +873,13 @@ export default function activate(orca: OrcaWorkerLike): void {
 }
 
 export function deactivate(): void {
+  sessionToken += 1;
+  if (coreSyncTimer) {
+    clearTimeout(coreSyncTimer);
+    coreSyncTimer = null;
+  }
+  bootstrapInFlight = null;
+  activeBootstrap = makeBootstrapState({ phase: "idle" });
   cancelInFlight();
   focusGeneration += 1;
   generation += 1;

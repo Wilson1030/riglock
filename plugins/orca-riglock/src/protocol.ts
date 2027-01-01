@@ -2,6 +2,7 @@ export const SNAPSHOT_SCHEMA = "riglock-snapshot-v1" as const;
 export const RELEASE_VERSION = "0.6.0" as const;
 export const GITHUB_REPO_URL = "https://github.com/Wilson1030/riglock" as const;
 export const INSTALL_RELEASE_URL = `https://github.com/Wilson1030/riglock/releases/tag/v${RELEASE_VERSION}` as const;
+export const PYTHON_DOWNLOAD_URL = "https://www.python.org/downloads/" as const;
 
 export const MAX_REPORT_BRIDGE_BYTES = 1024 * 1024;
 export const MAX_VIOLATIONS = 10;
@@ -53,6 +54,43 @@ export interface RigLockSnapshot {
   readonly ledger?: LedgerDetails;
 }
 
+export type BootstrapErrorCode =
+  | "offline"
+  | "proxy_error"
+  | "tls_error"
+  | "http_error"
+  | "checksum_mismatch"
+  | "archive_invalid"
+  | "health_check_failed"
+  | "io_error";
+
+export type BootstrapPhase =
+  | "idle"
+  | "checking"
+  | "installing"
+  | "ready"
+  | "python_missing"
+  | "error"
+  | "disabled";
+
+export type AutoUpdateMode = "patch" | "all" | "off";
+
+export interface CoreUpgradeOffer {
+  readonly currentVersion: string;
+  readonly targetVersion: string;
+}
+
+export interface BootstrapState {
+  readonly phase: BootstrapPhase;
+  readonly version: string | null;
+  readonly message: string | null;
+  readonly errorCode: BootstrapErrorCode | null;
+  readonly errorDetail: string | null;
+  readonly pythonCommandHint: string | null;
+  readonly installSource: "env" | "managed" | "path" | "none";
+  readonly upgradeOffer: CoreUpgradeOffer | null;
+}
+
 export interface WorkerViewState {
   readonly generation: number;
   readonly workspaceId: string | null;
@@ -68,6 +106,7 @@ export interface WorkerViewState {
   readonly tooltip: string;
   readonly snapshot: RigLockSnapshot | null;
   readonly error: string | null;
+  readonly bootstrap?: BootstrapState;
 }
 
 export interface ReportResult {

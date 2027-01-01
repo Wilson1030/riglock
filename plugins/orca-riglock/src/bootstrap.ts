@@ -1,0 +1,1626 @@
+import { spawn } from "node:child_process";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import http from "node:http";
+import https from "node:https";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import tls from "node:tls";
+import { gunzipSync, inflateRawSync } from "node:zlib";
+import {
+  RELEASE_VERSION,
+  sanitizeText,
+  type AutoUpdateMode,
+  type BootstrapErrorCode,
+  type BootstrapState,
+  type CoreUpgradeOffer,
+} from "./protocol.js";
+
+export const GITHUB_RELEASES_API = "https://api.github.com/repos/Wilson1030/riglock/releases?per_page=20" as const;
+export const GITHUB_RELEASE_DOWNLOAD_BASE = "https://github.com/Wilson1030/riglock/releases/download" as const;
+export const MANAGED_MARKER = ".riglock-managed-install" as const;
+export const MANAGED_MARKER_VALUE = "riglock-installer-v1" as const;
+export const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+export const MAX_ARCHIVE_FILES = 500;
+export const MAX_UNCOMPRESSED_BYTES = 25 * 1024 * 1024;
+export const MAX_TEXT_BYTES = 1024 * 1024;
+const MAX_REDIRECTS = 5;
+const REQUEST_TIMEOUT_MS = 30_000;
+const CHECK_TIMEOUT_MS = 5_000;
+const HEALTH_CHECK_TIMEOUT_MS = 10_000;
+const LOCK_STALE_MS = 10 * 60 * 1000;
+const RETRY_DELAYS_MS = [50, 100, 150, 200, 250] as const;
+
+const ALLOWED_HTTPS_HOSTS = new Set([
+  "api.github.com",
+  "github.com",
+  "objects.githubusercontent.com",
+  "release-assets.githubusercontent.com",
+]);
+
+const TRUTHY_ENV = new Set(["1", "true", "yes", "on"]);
+const SEMVER_CORE_RE = /^(?:v|V)?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
+
+export interface PythonInvocation {
+  readonly command: string;
+  readonly prefixArgs: readonly string[];
+}
+
+export interface TransportResponse {
+  readonly statusCode: number;
+  readonly body: Buffer;
+}
+
+export type HttpFetcher = (url: string, timeoutMs: number, maxBytes: number) => Promise<Buffer>;
+
+export interface HealthCheckerResult {
+  readonly ok: boolean;
+  readonly output: string;
+  readonly error?: string;
+}
+
+export type HealthChecker = (
+  python: PythonInvocation,
+  appDir: string,
+  expectedVersion: string,
+  env: NodeJS.ProcessEnv,
+) => Promise<HealthCheckerResult>;
+
+export interface BootstrapOptions {
+  readonly env?: NodeJS.ProcessEnv;
+  readonly platform?: NodeJS.Platform;
+  readonly riglockHome?: string;
+  readonly fetcher?: HttpFetcher;
+  readonly pythonProbe?: (env: NodeJS.ProcessEnv, platform: NodeJS.Platform) => Promise<PythonInvocation | null>;
+  readonly healthCheck?: HealthChecker;
+  readonly targetVersion?: string;
+  readonly nowMs?: number;
+  readonly autoUpdateMode?: AutoUpdateMode;
+  readonly onProgress?: (state: BootstrapState) => void;
+  readonly force?: boolean;
+}
+
+export interface ReleaseSelection {
+  readonly latestStable: string | null;
+  readonly latestPatch: string | null;
+}
+
+export interface ParsedSemver {
+  readonly major: number;
+  readonly minor: number;
+  readonly patch: number;
+  readonly raw: string;
+}
+
+function isFile(p: string): boolean {
+  try {
+    return statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isDir(p: string): boolean {
+  try {
+    return statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+export function envTruthy(env: NodeJS.ProcessEnv, key: string): boolean {
+  const val = (env[key] ?? "").trim().toLowerCase();
+  return TRUTHY_ENV.has(val);
+}
+
+export function isCiEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+  return (
+    envTruthy(env, "CI") ||
+    envTruthy(env, "GITHUB_ACTIONS") ||
+    Boolean((env.PYTEST_CURRENT_TEST ?? "").trim())
+  );
+}
+
+export function isAutoBootstrapBlocked(env: NodeJS.ProcessEnv = process.env): boolean {
+  return envTruthy(env, "RIGLOCK_NO_AUTO_BOOTSTRAP");
+}
+
+export function isAutoUpdateBlocked(env: NodeJS.ProcessEnv = process.env): boolean {
+  return (
+    envTruthy(env, "RIGLOCK_NO_AUTO_UPDATE") ||
+    envTruthy(env, "RIGLOCK_NO_UPDATE_CHECK") ||
+    isCiEnv(env)
+  );
+}
+
+export function getRigLockHome(env: NodeJS.ProcessEnv = process.env): string {
+  const override = (env.RIGLOCK_HOME ?? "").trim();
+  if (override) {
+    if (override === "~") return homedir();
+    if (override.startsWith("~/") || override.startsWith("~\\")) {
+      return join(homedir(), override.slice(2));
+    }
+    return resolve(override);
+  }
+  return join(homedir(), ".riglock");
+}
+
+export function getManagedAppDir(riglockHome: string): string {
+  return join(riglockHome, "app");
+}
+
+export function isValidRigLockAppDir(dir: string): boolean {
+  if (!dir) return false;
+  return isFile(join(dir, "init.py")) && isFile(join(dir, "riglock", "__init__.py"));
+}
+
+export function isManagedInstall(dir: string): boolean {
+  const markerPath = join(dir, MANAGED_MARKER);
+  if (!isFile(markerPath)) return false;
+  try {
+    return readFileSync(markerPath, "utf8").trim() === MANAGED_MARKER_VALUE;
+  } catch {
+    return false;
+  }
+}
+
+export function readInstalledVersion(appDir: string): string | null {
+  const initPath = join(appDir, "riglock", "__init__.py");
+  if (!isFile(initPath)) return null;
+  try {
+    const content = readFileSync(initPath, "utf8");
+    const m = /__version__\s*=\s*["']([^"']+)["']/.exec(content);
+    const ver = m?.[1]?.trim().replace(/^[vV]/, "");
+    return ver && parseStableSemver(ver) ? ver : null;
+  } catch {
+    return null;
+  }
+}
+
+export function getPythonInstallHint(platform: NodeJS.Platform = process.platform): string {
+  if (platform === "win32") return "winget install Python.Python.3.12";
+  if (platform === "darwin") return "brew install python@3.12";
+  return "sudo apt install python3";
+}
+
+export function parseStableSemver(version: string): ParsedSemver | null {
+  const trimmed = version.trim();
+  const m = SEMVER_CORE_RE.exec(trimmed);
+  if (!m) return null;
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  const patch = Number(m[3]);
+  if (!Number.isSafeInteger(major) || !Number.isSafeInteger(minor) || !Number.isSafeInteger(patch)) {
+    return null;
+  }
+  return { major, minor, patch, raw: `${major}.${minor}.${patch}` };
+}
+
+export function compareSemver(a: ParsedSemver, b: ParsedSemver): number {
+  if (a.major !== b.major) return a.major - b.major;
+  if (a.minor !== b.minor) return a.minor - b.minor;
+  return a.patch - b.patch;
+}
+
+export function isSameMinorPatchBump(current: string, candidate: string): boolean {
+  const c = parseStableSemver(current);
+  const t = parseStableSemver(candidate);
+  if (!c || !t) return false;
+  return c.major === t.major && c.minor === t.minor && t.patch > c.patch;
+}
+
+export function isPinnedBlocking(candidate: string, pinned: unknown): boolean {
+  if (typeof pinned !== "string" || !pinned.trim()) return false;
+  const p = parseStableSemver(pinned);
+  const c = parseStableSemver(candidate);
+  if (!p || !c) return false;
+  return compareSemver(c, p) > 0;
+}
+
+export function selectReleaseVersions(releases: unknown, currentVersion: string): ReleaseSelection {
+  const cur = parseStableSemver(currentVersion);
+  let latestStable: ParsedSemver | null = null;
+  let latestPatch: ParsedSemver | null = null;
+
+  if (Array.isArray(releases)) {
+    for (const item of releases) {
+      if (typeof item !== "object" || item === null || Array.isArray(item)) continue;
+      const rec = item as Record<string, unknown>;
+      if (rec.draft === true || rec.prerelease === true) continue;
+      if (typeof rec.tag_name !== "string") continue;
+      const parsed = parseStableSemver(rec.tag_name);
+      if (!parsed) continue;
+      if (!latestStable || compareSemver(parsed, latestStable) > 0) {
+        latestStable = parsed;
+      }
+      if (
+        cur &&
+        parsed.major === cur.major &&
+        parsed.minor === cur.minor &&
+        parsed.patch > cur.patch &&
+        (!latestPatch || compareSemver(parsed, latestPatch) > 0)
+      ) {
+        latestPatch = parsed;
+      }
+    }
+  }
+
+  return {
+    latestStable: latestStable?.raw ?? null,
+    latestPatch: latestPatch?.raw ?? null,
+  };
+}
+
+let cachedPython: PythonInvocation | null | undefined;
+let cachedPythonEnvKey: string | null = null;
+
+export function clearPythonProbeCache(): void {
+  cachedPython = undefined;
+  cachedPythonEnvKey = null;
+}
+
+function runQuickProcess(
+  command: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+  cwd?: string,
+): Promise<{ exitCode: number | null; stdout: string; stderr: string; error: string | null }> {
+  return new Promise((done) => {
+    let settled = false;
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let outBytes = 0;
+    let errBytes = 0;
+
+    const finish = (exitCode: number | null, error: string | null): void => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      done({
+        exitCode,
+        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+        stderr: Buffer.concat(stderrChunks).toString("utf8"),
+        error,
+      });
+    };
+
+    let child;
+    try {
+      child = spawn(command, [...args], {
+        cwd,
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+        shell: false,
+        windowsHide: true,
+      });
+    } catch (err) {
+      finish(null, err instanceof Error ? err.message : String(err));
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      try { child.kill("SIGKILL"); } catch { /* ignore */ }
+      finish(null, "Timed out");
+    }, timeoutMs);
+    timer.unref();
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (outBytes < 64 * 1024) {
+        const slice = chunk.subarray(0, 64 * 1024 - outBytes);
+        outBytes += slice.length;
+        stdoutChunks.push(slice);
+      }
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (errBytes < 64 * 1024) {
+        const slice = chunk.subarray(0, 64 * 1024 - errBytes);
+        errBytes += slice.length;
+        stderrChunks.push(slice);
+      }
+    });
+    child.on("error", (err) => finish(null, err.message));
+    child.on("close", (code) => finish(code, null));
+  });
+}
+
+export async function probePython(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  useCache = true,
+): Promise<PythonInvocation | null> {
+  const pathVal = Object.entries(env).find(([k]) => k.toUpperCase() === "PATH")?.[1] ?? "";
+  const envKey = `${platform}|${pathVal}`;
+  if (useCache && cachedPython !== undefined && cachedPythonEnvKey === envKey) {
+    return cachedPython;
+  }
+
+  const candidates: readonly PythonInvocation[] =
+    platform === "win32"
+      ? [
+          { command: "python3", prefixArgs: [] },
+          { command: "python", prefixArgs: [] },
+          { command: "py", prefixArgs: ["-3"] },
+        ]
+      : [
+          { command: "python3", prefixArgs: [] },
+          { command: "python", prefixArgs: [] },
+        ];
+
+  for (const candidate of candidates) {
+    const res = await runQuickProcess(
+      candidate.command,
+      [...candidate.prefixArgs, "-B", "-c", "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)"],
+      env,
+      3_000,
+    );
+    if (res.exitCode === 0 && !res.error) {
+      cachedPython = candidate;
+      cachedPythonEnvKey = envKey;
+      return candidate;
+    }
+  }
+  cachedPython = null;
+  cachedPythonEnvKey = envKey;
+  return null;
+}
+
+export function probePythonSync(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): PythonInvocation | null {
+  const pathVal = Object.entries(env).find(([k]) => k.toUpperCase() === "PATH")?.[1] ?? "";
+  const envKey = `${platform}|${pathVal}`;
+  if (cachedPython !== undefined && cachedPythonEnvKey === envKey) {
+    return cachedPython;
+  }
+  return null;
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((r) => {
+    const t = setTimeout(r, ms);
+    t.unref();
+  });
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return code === "EPERM";
+  }
+}
+
+interface LockHandle {
+  readonly path: string;
+  readonly token: string;
+}
+
+function tryAcquireFileLock(lockPath: string): LockHandle | null {
+  mkdirSync(dirname(lockPath), { recursive: true });
+  const token = randomUUID();
+  const payload = JSON.stringify({ pid: process.pid, at: Date.now(), token });
+
+  const tryCreate = (target: string): LockHandle | null => {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        const fd = openSync(target, "wx");
+        try {
+          writeFileSync(fd, payload, "utf8");
+        } finally {
+          closeSync(fd);
+        }
+        return { path: target, token };
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code !== "EEXIST") return null;
+        let content = "";
+        try {
+          content = readFileSync(target, "utf8").trim();
+        } catch {
+          return null;
+        }
+        let parsed: { pid?: unknown; at?: unknown } | null = null;
+        try {
+          const obj = JSON.parse(content) as unknown;
+          if (typeof obj === "object" && obj !== null && !Array.isArray(obj)) {
+            parsed = obj as { pid?: unknown; at?: unknown };
+          }
+        } catch {
+          parsed = null;
+        }
+        if (!parsed) {
+          // Non-JSON lockfile (e.g. Python updater.py persistent "0" file); use companion lockfile
+          // so we never unlink Python's advisory-locked file.
+          return null;
+        }
+        const pid = typeof parsed.pid === "number" ? parsed.pid : -1;
+        const at = typeof parsed.at === "number" ? parsed.at : 0;
+        const stale = !isPidAlive(pid) || Date.now() - at > LOCK_STALE_MS;
+        if (!stale) return null;
+        try {
+          unlinkSync(target);
+        } catch {
+          return null;
+        }
+      }
+    }
+    return null;
+  };
+
+  const primary = tryCreate(lockPath);
+  if (primary) return primary;
+
+  // Check whether primary lockPath is Python's persistent marker file ("0" or empty)
+  try {
+    const content = readFileSync(lockPath, "utf8").trim();
+    const isJson = content.startsWith("{");
+    if (!isJson) {
+      return tryCreate(`${lockPath}.node`);
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function releaseFileLock(handle: LockHandle): void {
+  try {
+    const raw = readFileSync(handle.path, "utf8");
+    const parsed = JSON.parse(raw) as { token?: unknown };
+    if (parsed.token === handle.token) {
+      unlinkSync(handle.path);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export class BootstrapError extends Error {
+  readonly code: BootstrapErrorCode;
+  constructor(code: BootstrapErrorCode, message: string) {
+    super(message);
+    this.name = "BootstrapError";
+    this.code = code;
+  }
+}
+
+export function classifyNetworkError(err: unknown, usingProxy: boolean): BootstrapErrorCode {
+  if (err instanceof BootstrapError) return err.code;
+  const msg = err instanceof Error ? err.message : String(err);
+  const code = String((err as { code?: unknown } | null)?.code ?? "");
+  const combined = `${code} ${msg}`;
+  if (
+    /UNABLE_TO_VERIFY_LEAF_SIGNATURE|SELF_SIGNED_CERT_IN_CHAIN|DEPTH_ZERO_SELF_SIGNED_CERT|CERT_|ERR_TLS_|certificate/i.test(
+      combined,
+    )
+  ) {
+    return "tls_error";
+  }
+  if (usingProxy && /proxy|407|ECONNREFUSED|ECONNRESET|socket hang up|tunnel/i.test(combined)) {
+    return "proxy_error";
+  }
+  if (/ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ECONNREFUSED|ETIMEDOUT|timeout/i.test(combined)) {
+    return "offline";
+  }
+  return "http_error";
+}
+
+function shouldBypassProxy(hostname: string, noProxyRaw: string): boolean {
+  if (!noProxyRaw.trim()) return false;
+  const host = hostname.toLowerCase();
+  for (const rawEntry of noProxyRaw.split(",")) {
+    const entry = rawEntry.trim().toLowerCase();
+    if (!entry) continue;
+    if (entry === "*") return true;
+    const clean = entry.replace(/^\./, "").split(":")[0] ?? "";
+    if (!clean) continue;
+    if (host === clean || host.endsWith(`.${clean}`)) return true;
+  }
+  return false;
+}
+
+function pickProxyUrl(target: URL, env: NodeJS.ProcessEnv): URL | null {
+  const noProxy = env.NO_PROXY ?? env.no_proxy ?? "";
+  if (shouldBypassProxy(target.hostname, noProxy)) return null;
+  const raw = env.HTTPS_PROXY ?? env.https_proxy ?? env.HTTP_PROXY ?? env.http_proxy ?? "";
+  if (!raw.trim()) return null;
+  try {
+    const parsed = new URL(raw.trim());
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function requestViaHttps(
+  url: URL,
+  timeoutMs: number,
+  maxBytes: number,
+  env: NodeJS.ProcessEnv,
+): Promise<{ statusCode: number; location?: string; body: Buffer }> {
+  const proxy = pickProxyUrl(url, env);
+  const targetPort = url.port ? Number(url.port) : 443;
+  const headers: Record<string, string> = {
+    "User-Agent": `orca-riglock/${RELEASE_VERSION}`,
+    Accept: url.hostname === "api.github.com" ? "application/vnd.github+json" : "*/*",
+  };
+
+  const doRequest = (createConnection?: () => ReturnType<typeof tls.connect>): Promise<{ statusCode: number; location?: string; body: Buffer }> =>
+    new Promise((resolvePromise, rejectPromise) => {
+      const req = https.request(
+        {
+          protocol: "https:",
+          hostname: url.hostname,
+          port: targetPort,
+          path: `${url.pathname}${url.search}`,
+          method: "GET",
+          headers,
+          timeout: timeoutMs,
+          ...(createConnection ? { createConnection } : {}),
+        },
+        (res) => {
+          const statusCode = res.statusCode ?? 0;
+          const location = typeof res.headers.location === "string" ? res.headers.location : undefined;
+          if (statusCode >= 300 && statusCode < 400 && location) {
+            res.resume();
+            resolvePromise({ statusCode, location, body: Buffer.alloc(0) });
+            return;
+          }
+          const chunks: Buffer[] = [];
+          let total = 0;
+          res.on("data", (chunk: Buffer) => {
+            total += chunk.length;
+            if (total > maxBytes) {
+              req.destroy(new BootstrapError("archive_invalid", `Response exceeded ${maxBytes} bytes limit.`));
+              return;
+            }
+            chunks.push(chunk);
+          });
+          res.on("end", () => {
+            resolvePromise({ statusCode, location, body: Buffer.concat(chunks) });
+          });
+          res.on("error", (err) => rejectPromise(err));
+        },
+      );
+      req.on("timeout", () => {
+        req.destroy(new Error(`Request timed out after ${timeoutMs}ms`));
+      });
+      req.on("error", (err) => rejectPromise(err));
+      req.end();
+    });
+
+  if (!proxy) {
+    return doRequest().catch((err) => {
+      throw new BootstrapError(classifyNetworkError(err, false), err instanceof Error ? err.message : String(err));
+    });
+  }
+
+  return new Promise<{ statusCode: number; location?: string; body: Buffer }>((resolvePromise, rejectPromise) => {
+    const proxyPort = proxy.port ? Number(proxy.port) : proxy.protocol === "https:" ? 443 : 80;
+    const proxyHeaders: Record<string, string> = {
+      Host: `${url.hostname}:${targetPort}`,
+    };
+    if (proxy.username || proxy.password) {
+      const auth = Buffer.from(
+        `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`,
+      ).toString("base64");
+      proxyHeaders["Proxy-Authorization"] = `Basic ${auth}`;
+    }
+    const transport = proxy.protocol === "https:" ? https : http;
+    const connectReq = transport.request({
+      hostname: proxy.hostname,
+      port: proxyPort,
+      method: "CONNECT",
+      path: `${url.hostname}:${targetPort}`,
+      headers: proxyHeaders,
+      timeout: timeoutMs,
+    });
+    connectReq.on("connect", (res, socket) => {
+      if ((res.statusCode ?? 0) !== 200) {
+        socket.destroy();
+        rejectPromise(
+          new BootstrapError("proxy_error", `Proxy CONNECT failed with HTTP ${String(res.statusCode ?? 0)}.`),
+        );
+        return;
+      }
+      const tlsSocket = tls.connect({ socket, servername: url.hostname });
+      tlsSocket.on("error", (err) => {
+        rejectPromise(new BootstrapError(classifyNetworkError(err, true), err.message));
+      });
+      void doRequest(() => tlsSocket)
+        .then(resolvePromise)
+        .catch((err) => {
+          rejectPromise(new BootstrapError(classifyNetworkError(err, true), err instanceof Error ? err.message : String(err)));
+        });
+    });
+    connectReq.on("timeout", () => {
+      connectReq.destroy(new Error("Proxy connection timed out"));
+    });
+    connectReq.on("error", (err) => {
+      rejectPromise(new BootstrapError(classifyNetworkError(err, true), err.message));
+    });
+    connectReq.end();
+  });
+}
+
+export function createDefaultFetcher(env: NodeJS.ProcessEnv = process.env): HttpFetcher {
+  return async (urlString: string, timeoutMs: number, maxBytes: number): Promise<Buffer> => {
+    let current = new URL(urlString);
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+      if (current.protocol !== "https:") {
+        throw new BootstrapError("http_error", `Refusing non-HTTPS URL: ${current.protocol}`);
+      }
+      if (!ALLOWED_HTTPS_HOSTS.has(current.hostname.toLowerCase())) {
+        throw new BootstrapError("http_error", `Refusing unexpected host: ${current.hostname}`);
+      }
+      const res = await requestViaHttps(current, timeoutMs, maxBytes, env);
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.location) {
+        if (hop === MAX_REDIRECTS) {
+          throw new BootstrapError("http_error", "Too many redirects.");
+        }
+        current = new URL(res.location, current);
+        continue;
+      }
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        throw new BootstrapError("http_error", `HTTP ${res.statusCode} fetching ${current.hostname}`);
+      }
+      return res.body;
+    }
+    throw new BootstrapError("http_error", "Exceeded redirect limit.");
+  };
+}
+
+export function parseSha256Sums(sumsText: string, archiveName: string): string | null {
+  for (const rawLine of sumsText.split(/\r?\n/)) {
+    const parts = rawLine.trim().split(/\s+/);
+    if (parts.length >= 2 && (parts[1] ?? "").replace(/^\*/, "") === archiveName) {
+      const digest = (parts[0] ?? "").trim().toLowerCase();
+      if (/^[0-9a-f]{64}$/.test(digest)) {
+        return digest;
+      }
+    }
+  }
+  return null;
+}
+
+export function verifySha256ConstantTime(data: Buffer, expectedHex: string): boolean {
+  const normExpected = expectedHex.trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(normExpected)) return false;
+  const actualBuf = createHash("sha256").update(data).digest();
+  const expectedBuf = Buffer.from(normExpected, "hex");
+  if (actualBuf.length !== expectedBuf.length) return false;
+  return timingSafeEqual(actualBuf, expectedBuf);
+}
+
+export function validateArchiveEntryPath(rawName: string): string | null {
+  if (!rawName) return null;
+  if (rawName.includes("\0")) return null;
+  if (rawName.startsWith("/") || rawName.startsWith("\\") || rawName.includes(":")) {
+    return null;
+  }
+  const normalized = rawName.replace(/\\/g, "/");
+  const parts = normalized.split("/");
+  const clean: string[] = [];
+  for (const part of parts) {
+    if (!part || part === ".") continue;
+    if (part === "..") return null;
+    clean.push(part);
+  }
+  return clean.length > 0 ? clean.join("/") : "";
+}
+
+function assertInsideDir(destRoot: string, relPosix: string): string {
+  const target = resolve(destRoot, ...relPosix.split("/"));
+  const rel = relative(destRoot, target);
+  if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new BootstrapError("archive_invalid", `Archive entry escapes destination: ${relPosix}`);
+  }
+  return target;
+}
+
+function extractZipSafe(archiveBytes: Buffer, destDir: string): void {
+  const absDest = resolve(destDir);
+  mkdirSync(absDest, { recursive: true });
+
+  // Locate End of Central Directory (EOCD)
+  const minEocdSize = 22;
+  if (archiveBytes.length < minEocdSize) {
+    throw new BootstrapError("archive_invalid", "ZIP archive is truncated.");
+  }
+  const maxSearch = Math.min(archiveBytes.length, 65535 + minEocdSize);
+  let eocdOffset = -1;
+  for (let i = archiveBytes.length - minEocdSize; i >= archiveBytes.length - maxSearch; i -= 1) {
+    if (archiveBytes.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset < 0) {
+    throw new BootstrapError("archive_invalid", "ZIP end-of-central-directory record not found.");
+  }
+
+  const totalEntries = archiveBytes.readUInt16LE(eocdOffset + 10);
+  const cdSize = archiveBytes.readUInt32LE(eocdOffset + 12);
+  const cdOffset = archiveBytes.readUInt32LE(eocdOffset + 16);
+  if (totalEntries > MAX_ARCHIVE_FILES) {
+    throw new BootstrapError("archive_invalid", `ZIP archive exceeds ${MAX_ARCHIVE_FILES} file limit.`);
+  }
+  if (cdOffset + cdSize > archiveBytes.length) {
+    throw new BootstrapError("archive_invalid", "ZIP central directory exceeds archive bounds.");
+  }
+
+  let cursor = cdOffset;
+  let fileCount = 0;
+  let totalBytes = 0;
+
+  for (let i = 0; i < totalEntries; i += 1) {
+    if (cursor + 46 > archiveBytes.length || archiveBytes.readUInt32LE(cursor) !== 0x02014b50) {
+      throw new BootstrapError("archive_invalid", "Invalid ZIP central directory entry.");
+    }
+    const versionMadeBy = archiveBytes.readUInt16LE(cursor + 4);
+    const flags = archiveBytes.readUInt16LE(cursor + 8);
+    const method = archiveBytes.readUInt16LE(cursor + 10);
+    const compSize = archiveBytes.readUInt32LE(cursor + 20);
+    const uncompSize = archiveBytes.readUInt32LE(cursor + 24);
+    const nameLen = archiveBytes.readUInt16LE(cursor + 28);
+    const extraLen = archiveBytes.readUInt16LE(cursor + 30);
+    const commentLen = archiveBytes.readUInt16LE(cursor + 32);
+    const externalAttr = archiveBytes.readUInt32LE(cursor + 38);
+    const localOffset = archiveBytes.readUInt32LE(cursor + 42);
+    const nameStart = cursor + 46;
+    const nameEnd = nameStart + nameLen;
+    if (nameEnd > archiveBytes.length) {
+      throw new BootstrapError("archive_invalid", "ZIP entry filename exceeds archive bounds.");
+    }
+    const rawName = archiveBytes.subarray(nameStart, nameEnd).toString("utf8");
+    cursor = nameEnd + extraLen + commentLen;
+
+    if ((flags & 0x1) !== 0) {
+      throw new BootstrapError("archive_invalid", `Encrypted ZIP entry refused: ${rawName}`);
+    }
+
+    // Reject symlinks/special files encoded via Unix mode
+    const osMade = versionMadeBy >>> 8;
+    if (osMade === 3) {
+      const fileType = (externalAttr >>> 16) & 0o170000;
+      if (fileType !== 0 && fileType !== 0o100000 && fileType !== 0o040000) {
+        throw new BootstrapError("archive_invalid", `Refusing special/symlink ZIP entry: ${rawName}`);
+      }
+    }
+
+    const validated = validateArchiveEntryPath(rawName);
+    if (validated === null) {
+      throw new BootstrapError("archive_invalid", `Unsafe ZIP entry path: ${rawName}`);
+    }
+    if (!validated) continue;
+
+    const isDirectory = rawName.endsWith("/") || rawName.endsWith("\\");
+    const targetPath = assertInsideDir(absDest, validated);
+    if (isDirectory) {
+      mkdirSync(targetPath, { recursive: true });
+      continue;
+    }
+
+    fileCount += 1;
+    if (fileCount > MAX_ARCHIVE_FILES) {
+      throw new BootstrapError("archive_invalid", `Archive exceeds ${MAX_ARCHIVE_FILES} file limit.`);
+    }
+    if (uncompSize > MAX_UNCOMPRESSED_BYTES || totalBytes + uncompSize > MAX_UNCOMPRESSED_BYTES) {
+      throw new BootstrapError("archive_invalid", "Archive exceeds 25 MiB uncompressed size limit.");
+    }
+
+    if (localOffset + 30 > archiveBytes.length || archiveBytes.readUInt32LE(localOffset) !== 0x04034b50) {
+      throw new BootstrapError("archive_invalid", `Invalid ZIP local file header for: ${rawName}`);
+    }
+    const localNameLen = archiveBytes.readUInt16LE(localOffset + 26);
+    const localExtraLen = archiveBytes.readUInt16LE(localOffset + 28);
+    const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+    const dataEnd = dataStart + compSize;
+    if (dataEnd > archiveBytes.length) {
+      throw new BootstrapError("archive_invalid", `ZIP entry data truncated: ${rawName}`);
+    }
+    const compData = archiveBytes.subarray(dataStart, dataEnd);
+
+    let outData: Buffer;
+    if (method === 0) {
+      outData = compData;
+    } else if (method === 8) {
+      const remaining = MAX_UNCOMPRESSED_BYTES - totalBytes;
+      try {
+        outData = inflateRawSync(compData, { maxOutputLength: remaining });
+      } catch (err) {
+        throw new BootstrapError(
+          "archive_invalid",
+          `ZIP decompression failed for ${rawName}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    } else {
+      throw new BootstrapError("archive_invalid", `Unsupported ZIP compression method ${method} for: ${rawName}`);
+    }
+
+    if (outData.length !== uncompSize) {
+      throw new BootstrapError("archive_invalid", `ZIP entry size mismatch for: ${rawName}`);
+    }
+    totalBytes += outData.length;
+    if (totalBytes > MAX_UNCOMPRESSED_BYTES) {
+      throw new BootstrapError("archive_invalid", "Archive exceeds 25 MiB uncompressed size limit.");
+    }
+    mkdirSync(dirname(targetPath), { recursive: true });
+    writeFileSync(targetPath, outData);
+  }
+}
+
+function readTarString(buf: Buffer, start: number, len: number): string {
+  const slice = buf.subarray(start, start + len);
+  const zeroIdx = slice.indexOf(0);
+  return (zeroIdx >= 0 ? slice.subarray(0, zeroIdx) : slice).toString("utf8");
+}
+
+function readTarOctal(buf: Buffer, start: number, len: number): number {
+  const raw = readTarString(buf, start, len).trim();
+  if (!raw) return 0;
+  if (!/^[0-7]+$/.test(raw)) {
+    throw new BootstrapError("archive_invalid", `Invalid TAR octal field: ${raw}`);
+  }
+  return parseInt(raw, 8);
+}
+
+function extractTarGzSafe(archiveBytes: Buffer, destDir: string): void {
+  const absDest = resolve(destDir);
+  mkdirSync(absDest, { recursive: true });
+
+  let tarBytes: Buffer;
+  try {
+    tarBytes = gunzipSync(archiveBytes, { maxOutputLength: MAX_UNCOMPRESSED_BYTES });
+  } catch (err) {
+    throw new BootstrapError(
+      "archive_invalid",
+      `Failed to decompress tar.gz archive: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  let offset = 0;
+  let fileCount = 0;
+  let totalBytes = 0;
+  let gnuLongName: string | null = null;
+
+  while (offset + 512 <= tarBytes.length) {
+    const header = tarBytes.subarray(offset, offset + 512);
+    offset += 512;
+    if (header.every((b) => b === 0)) {
+      break;
+    }
+
+    const baseName = readTarString(header, 0, 100);
+    const size = readTarOctal(header, 124, 12);
+    const typeFlag = String.fromCharCode(header[156] ?? 0);
+    const magic = readTarString(header, 257, 6);
+    const prefix = magic.startsWith("ustar") ? readTarString(header, 345, 155) : "";
+    const paddedSize = Math.ceil(size / 512) * 512;
+    if (offset + paddedSize > tarBytes.length) {
+      throw new BootstrapError("archive_invalid", "TAR entry data exceeds archive bounds.");
+    }
+    const content = tarBytes.subarray(offset, offset + size);
+    offset += paddedSize;
+
+    if (typeFlag === "L") {
+      gnuLongName = content.toString("utf8").replace(/\0+$/, "");
+      continue;
+    }
+    if (typeFlag === "x" || typeFlag === "g") {
+      // PAX metadata header: skip cleanly
+      continue;
+    }
+
+    const rawName = gnuLongName ?? (prefix ? `${prefix}/${baseName}` : baseName);
+    gnuLongName = null;
+
+    if (typeFlag === "1" || typeFlag === "2") {
+      throw new BootstrapError("archive_invalid", `Refusing symlink/hardlink in TAR archive: ${rawName}`);
+    }
+    if (typeFlag !== "0" && typeFlag !== "\0" && typeFlag !== "5") {
+      throw new BootstrapError("archive_invalid", `Refusing special TAR entry type '${typeFlag}': ${rawName}`);
+    }
+
+    const validated = validateArchiveEntryPath(rawName);
+    if (validated === null) {
+      throw new BootstrapError("archive_invalid", `Unsafe TAR entry path: ${rawName}`);
+    }
+    if (!validated) continue;
+
+    const targetPath = assertInsideDir(absDest, validated);
+    if (typeFlag === "5") {
+      mkdirSync(targetPath, { recursive: true });
+      continue;
+    }
+
+    fileCount += 1;
+    if (fileCount > MAX_ARCHIVE_FILES) {
+      throw new BootstrapError("archive_invalid", `Archive exceeds ${MAX_ARCHIVE_FILES} file limit.`);
+    }
+    totalBytes += size;
+    if (totalBytes > MAX_UNCOMPRESSED_BYTES) {
+      throw new BootstrapError("archive_invalid", "Archive exceeds 25 MiB uncompressed size limit.");
+    }
+    mkdirSync(dirname(targetPath), { recursive: true });
+    writeFileSync(targetPath, content);
+  }
+}
+
+export function extractArchiveSafe(archiveBytes: Buffer, archiveName: string, destDir: string): string {
+  if (archiveName.endsWith(".zip")) {
+    extractZipSafe(archiveBytes, destDir);
+  } else if (archiveName.endsWith(".tar.gz")) {
+    extractTarGzSafe(archiveBytes, destDir);
+  } else {
+    throw new BootstrapError("archive_invalid", `Unsupported archive format: ${archiveName}`);
+  }
+  const entries = readdirSync(destDir);
+  const dirs = entries.filter((name) => isDir(join(destDir, name)));
+  if (dirs.length === 1 && entries.length === 1) {
+    const candidate = join(destDir, dirs[0]!);
+    if (isValidRigLockAppDir(candidate)) {
+      return candidate;
+    }
+  }
+  return destDir;
+}
+
+async function renameWithRetry(src: string, dst: string): Promise<void> {
+  for (let i = 0; i < RETRY_DELAYS_MS.length; i += 1) {
+    try {
+      renameSync(src, dst);
+      return;
+    } catch (err) {
+      const code = String((err as NodeJS.ErrnoException)?.code ?? "");
+      const retryable = code === "EPERM" || code === "EBUSY" || code === "EACCES";
+      if (!retryable || i + 1 >= RETRY_DELAYS_MS.length) {
+        throw err;
+      }
+      await sleepMs(RETRY_DELAYS_MS[i]!);
+    }
+  }
+}
+
+async function defaultHealthCheck(
+  python: PythonInvocation,
+  appDir: string,
+  expectedVersion: string,
+  env: NodeJS.ProcessEnv,
+): Promise<HealthCheckerResult> {
+  const initPy = join(appDir, "init.py");
+  const res = await runQuickProcess(
+    python.command,
+    [...python.prefixArgs, "-B", initPy, "--version"],
+    {
+      ...env,
+      PYTHONUTF8: "1",
+      PYTHONIOENCODING: "utf-8",
+      PYTHONDONTWRITEBYTECODE: "1",
+      RIGLOCK_NO_UPDATE_CHECK: "1",
+      RIGLOCK_NO_AUTO_UPDATE: "1",
+    },
+    HEALTH_CHECK_TIMEOUT_MS,
+    appDir,
+  );
+  const combined = `${res.stdout}\n${res.stderr}`.trim();
+  if (res.error || res.exitCode !== 0) {
+    return {
+      ok: false,
+      output: combined,
+      error: res.error ?? `Exit code ${String(res.exitCode)}: ${sanitizeText(combined, 200)}`,
+    };
+  }
+  if (!combined.includes(expectedVersion)) {
+    return {
+      ok: false,
+      output: combined,
+      error: `Version mismatch: expected ${expectedVersion}, got '${sanitizeText(combined, 120)}'`,
+    };
+  }
+  return { ok: true, output: combined };
+}
+
+function readJsonSafe(path: string): Record<string, unknown> {
+  if (!isFile(path)) return {};
+  try {
+    const raw = JSON.parse(readFileSync(path, "utf8")) as unknown;
+    return typeof raw === "object" && raw !== null && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+async function writeJsonAtomic(path: string, data: Record<string, unknown>): Promise<void> {
+  mkdirSync(dirname(path), { recursive: true });
+  const tmpPath = `${path}.${randomUUID()}.tmp`;
+  writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+  try {
+    await renameWithRetry(tmpPath, path);
+  } catch (err) {
+    rmSync(tmpPath, { force: true });
+    throw err;
+  }
+}
+
+export async function installCoreArchive(
+  targetVersion: string,
+  options: BootstrapOptions = {},
+): Promise<{ ok: true; version: string; appDir: string; sha256: string } | { ok: false; errorCode: BootstrapErrorCode; errorDetail: string }> {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const riglockHome = options.riglockHome ?? getRigLockHome(env);
+  const appDir = getManagedAppDir(riglockHome);
+  const backupDir = join(riglockHome, "app.prev");
+  const tempBackupDir = join(riglockHome, ".app.prev.tmp");
+  const parsed = parseStableSemver(targetVersion);
+  if (!parsed) {
+    return { ok: false, errorCode: "archive_invalid", errorDetail: `Invalid target version: ${targetVersion}` };
+  }
+  const ver = parsed.raw;
+  const tag = `v${ver}`;
+  const ext = platform === "win32" ? "zip" : "tar.gz";
+  const archiveName = `riglock-${tag}.${ext}`;
+  const archiveUrl = `${GITHUB_RELEASE_DOWNLOAD_BASE}/${tag}/${archiveName}`;
+  const sumsUrl = `${GITHUB_RELEASE_DOWNLOAD_BASE}/${tag}/SHA256SUMS.txt`;
+  const fetcher = options.fetcher ?? createDefaultFetcher(env);
+  const pythonProbeFn = options.pythonProbe ?? ((e, p) => probePython(e, p, true));
+  const healthCheckFn = options.healthCheck ?? defaultHealthCheck;
+
+  const python = await pythonProbeFn(env, platform);
+  if (!python) {
+    return { ok: false, errorCode: "health_check_failed", errorDetail: "Python 3.10+ is required." };
+  }
+
+  const lock = tryAcquireFileLock(join(riglockHome, "updater.lock"));
+  if (!lock) {
+    return { ok: false, errorCode: "io_error", errorDetail: "Another RigLock update is already in progress." };
+  }
+
+  const stageRoot = join(riglockHome, `.stage-${randomUUID()}`);
+  const hadExistingApp = existsSync(appDir);
+  if (hadExistingApp && !isManagedInstall(appDir) && isValidRigLockAppDir(appDir)) {
+    releaseFileLock(lock);
+    return {
+      ok: false,
+      errorCode: "io_error",
+      errorDetail: "Refusing to overwrite an unmanaged ~/.riglock/app directory.",
+    };
+  }
+
+  const previousVersion = hadExistingApp ? readInstalledVersion(appDir) : null;
+
+  try {
+    mkdirSync(stageRoot, { recursive: true });
+    let archiveBytes: Buffer;
+    let sumsBytes: Buffer;
+    try {
+      archiveBytes = await fetcher(archiveUrl, REQUEST_TIMEOUT_MS, MAX_UNCOMPRESSED_BYTES);
+      sumsBytes = await fetcher(sumsUrl, REQUEST_TIMEOUT_MS, MAX_TEXT_BYTES);
+    } catch (err) {
+      return {
+        ok: false,
+        errorCode: classifyNetworkError(err, Boolean(pickProxyUrl(new URL(archiveUrl), env))),
+        errorDetail: sanitizeText(err instanceof Error ? err.message : String(err), 300),
+      };
+    }
+
+    const expectedSha = parseSha256Sums(sumsBytes.toString("utf8"), archiveName);
+    if (!expectedSha) {
+      return {
+        ok: false,
+        errorCode: "checksum_mismatch",
+        errorDetail: `SHA256SUMS.txt missing valid SHA-256 entry for ${archiveName}.`,
+      };
+    }
+    if (!verifySha256ConstantTime(archiveBytes, expectedSha)) {
+      return {
+        ok: false,
+        errorCode: "checksum_mismatch",
+        errorDetail: `SHA-256 verification failed for ${archiveName}.`,
+      };
+    }
+
+    let payloadDir: string;
+    try {
+      payloadDir = extractArchiveSafe(archiveBytes, archiveName, join(stageRoot, "extract"));
+    } catch (err) {
+      return {
+        ok: false,
+        errorCode: "archive_invalid",
+        errorDetail: sanitizeText(err instanceof Error ? err.message : String(err), 300),
+      };
+    }
+
+    if (!isValidRigLockAppDir(payloadDir)) {
+      return {
+        ok: false,
+        errorCode: "archive_invalid",
+        errorDetail: "Verified archive is missing init.py or riglock/__init__.py.",
+      };
+    }
+
+    writeFileSync(join(payloadDir, MANAGED_MARKER), MANAGED_MARKER_VALUE, "utf8");
+
+    // Atomic swap with Windows AV retry backoff + rollback on failure
+    if (existsSync(tempBackupDir)) {
+      rmSync(tempBackupDir, { recursive: true, force: true });
+    }
+    let movedOldToTemp = false;
+    try {
+      if (hadExistingApp) {
+        await renameWithRetry(appDir, tempBackupDir);
+        movedOldToTemp = true;
+      }
+      await renameWithRetry(payloadDir, appDir);
+    } catch (err) {
+      try {
+        if (existsSync(appDir) && movedOldToTemp) {
+          rmSync(appDir, { recursive: true, force: true });
+        }
+        if (movedOldToTemp && existsSync(tempBackupDir)) {
+          await renameWithRetry(tempBackupDir, appDir);
+        }
+      } catch {
+        // leave best effort recovery state
+      }
+      return {
+        ok: false,
+        errorCode: "io_error",
+        errorDetail: `Atomic directory swap failed: ${sanitizeText(err instanceof Error ? err.message : String(err), 240)}`,
+      };
+    }
+
+    // Rotate .app.prev.tmp -> app.prev so rollback is available
+    if (movedOldToTemp && existsSync(tempBackupDir)) {
+      try {
+        if (existsSync(backupDir)) {
+          rmSync(backupDir, { recursive: true, force: true });
+        }
+        await renameWithRetry(tempBackupDir, backupDir);
+      } catch {
+        // keep tempBackupDir intact as fallback
+      }
+    }
+
+    // Post-install health check; rollback to app.prev on failure
+    const health = await healthCheckFn(python, appDir, ver, env);
+    if (!health.ok) {
+      const rollbackSrc = existsSync(backupDir) ? backupDir : existsSync(tempBackupDir) ? tempBackupDir : null;
+      try {
+        rmSync(appDir, { recursive: true, force: true });
+        if (movedOldToTemp && rollbackSrc) {
+          await renameWithRetry(rollbackSrc, appDir);
+        }
+      } catch {
+        // best effort rollback
+      }
+      return {
+        ok: false,
+        errorCode: "health_check_failed",
+        errorDetail: `Post-install health check failed (rolled back): ${sanitizeText(health.error ?? health.output, 240)}`,
+      };
+    }
+
+    // Persist shared updater journal
+    const journalPath = join(riglockHome, "updater_journal.json");
+    const journal = readJsonSafe(journalPath);
+    const nowSec = (options.nowMs ?? Date.now()) / 1000;
+    journal.previous_version = previousVersion ?? ver;
+    journal.installed_version = ver;
+    journal.last_auto_update_at = nowSec;
+    journal.rollback_available = isDir(backupDir);
+    journal.rollback_dir = backupDir;
+    journal.last_result = "upgraded";
+    journal.failed_notice = null;
+    try {
+      await writeJsonAtomic(journalPath, journal);
+    } catch {
+      // non-fatal journal write
+    }
+
+    return { ok: true, version: ver, appDir, sha256: expectedSha };
+  } finally {
+    rmSync(stageRoot, { recursive: true, force: true });
+    releaseFileLock(lock);
+  }
+}
+
+export async function fetchRemoteReleaseSelection(
+  currentVersion: string,
+  options: { env?: NodeJS.ProcessEnv; fetcher?: HttpFetcher } = {},
+): Promise<ReleaseSelection | null> {
+  const env = options.env ?? process.env;
+  const fetcher = options.fetcher ?? createDefaultFetcher(env);
+  try {
+    const body = await fetcher(GITHUB_RELEASES_API, CHECK_TIMEOUT_MS, MAX_TEXT_BYTES);
+    const parsed = JSON.parse(body.toString("utf8")) as unknown;
+    return selectReleaseVersions(parsed, currentVersion);
+  } catch {
+    return null;
+  }
+}
+
+export function hasRigLockOnPath(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): boolean {
+  const pathVal = Object.entries(env).find(([k]) => k.toUpperCase() === "PATH")?.[1] ?? "";
+  const sepChar = platform === "win32" ? ";" : ":";
+  const dirs = pathVal
+    .split(sepChar)
+    .map((d) => d.trim().replace(/^"(.*)"$/, "$1"))
+    .filter((d) => d.length > 0 && isAbsolute(d));
+  for (const dir of dirs) {
+    if (platform === "win32") {
+      if (isFile(join(dir, "riglock.exe")) || isFile(join(dir, "riglock.cmd"))) return true;
+    } else if (isFile(join(dir, "riglock"))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function makeBootstrapState(partial: Partial<BootstrapState> & Pick<BootstrapState, "phase">): BootstrapState {
+  return {
+    version: null,
+    message: null,
+    errorCode: null,
+    errorDetail: null,
+    pythonCommandHint: null,
+    installSource: "none",
+    upgradeOffer: null,
+    ...partial,
+  };
+}
+
+export async function ensureRigLockReady(options: BootstrapOptions = {}): Promise<BootstrapState> {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const riglockHome = options.riglockHome ?? getRigLockHome(env);
+  const managedDir = getManagedAppDir(riglockHome);
+  const notify = (s: BootstrapState): BootstrapState => {
+    options.onProgress?.(s);
+    return s;
+  };
+
+  // Priority 1: RIGLOCK_APP_DIR env override
+  const envAppDir = (env.RIGLOCK_APP_DIR ?? "").trim();
+  if (envAppDir && isValidRigLockAppDir(envAppDir)) {
+    const py = await (options.pythonProbe ?? ((e, p) => probePython(e, p, true)))(env, platform);
+    if (!py) {
+      return notify(
+        makeBootstrapState({
+          phase: "python_missing",
+          installSource: "env",
+          pythonCommandHint: getPythonInstallHint(platform),
+          message: "Python 3.10+ is required to run RigLock.",
+        }),
+      );
+    }
+    return notify(
+      makeBootstrapState({
+        phase: "ready",
+        installSource: "env",
+        version: readInstalledVersion(envAppDir),
+        message: "Ready (RIGLOCK_APP_DIR)",
+      }),
+    );
+  }
+
+  // Priority 2: Managed ~/.riglock/app (fast-path!)
+  if (isValidRigLockAppDir(managedDir)) {
+    const py = await (options.pythonProbe ?? ((e, p) => probePython(e, p, true)))(env, platform);
+    if (!py) {
+      return notify(
+        makeBootstrapState({
+          phase: "python_missing",
+          installSource: "managed",
+          pythonCommandHint: getPythonInstallHint(platform),
+          message: "Python 3.10+ is required to run RigLock.",
+        }),
+      );
+    }
+    return notify(
+      makeBootstrapState({
+        phase: "ready",
+        installSource: "managed",
+        version: readInstalledVersion(managedDir),
+        message: "Ready",
+      }),
+    );
+  }
+
+  // Priority 3: Existing riglock on PATH (never overwrite external install)
+  if (hasRigLockOnPath(env, platform)) {
+    return notify(
+      makeBootstrapState({
+        phase: "ready",
+        installSource: "path",
+        message: "Ready (PATH)",
+      }),
+    );
+  }
+
+  // Priority 4: Auto-bootstrap (unless opted out)
+  if (!options.force && isAutoBootstrapBlocked(env)) {
+    return notify(
+      makeBootstrapState({
+        phase: "disabled",
+        installSource: "none",
+        message: "Auto-bootstrap disabled by RIGLOCK_NO_AUTO_BOOTSTRAP=1.",
+      }),
+    );
+  }
+
+  const py = await (options.pythonProbe ?? ((e, p) => probePython(e, p, !options.force)))(env, platform);
+  if (!py) {
+    return notify(
+      makeBootstrapState({
+        phase: "python_missing",
+        installSource: "none",
+        pythonCommandHint: getPythonInstallHint(platform),
+        message: "Python 3.10+ is required to run RigLock.",
+      }),
+    );
+  }
+
+  let targetVersion = options.targetVersion ?? null;
+  if (!targetVersion) {
+    const selection = await fetchRemoteReleaseSelection("0.0.0", { env, fetcher: options.fetcher });
+    targetVersion = selection?.latestStable ?? RELEASE_VERSION;
+  }
+
+  notify(
+    makeBootstrapState({
+      phase: "installing",
+      version: targetVersion,
+      installSource: "none",
+      message: `Installing v${targetVersion}...`,
+    }),
+  );
+
+  const result = await installCoreArchive(targetVersion, {
+    ...options,
+    env,
+    platform,
+    riglockHome,
+    pythonProbe: async () => py,
+  });
+
+  if (!result.ok) {
+    return notify(
+      makeBootstrapState({
+        phase: "error",
+        version: targetVersion,
+        installSource: "none",
+        errorCode: result.errorCode,
+        errorDetail: result.errorDetail,
+        message: `Bootstrap failed (${result.errorCode}).`,
+      }),
+    );
+  }
+
+  return notify(
+    makeBootstrapState({
+      phase: "ready",
+      version: result.version,
+      installSource: "managed",
+      message: "Ready",
+    }),
+  );
+}
+
+export interface CoreSyncResult {
+  readonly action: "skipped" | "up_to_date" | "upgraded" | "offer" | "error";
+  readonly currentVersion: string | null;
+  readonly targetVersion: string | null;
+  readonly upgradeOffer: CoreUpgradeOffer | null;
+  readonly errorCode: BootstrapErrorCode | null;
+  readonly errorDetail: string | null;
+}
+
+export async function runCoreAutoSync(options: BootstrapOptions = {}): Promise<CoreSyncResult> {
+  const env = options.env ?? process.env;
+  const mode: AutoUpdateMode = options.autoUpdateMode ?? "patch";
+  const riglockHome = options.riglockHome ?? getRigLockHome(env);
+  const managedDir = getManagedAppDir(riglockHome);
+  const nowMs = options.nowMs ?? Date.now();
+  const nowSec = nowMs / 1000;
+
+  if (mode === "off" || isAutoUpdateBlocked(env)) {
+    return {
+      action: "skipped",
+      currentVersion: null,
+      targetVersion: null,
+      upgradeOffer: null,
+      errorCode: null,
+      errorDetail: null,
+    };
+  }
+
+  if (!isValidRigLockAppDir(managedDir) || !isManagedInstall(managedDir)) {
+    return {
+      action: "skipped",
+      currentVersion: null,
+      targetVersion: null,
+      upgradeOffer: null,
+      errorCode: null,
+      errorDetail: null,
+    };
+  }
+
+  const currentVersion = readInstalledVersion(managedDir);
+  if (!currentVersion) {
+    return {
+      action: "skipped",
+      currentVersion: null,
+      targetVersion: null,
+      upgradeOffer: null,
+      errorCode: null,
+      errorDetail: null,
+    };
+  }
+
+  const statePath = join(riglockHome, "update_state.json");
+  const state = readJsonSafe(statePath);
+  const lastCheckedSec = typeof state.last_checked_at === "number" ? state.last_checked_at : null;
+  const cachedLatest = typeof state.latest_version === "string" ? state.latest_version : null;
+  const cachedPatch = typeof state.latest_patch_version === "string" ? state.latest_patch_version : null;
+  const pinnedVersion = state.pinned_version;
+  const cacheFresh =
+    !options.force &&
+    lastCheckedSec !== null &&
+    nowSec >= lastCheckedSec &&
+    (nowSec - lastCheckedSec) * 1000 < CACHE_TTL_MS;
+
+  let selection: ReleaseSelection | null;
+  if (cacheFresh && (cachedLatest || cachedPatch)) {
+    selection = {
+      latestStable: cachedLatest,
+      latestPatch: cachedPatch && isSameMinorPatchBump(currentVersion, cachedPatch) ? cachedPatch : null,
+    };
+  } else {
+    selection = await fetchRemoteReleaseSelection(currentVersion, { env, fetcher: options.fetcher });
+    if (!selection) {
+      return {
+        action: "error",
+        currentVersion,
+        targetVersion: null,
+        upgradeOffer: null,
+        errorCode: "offline",
+        errorDetail: "Failed to check GitHub Releases.",
+      };
+    }
+    const nextState: Record<string, unknown> = {
+      ...state,
+      last_checked_at: nowSec,
+      latest_version: selection.latestStable ?? selection.latestPatch ?? currentVersion,
+      latest_patch_version: selection.latestPatch,
+      source: "github",
+    };
+    try {
+      await writeJsonAtomic(statePath, nextState);
+    } catch {
+      // non-fatal cache write
+    }
+  }
+
+  const curParsed = parseStableSemver(currentVersion);
+  const stableParsed = selection.latestStable ? parseStableSemver(selection.latestStable) : null;
+  const patchParsed = selection.latestPatch ? parseStableSemver(selection.latestPatch) : null;
+
+  const hasNewerStable = Boolean(curParsed && stableParsed && compareSemver(stableParsed, curParsed) > 0);
+  const hasNewerPatch = Boolean(curParsed && patchParsed && isSameMinorPatchBump(currentVersion, patchParsed.raw));
+
+  if (!hasNewerStable && !hasNewerPatch) {
+    return {
+      action: "up_to_date",
+      currentVersion,
+      targetVersion: null,
+      upgradeOffer: null,
+      errorCode: null,
+      errorDetail: null,
+    };
+  }
+
+  if (mode === "all") {
+    const target = selection.latestStable;
+    if (!target || !hasNewerStable || isPinnedBlocking(target, pinnedVersion)) {
+      return {
+        action: "skipped",
+        currentVersion,
+        targetVersion: target,
+        upgradeOffer: null,
+        errorCode: null,
+        errorDetail: null,
+      };
+    }
+    const res = await installCoreArchive(target, { ...options, env, riglockHome });
+    if (!res.ok) {
+      return {
+        action: "error",
+        currentVersion,
+        targetVersion: target,
+        upgradeOffer: null,
+        errorCode: res.errorCode,
+        errorDetail: res.errorDetail,
+      };
+    }
+    return {
+      action: "upgraded",
+      currentVersion,
+      targetVersion: res.version,
+      upgradeOffer: null,
+      errorCode: null,
+      errorDetail: null,
+    };
+  }
+
+  // mode === "patch" (default): silent same-minor patch + 1-click offer for cross-minor/major
+  const offer: CoreUpgradeOffer | null =
+    hasNewerStable &&
+    selection.latestStable &&
+    !isSameMinorPatchBump(currentVersion, selection.latestStable) &&
+    !isPinnedBlocking(selection.latestStable, pinnedVersion)
+      ? { currentVersion, targetVersion: selection.latestStable }
+      : null;
+
+  if (hasNewerPatch && selection.latestPatch && !isPinnedBlocking(selection.latestPatch, pinnedVersion)) {
+    const res = await installCoreArchive(selection.latestPatch, { ...options, env, riglockHome });
+    if (!res.ok) {
+      return {
+        action: "error",
+        currentVersion,
+        targetVersion: selection.latestPatch,
+        upgradeOffer: offer,
+        errorCode: res.errorCode,
+        errorDetail: res.errorDetail,
+      };
+    }
+    return {
+      action: "upgraded",
+      currentVersion,
+      targetVersion: res.version,
+      upgradeOffer: offer,
+      errorCode: null,
+      errorDetail: null,
+    };
+  }
+
+  if (offer) {
+    return {
+      action: "offer",
+      currentVersion,
+      targetVersion: offer.targetVersion,
+      upgradeOffer: offer,
+      errorCode: null,
+      errorDetail: null,
+    };
+  }
+
+  return {
+    action: "up_to_date",
+    currentVersion,
+    targetVersion: null,
+    upgradeOffer: null,
+    errorCode: null,
+    errorDetail: null,
+  };
+}

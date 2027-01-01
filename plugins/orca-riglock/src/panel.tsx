@@ -15,6 +15,7 @@ import {
   Row,
   Separator,
   set,
+  Spinner,
   Stack,
   Switch,
   Text,
@@ -24,6 +25,8 @@ import {
 import {
   GITHUB_REPO_URL,
   INSTALL_RELEASE_URL,
+  PYTHON_DOWNLOAD_URL,
+  type BootstrapState,
   type OpenViolationResult,
   type ReportResult,
   type SetRecheckResult,
@@ -232,6 +235,32 @@ async function openExternal(url: string): Promise<void> {
   }
 }
 
+async function retryBootstrap(): Promise<void> {
+  set(actionErrorAtom, null);
+  try {
+    const nextBoot = (await plugin.request("riglock.retryBootstrap")) as BootstrapState | undefined;
+    const current = read(viewAtom);
+    if (current && nextBoot) {
+      set(viewAtom, { ...current, bootstrap: nextBoot });
+    }
+  } catch (err) {
+    set(actionErrorAtom, err instanceof Error ? err.message : String(err));
+  }
+}
+
+async function upgradeCore(targetVersion: string): Promise<void> {
+  set(actionErrorAtom, null);
+  try {
+    const nextBoot = (await plugin.request("riglock.upgradeCore", { targetVersion })) as BootstrapState | undefined;
+    const current = read(viewAtom);
+    if (current && nextBoot) {
+      set(viewAtom, { ...current, bootstrap: nextBoot });
+    }
+  } catch (err) {
+    set(actionErrorAtom, err instanceof Error ? err.message : String(err));
+  }
+}
+
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(
     plugin.on("riglock.stateChanged", (payload: unknown) => {
@@ -253,6 +282,7 @@ export default function Panel() {
   const report = read(reportAtom);
 
   const snap = view?.snapshot ?? null;
+  const boot = view?.bootstrap ?? null;
   const observedMs = parseIsoMs(snap?.observed_at);
   const ledgerUnverified = snap?.ledger?.source_status === "unverified";
   const coordMs = parseIsoMs(snap?.coordination?.observed_at);
@@ -267,13 +297,103 @@ export default function Panel() {
         </Button>
       </Row>
 
+      {boot?.phase === "installing" ? (
+        <Callout tone="accent" title="Setting up RigLock" icon="download">
+          <Row gap="xs" align="center">
+            <Spinner label="Installing RigLock" labelHidden />
+            <Text size="xs">
+              {boot.message ?? (boot.version ? `Installing v${boot.version}...` : "Installing RigLock...")}
+            </Text>
+          </Row>
+        </Callout>
+      ) : null}
+
+      {boot?.phase === "python_missing" ? (
+        <Callout tone="warning" title="Python 3.10+ required" icon="warning">
+          <Stack gap="xs">
+            <Text size="xs">
+              RigLock requires Python 3.10 or newer. The plugin does not install system Python automatically.
+            </Text>
+            {boot.pythonCommandHint ? (
+              <Code block>{boot.pythonCommandHint}</Code>
+            ) : null}
+            <Row gap="xs" wrap>
+              <Button
+                size="xs"
+                variant="outline"
+                icon="open-external"
+                onPress={() => openExternal(PYTHON_DOWNLOAD_URL)}
+              >
+                Download Python ↗
+              </Button>
+              <Button
+                size="xs"
+                variant="solid"
+                icon="refresh"
+                onPress={() => retryBootstrap()}
+              >
+                Re-check Python
+              </Button>
+            </Row>
+          </Stack>
+        </Callout>
+      ) : null}
+
+      {boot?.phase === "error" ? (
+        <Callout tone="danger" title="RigLock install failed" icon="warning">
+          <Stack gap="xs">
+            <Text size="xs">
+              {boot.errorCode ? `[${boot.errorCode}] ` : ""}
+              {boot.errorDetail ?? boot.message ?? "Unable to download or verify RigLock core."}
+            </Text>
+            <Row gap="xs" wrap>
+              <Button
+                size="xs"
+                variant="solid"
+                icon="refresh"
+                onPress={() => retryBootstrap()}
+              >
+                Retry Bootstrap
+              </Button>
+              <Button
+                size="xs"
+                variant="outline"
+                icon="open-external"
+                onPress={() => openExternal(INSTALL_RELEASE_URL)}
+              >
+                Manual Release ↗
+              </Button>
+            </Row>
+          </Stack>
+        </Callout>
+      ) : null}
+
+      {boot?.upgradeOffer ? (
+        <Callout tone="accent" title={`RigLock v${boot.upgradeOffer.targetVersion} available`} icon="download">
+          <Row justify="between" align="center" wrap>
+            <Text size="xs">
+              Current v{boot.upgradeOffer.currentVersion} → v{boot.upgradeOffer.targetVersion}
+            </Text>
+            <Button
+              size="xs"
+              variant="solid"
+              icon="download"
+              disabled={boot.phase === "installing"}
+              onPress={() => upgradeCore(boot.upgradeOffer!.targetVersion)}
+            >
+              Upgrade to v{boot.upgradeOffer.targetVersion}
+            </Button>
+          </Row>
+        </Callout>
+      ) : null}
+
       {actionError ? (
         <Callout tone="warning" title="Action blocked" icon="warning">
           <Text size="xs">{actionError}</Text>
         </Callout>
       ) : null}
 
-      {view?.cliMissing ? (
+      {view?.cliMissing && boot?.phase !== "installing" && boot?.phase !== "python_missing" && boot?.phase !== "error" ? (
         <Callout tone="warning" title="RigLock CLI unavailable" icon="warning">
           <Stack gap="xs">
             <Text size="xs">
