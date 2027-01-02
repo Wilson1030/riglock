@@ -108,6 +108,7 @@ export interface PluginSyncState {
   readonly currentVersion: string | null;
   readonly targetVersion: string | null;
   readonly approvalRequired: boolean;
+  readonly approvalVersion?: string | null;
   readonly approvalCommand: string | null;
   readonly approvalGrants: readonly string[];
   readonly consecutiveFailures: number;

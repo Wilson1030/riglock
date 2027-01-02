@@ -406,8 +406,8 @@ export default function Panel() {
         <Callout
           tone="warning"
           title={
-            pluginSync.targetVersion
-              ? `Plugin update v${pluginSync.targetVersion} needs approval`
+            (pluginSync.approvalVersion ?? pluginSync.targetVersion)
+              ? `Plugin update v${pluginSync.approvalVersion ?? pluginSync.targetVersion} needs approval`
               : "Plugin update needs approval"
           }
           icon="warning"

@@ -327,6 +327,7 @@ export function makeDefaultPluginSyncState(
     currentVersion: null,
     targetVersion: null,
     approvalRequired: false,
+    approvalVersion: null,
     approvalCommand: null,
     approvalGrants: [],
     consecutiveFailures: 0,
@@ -396,6 +397,10 @@ export function readPluginSyncState(riglockHome: string): PluginSyncState {
     currentVersion: asNullableString(raw.currentVersion, 64),
     targetVersion: asNullableString(raw.targetVersion, 64),
     approvalRequired: raw.approvalRequired === true,
+    approvalVersion:
+      raw.approvalRequired === true
+        ? (asNullableString(raw.approvalVersion, 64) ?? asNullableString(raw.targetVersion, 64))
+        : asNullableString(raw.approvalVersion, 64),
     approvalCommand: asNullableString(raw.approvalCommand, 600),
     approvalGrants,
     consecutiveFailures,
@@ -694,8 +699,23 @@ function readLockToken(lockPath: string): string | null {
   }
 }
 
-export function acquirePluginLock(riglockHome: string): { lockPath: string; token: string } | null {
-  const safe = assertSafePluginSyncPaths(riglockHome);
+export type AcquirePluginLockResult =
+  | { readonly status: "acquired"; readonly lockPath: string; readonly token: string }
+  | { readonly status: "busy" }
+  | { readonly status: "error"; readonly error: string };
+
+export function tryAcquirePluginLock(riglockHome: string): AcquirePluginLockResult {
+  let safe: SafePluginSyncPaths;
+  try {
+    safe = assertSafePluginSyncPaths(riglockHome);
+    mkdirSync(safe.riglockHome, { recursive: true });
+    safe = assertSafePluginSyncPaths(safe.riglockHome);
+  } catch (err) {
+    return {
+      status: "error",
+      error: sanitizeSecretError(err instanceof Error ? err.message : String(err)),
+    };
+  }
   const token = randomUUID();
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
@@ -705,26 +725,34 @@ export function acquirePluginLock(riglockHome: string): { lockPath: string; toke
       } finally {
         closeSync(fd);
       }
-      return { lockPath: safe.lockPath, token };
+      return { status: "acquired", lockPath: safe.lockPath, token };
     } catch (err) {
       const code = String((err as NodeJS.ErrnoException)?.code ?? "");
       if (code === "EEXIST") {
         const lst = pathExistsOrLstat(safe.lockPath);
-        if (!lst || lst.isSymbolicLink() || !lst.isFile()) return null;
+        if (!lst || lst.isSymbolicLink() || !lst.isFile()) return { status: "busy" };
         if (Date.now() - Number(lst.mtimeMs) > PLUGIN_STALE_LOCK_MS) {
           try {
             unlinkSync(safe.lockPath);
             continue;
           } catch {
-            return null;
+            return { status: "busy" };
           }
         }
-        return null;
+        return { status: "busy" };
       }
-      return null;
+      return {
+        status: "error",
+        error: sanitizeSecretError(err instanceof Error ? err.message : String(err)),
+      };
     }
   }
-  return null;
+  return { status: "busy" };
+}
+
+export function acquirePluginLock(riglockHome: string): { lockPath: string; token: string } | null {
+  const res = tryAcquirePluginLock(riglockHome);
+  return res.status === "acquired" ? { lockPath: res.lockPath, token: res.token } : null;
 }
 
 export function releasePluginLock(lockPath: string, token: string): void {
@@ -1061,7 +1089,8 @@ async function main() {
 
     if (!manualRetry) {
       if (prev.approvalRequired === true) {
-        const pendingParsed = parseSemver(prev.targetVersion);
+        const approvalVer = prev.approvalVersion || prev.targetVersion || null;
+        const pendingParsed = parseSemver(approvalVer);
         if (!targetParsed || !pendingParsed || cmpSemver(targetParsed, pendingParsed) <= 0) {
           if (prev.status === "scheduled") {
             await writeStateAtomic(statePath, { ...prev, status: "approval_required" }, expectedDir);
@@ -1126,6 +1155,7 @@ async function main() {
         currentVersion: updatedVersion,
         targetVersion: null,
         approvalRequired: false,
+        approvalVersion: null,
         approvalCommand: null,
         approvalGrants: [],
         consecutiveFailures: 0,
@@ -1155,6 +1185,7 @@ async function main() {
         pluginKey,
         targetVersion: pendingVersion,
         approvalRequired: true,
+        approvalVersion: pendingVersion,
         approvalCommand: cmd,
         approvalGrants: grants,
         lastCheckedAt: now,
@@ -1280,6 +1311,35 @@ async function defaultUpstreamVersionCheck(
   }
 }
 
+function buildSpawnErrorState(
+  base: PluginSyncState,
+  pluginKey: string,
+  currentVersion: string,
+  targetVersion: string | null,
+  nowMs: number,
+  err: unknown,
+): PluginSyncState {
+  const msg = err instanceof Error ? err.message : String(err);
+  const nextFails = base.consecutiveFailures + 1;
+  const backoffMs =
+    PLUGIN_BACKOFF_SCHEDULE_MS[
+      Math.min(nextFails - 1, PLUGIN_BACKOFF_SCHEDULE_MS.length - 1)
+    ]!;
+  return {
+    ...base,
+    status: nextFails >= PLUGIN_MAX_CONSECUTIVE_FAILURES ? "circuit_open" : "error",
+    pluginKey,
+    currentVersion,
+    targetVersion,
+    lastCheckedAt: nowMs,
+    lastAttemptAt: nowMs,
+    consecutiveFailures: nextFails,
+    lastFailedTargetVersion: targetVersion,
+    backoffUntil: nowMs + backoffMs,
+    lastError: `[spawn_error] ${sanitizeSecretError(msg)}`,
+  };
+}
+
 export async function runPluginAutoSync(
   options: PluginSyncOptions = {},
 ): Promise<PluginSyncResult> {
@@ -1342,9 +1402,10 @@ export async function runPluginAutoSync(
       }
     }
 
-    // 2. Pending approval for same or older target.
+    // 2. Pending approval for same or older target (strictly bound to approvalVersion).
     if (s.approvalRequired) {
-      const pendingParsed = s.targetVersion ? parseStableSemver(s.targetVersion) : null;
+      const approvalVer = s.approvalVersion ?? s.targetVersion;
+      const pendingParsed = approvalVer ? parseStableSemver(approvalVer) : null;
       const strictlyNewer = Boolean(
         upstreamParsedVal && pendingParsed && compareSemver(upstreamParsedVal, pendingParsed) > 0,
       );
@@ -1449,19 +1510,33 @@ export async function runPluginAutoSync(
   const upstreamParsed = upstreamRaw ? parseStableSemver(upstreamRaw) : null;
   const targetVersion = upstreamParsed?.raw ?? null;
 
-  // Re-verify safe paths and acquire exclusive lock BEFORE any state commit, runner write, or spawn.
-  try {
-    safePaths = assertSafePluginSyncPaths(riglockHome);
-  } catch {
-    return { action: "skipped", state: initialState };
-  }
-  const lock = acquirePluginLock(safePaths.riglockHome);
-  if (!lock) {
+  // Re-verify safe paths and acquire exclusive lock (creating riglockHome if missing) BEFORE any state commit, runner write, or spawn.
+  const lockRes = tryAcquirePluginLock(riglockHome);
+  if (lockRes.status === "busy") {
     const busyState = readPluginSyncState(safePaths.riglockHome);
     return { action: classifyActionFromState(busyState), state: busyState };
   }
+  if (lockRes.status === "error") {
+    return {
+      action: classifyActionFromState(initialState),
+      state: { ...initialState, lastError: `[io_error] ${lockRes.error}` },
+    };
+  }
+  const lock = { lockPath: lockRes.lockPath, token: lockRes.token };
+  try {
+    safePaths = assertSafePluginSyncPaths(riglockHome);
+  } catch (err) {
+    releasePluginLock(lock.lockPath, lock.token);
+    return {
+      action: classifyActionFromState(initialState),
+      state: { ...initialState, lastError: `[io_error] ${sanitizeSecretError(err instanceof Error ? err.message : String(err))}` },
+    };
+  }
 
   let handoffToRunner = false;
+  let wroteScheduledState = false;
+  let hadStateFileBeforeSchedule = false;
+  let stateBeforeSchedule: PluginSyncState = initialState;
   try {
     if (isCancelled()) {
       return { action: "skipped", state: initialState };
@@ -1471,8 +1546,8 @@ export async function runPluginAutoSync(
     let freshState = readPluginSyncState(safePaths.riglockHome);
 
     // Clear pending approval banner only if installed version already caught up/passed pending target.
-    if (freshState.approvalRequired && freshState.targetVersion) {
-      const pendingParsed = parseStableSemver(freshState.targetVersion);
+    if (freshState.approvalRequired && (freshState.approvalVersion ?? freshState.targetVersion)) {
+      const pendingParsed = parseStableSemver((freshState.approvalVersion ?? freshState.targetVersion)!);
       if (pendingParsed && compareSemver(currentParsed, pendingParsed) >= 0) {
         freshState = makeDefaultPluginSyncState({
           status: "up_to_date",
@@ -1571,12 +1646,19 @@ export async function runPluginAutoSync(
     safePaths = assertSafePluginSyncPaths(riglockHome);
 
     const delayMs = options.trampolineDelayMs ?? PLUGIN_TRAMPOLINE_DELAY_MS;
+    stateBeforeSchedule = freshState;
+    hadStateFileBeforeSchedule = existsSync(safePaths.statePath);
+    // Clear stale approval metadata whenever scheduling a new update attempt (including strictly newer targets or manual retry).
     const scheduledState: PluginSyncState = {
       ...freshState,
       status: "scheduled",
       pluginKey: installed.pluginKey,
       currentVersion: installed.version,
       targetVersion,
+      approvalRequired: false,
+      approvalVersion: null,
+      approvalCommand: null,
+      approvalGrants: [],
       lastCheckedAt: nowMs,
       lastAttemptAt: nowMs,
       backoffUntil: manualRetry ? null : freshState.backoffUntil,
@@ -1585,9 +1667,29 @@ export async function runPluginAutoSync(
         ? { consecutiveFailures: 0, lastFailedTargetVersion: null }
         : {}),
     };
+    if (isCancelled()) {
+      return { action: "skipped", state: freshState };
+    }
     await writePluginSyncStateAtomic(safePaths.riglockHome, scheduledState);
+    wroteScheduledState = true;
+
+    const restoreBeforeSchedule = async (): Promise<void> => {
+      if (!wroteScheduledState) return;
+      wroteScheduledState = false;
+      try {
+        if (hadStateFileBeforeSchedule) {
+          await writePluginSyncStateAtomic(safePaths.riglockHome, stateBeforeSchedule);
+        } else {
+          const safeRestore = assertSafePluginSyncPaths(safePaths.riglockHome);
+          rmSync(safeRestore.statePath, { force: true });
+        }
+      } catch {
+        // best effort rollback before releasing lock
+      }
+    };
 
     if (isCancelled()) {
+      await restoreBeforeSchedule();
       return { action: "skipped", state: freshState };
     }
     safePaths = assertSafePluginSyncPaths(riglockHome);
@@ -1622,20 +1724,14 @@ export async function runPluginAutoSync(
         releasePluginLock(lock.lockPath, lock.token);
         const cur = readPluginSyncState(safePaths.riglockHome);
         if (cur.status !== "scheduled" || cur.lastAttemptAt !== nowMs) return;
-        const msg = spawnErr instanceof Error ? spawnErr.message : String(spawnErr);
-        const nextFails = cur.consecutiveFailures + 1;
-        const backoffMs =
-          PLUGIN_BACKOFF_SCHEDULE_MS[
-            Math.min(nextFails - 1, PLUGIN_BACKOFF_SCHEDULE_MS.length - 1)
-          ]!;
-        const recovered: PluginSyncState = {
-          ...cur,
-          status: nextFails >= PLUGIN_MAX_CONSECUTIVE_FAILURES ? "circuit_open" : "error",
-          consecutiveFailures: nextFails,
-          lastFailedTargetVersion: targetVersion,
-          backoffUntil: Date.now() + backoffMs,
-          lastError: `[spawn_error] ${sanitizeSecretError(msg)}`,
-        };
+        const recovered = buildSpawnErrorState(
+          cur,
+          installed.pluginKey,
+          installed.version,
+          targetVersion,
+          Date.now(),
+          spawnErr,
+        );
         void writePluginSyncStateAtomic(safePaths.riglockHome, recovered).catch(() => {});
       } catch {
         // non-fatal async error recovery
@@ -1668,24 +1764,29 @@ export async function runPluginAutoSync(
       runnerPath,
     };
   } catch (err) {
-    const lockedOnErr = readPluginSyncState(safePaths.riglockHome);
-    const detail = `[spawn_error] ${sanitizeSecretError(err instanceof Error ? err.message : String(err))}`;
-    const nextFails = lockedOnErr.consecutiveFailures + 1;
-    const failedState: PluginSyncState = {
-      ...lockedOnErr,
-      status: nextFails >= PLUGIN_MAX_CONSECUTIVE_FAILURES ? "circuit_open" : "error",
-      pluginKey: installed.pluginKey,
-      currentVersion: installed.version,
+    const baseOnErr = wroteScheduledState ? stateBeforeSchedule : readPluginSyncState(safePaths.riglockHome);
+    const failedState = buildSpawnErrorState(
+      baseOnErr,
+      installed.pluginKey,
+      installed.version,
       targetVersion,
-      lastCheckedAt: nowMs,
-      lastAttemptAt: nowMs,
-      consecutiveFailures: nextFails,
-      lastFailedTargetVersion: targetVersion,
-      lastError: detail,
-    };
+      nowMs,
+      err,
+    );
+    wroteScheduledState = false;
     if (!isCancelled()) {
       try {
         await writePluginSyncStateAtomic(safePaths.riglockHome, failedState);
+      } catch {
+        // non-fatal
+      }
+    } else {
+      try {
+        if (hadStateFileBeforeSchedule) {
+          await writePluginSyncStateAtomic(safePaths.riglockHome, stateBeforeSchedule);
+        } else {
+          rmSync(safePaths.statePath, { force: true });
+        }
       } catch {
         // non-fatal
       }
@@ -1693,6 +1794,17 @@ export async function runPluginAutoSync(
     return { action: "skipped", state: failedState };
   } finally {
     if (!handoffToRunner) {
+      if (wroteScheduledState) {
+        try {
+          if (hadStateFileBeforeSchedule) {
+            await writePluginSyncStateAtomic(safePaths.riglockHome, stateBeforeSchedule);
+          } else {
+            rmSync(safePaths.statePath, { force: true });
+          }
+        } catch {
+          // non-fatal
+        }
+      }
       releasePluginLock(lock.lockPath, lock.token);
     }
   }

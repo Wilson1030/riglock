@@ -49,6 +49,7 @@ async function mkCanonicalTemp(prefix: string): Promise<string> {
   return realpathSync.native(await mkdtemp(join(tmpdir(), prefix)));
 }
 import {
+  PLUGIN_BACKOFF_SCHEDULE_MS,
   PLUGIN_ID,
   PLUGIN_KEY_DEFAULT,
   PLUGIN_MANUAL_UPDATE_HINT,
@@ -6383,6 +6384,267 @@ describe("pluginSync detached trampoline & renamed ID", () => {
       assert.equal(errorCase.finalState.lastCheckedAt, errorCase.afterA.lastCheckedAt);
     } finally {
       await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("PR44 P1 #1: binds approval metadata strictly to approvalVersion (re-checks 0.4.0, suppresses 0.3.0)", async () => {
+    const home = await mkCanonicalTemp("riglock-pr44-p1-approval-");
+    try {
+      const callsFile = join(home, "calls.log");
+      const mockOrca = join(home, "mock-orca-approval-ver.mjs");
+      await writeFile(
+        mockOrca,
+        [
+          "import { appendFileSync } from 'node:fs';",
+          `appendFileSync(${JSON.stringify(callsFile)}, process.argv.slice(2).join(' ') + '\\n', 'utf8');`,
+          "console.log(JSON.stringify({ ok: false, error: { code: 'approval_required', data: { version: '0.4.0', command: 'orca plugin update wilson1030.riglock --approve ap1-new040', grants: { capabilities: [{ kind: 'notifications:show' }] } } } }));",
+          "process.exit(3);",
+        ].join("\n"),
+        "utf8",
+      );
+
+      const oldTime = Date.now() - PLUGIN_SYNC_COOLDOWN_MS - 60_000;
+      await writeFile(
+        getPluginSyncStatePath(home),
+        JSON.stringify({
+          status: "approval_required",
+          pluginKey: PLUGIN_KEY_DEFAULT,
+          currentVersion: "0.2.0",
+          targetVersion: "0.3.0",
+          approvalRequired: true,
+          approvalVersion: "0.3.0",
+          approvalCommand: "old-command",
+          approvalGrants: ["old:cap"],
+          consecutiveFailures: 0,
+          lastFailedTargetVersion: null,
+          lastCheckedAt: oldTime,
+          lastUpdatedAt: null,
+          lastAttemptAt: oldTime,
+          backoffUntil: null,
+          lastError: null,
+          manualHint: null,
+        }),
+        "utf8",
+      );
+
+      // (a) Same target 0.3.0: 0 CLI calls, old approval preserved
+      const sameRes = await runPluginAutoSync({
+        env: makeCleanEnv(home),
+        riglockHome: home,
+        orcaCommand: process.execPath,
+        orcaPrefixArgs: [mockOrca],
+        installedPlugin: { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.2.0", sourceKind: "marketplace" },
+        upstreamVersionCheck: async () => "0.3.0",
+        trampolineDelayMs: 0,
+      });
+      assert.equal(sameRes.action, "approval_required");
+      assert.equal(existsSync(callsFile), false);
+      assert.equal(readPluginSyncState(home).approvalCommand, "old-command");
+      assert.equal(readPluginSyncState(home).approvalVersion, "0.3.0");
+
+      // (b) Newer target 0.4.0: clears stale 0.3.0 approval, invokes CLI once, persists fresh 0.4.0 provenance
+      const newerRes = await runPluginAutoSync({
+        env: makeCleanEnv(home),
+        riglockHome: home,
+        nowMs: Date.now() + 1_000,
+        orcaCommand: process.execPath,
+        orcaPrefixArgs: [mockOrca],
+        installedPlugin: { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.2.0", sourceKind: "marketplace" },
+        upstreamVersionCheck: async () => "0.4.0",
+        trampolineDelayMs: 0,
+      });
+      assert.equal(newerRes.action, "scheduled");
+      assert.equal(newerRes.state.approvalRequired, false);
+      assert.equal(newerRes.state.approvalCommand, null);
+      assert.equal(newerRes.state.approvalVersion, null);
+
+      const finalState = await waitForRunnerState(home, (s) => s.approvalRequired === true);
+      const calls = readFileSync(callsFile, "utf8").trim().split(/\r?\n/).filter(Boolean);
+      assert.equal(calls.length, 1);
+      assert.equal(finalState.targetVersion, "0.4.0");
+      assert.equal(finalState.approvalVersion, "0.4.0");
+      assert.equal(finalState.approvalCommand, "orca plugin update wilson1030.riglock --approve ap1-new040");
+      assert.deepEqual(finalState.approvalGrants, ["notifications:show"]);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it("PR44 P1 #2: creates missing riglockHome on first run (no managed core) and runs sync cleanly", async () => {
+    const tmp = await mkCanonicalTemp("riglock-pr44-p1-home-");
+    try {
+      const missingHome = join(tmp, "nested", "riglock-home");
+      assert.equal(existsSync(missingHome), false);
+      const mockOrca = join(tmp, "mock-orca-first.mjs");
+      await writeFile(
+        mockOrca,
+        "console.log(JSON.stringify({ ok: true, result: { version: '0.3.0' } })); process.exit(0);",
+        "utf8",
+      );
+
+      const res = await runPluginAutoSync({
+        env: makeCleanEnv(missingHome),
+        riglockHome: missingHome,
+        orcaCommand: process.execPath,
+        orcaPrefixArgs: [mockOrca],
+        installedPlugin: { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.2.0", sourceKind: "marketplace" },
+        upstreamVersionCheck: async () => "0.3.0",
+        trampolineDelayMs: 0,
+      });
+      assert.equal(res.action, "scheduled");
+      assert.equal(existsSync(missingHome), true);
+      const doneState = await waitForRunnerState(missingHome, (s) => s.status === "updated");
+      assert.equal(doneState.status, "updated");
+      assert.equal(doneState.currentVersion, "0.3.0");
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("PR44 P2 #1: peer session observes another session's scheduled update and receives approval_required", async () => {
+    const home = await mkCanonicalTemp("riglock-pr44-p2-peer-");
+    try {
+      const mockOrca = join(home, "mock-orca-peer.mjs");
+      await writeFile(
+        mockOrca,
+        [
+          "setTimeout(() => {",
+          "  console.log(JSON.stringify({ ok: false, error: { code: 'approval_required', data: { version: '0.5.0', command: 'orca plugin update wilson1030.riglock --approve ap1-peer', grants: ['storage:own'] } } }));",
+          "  process.exit(3);",
+          "}, 250);",
+        ].join("\n"),
+        "utf8",
+      );
+
+      // Session A schedules the real detached runner
+      const resA = await runPluginAutoSync({
+        env: makeCleanEnv(home),
+        riglockHome: home,
+        orcaCommand: process.execPath,
+        orcaPrefixArgs: [mockOrca],
+        installedPlugin: { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.2.0", sourceKind: "marketplace" },
+        upstreamVersionCheck: async () => "0.5.0",
+        trampolineDelayMs: 100,
+      });
+      assert.equal(resA.action, "scheduled");
+
+      // Session B checks within 60s, receives action=skipped with status=scheduled, and must watch until approval_required
+      const fakeB = createFakeOrca([], null);
+      configureWorkerForTests({
+        disableAutoBootstrap: false,
+        env: makeCleanEnv(home),
+        bootstrap: { riglockHome: home, pythonProbe: async () => null },
+        pluginSyncDelayMs: 10,
+        pluginSyncPollIntervalMs: 40,
+        pluginSyncPollTimeoutMs: 5_000,
+        pluginSync: {
+          riglockHome: home,
+          env: makeCleanEnv(home),
+          orcaCommand: process.execPath,
+          orcaPrefixArgs: [mockOrca],
+          installedPlugin: { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.2.0", sourceKind: "marketplace" },
+          upstreamVersionCheck: async () => "0.5.0",
+        },
+      });
+      activate(fakeB.orca);
+
+      let bSawApproval = false;
+      const keepAlive = setInterval(() => {}, 50);
+      try {
+        const deadline = Date.now() + 5_000;
+        while (Date.now() < deadline) {
+          const view = (await fakeB.request("riglock.getState")) as {
+            pluginSync?: { status: string; approvalRequired: boolean; approvalCommand: string | null };
+          };
+          if (view.pluginSync?.approvalRequired) {
+            assert.equal(view.pluginSync.status, "approval_required");
+            assert.equal(view.pluginSync.approvalCommand, "orca plugin update wilson1030.riglock --approve ap1-peer");
+            bSawApproval = true;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 30));
+        }
+      } finally {
+        clearInterval(keepAlive);
+      }
+      assert.equal(bSawApproval, true, "Session B must observe Session A's scheduled update outcome");
+      assert.equal((await waitForRunnerState(home, (s) => s.approvalRequired)).approvalVersion, "0.5.0");
+      deactivate();
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it("PR44 P2 #2: cancellation after persisting scheduled restores prior state so next session can schedule immediately", async () => {
+    const home = await mkCanonicalTemp("riglock-pr44-p2-cancel-");
+    try {
+      let spawned = false;
+      const cancelledRes = await runPluginAutoSync({
+        env: makeCleanEnv(home),
+        riglockHome: home,
+        nowMs: 1_800_000_000_000,
+        orcaCommand: process.execPath,
+        installedPlugin: { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.2.0", sourceKind: "marketplace" },
+        upstreamVersionCheck: async () => "0.3.0",
+        isCancelled: () => {
+          const stPath = getPluginSyncStatePath(home);
+          return existsSync(stPath) && readPluginSyncState(home).status === "scheduled";
+        },
+        spawner: () => {
+          spawned = true;
+          return { unref() {} };
+        },
+      });
+      assert.equal(cancelledRes.action, "skipped");
+      assert.equal(spawned, false);
+      assert.equal(existsSync(join(home, PLUGIN_UPDATER_LOCK_FILE)), false);
+      assert.notEqual(readPluginSyncState(home).status, "scheduled");
+
+      // Next session can schedule immediately (not blocked by orphaned scheduled or 60s restart guard)
+      let nextSpawned = false;
+      const nextRes = await runPluginAutoSync({
+        env: makeCleanEnv(home),
+        riglockHome: home,
+        nowMs: 1_800_000_000_500,
+        orcaCommand: process.execPath,
+        installedPlugin: { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.2.0", sourceKind: "marketplace" },
+        upstreamVersionCheck: async () => "0.3.0",
+        spawner: () => {
+          nextSpawned = true;
+          return { unref() {} };
+        },
+      });
+      assert.equal(nextRes.action, "scheduled");
+      assert.equal(nextSpawned, true);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it("PR44 P2 #3: synchronous spawner throw records 1h backoffUntil consistently with async spawn error", async () => {
+    const home = await mkCanonicalTemp("riglock-pr44-p2-sync-err-");
+    try {
+      const nowMs = 1_800_000_000_000;
+      const res = await runPluginAutoSync({
+        env: makeCleanEnv(home),
+        riglockHome: home,
+        nowMs,
+        orcaCommand: process.execPath,
+        installedPlugin: { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.2.0", sourceKind: "marketplace" },
+        upstreamVersionCheck: async () => "0.3.0",
+        spawner: () => {
+          throw new Error("sync launch boom");
+        },
+      });
+      assert.equal(res.action, "skipped");
+      assert.equal(existsSync(join(home, PLUGIN_UPDATER_LOCK_FILE)), false);
+      const st = readPluginSyncState(home);
+      assert.equal(st.status, "error");
+      assert.equal(st.consecutiveFailures, 1);
+      assert.equal(st.backoffUntil, nowMs + PLUGIN_BACKOFF_SCHEDULE_MS[0]);
+      assert.ok(st.lastError?.startsWith("[spawn_error]"));
+    } finally {
+      await rm(home, { recursive: true, force: true });
     }
   });
 });

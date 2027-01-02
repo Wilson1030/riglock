@@ -689,6 +689,7 @@ function pluginSyncStateEquals(a: PluginSyncState, b: PluginSyncState): boolean 
     a.currentVersion === b.currentVersion &&
     a.targetVersion === b.targetVersion &&
     a.approvalRequired === b.approvalRequired &&
+    (a.approvalVersion ?? null) === (b.approvalVersion ?? null) &&
     a.approvalCommand === b.approvalCommand &&
     a.consecutiveFailures === b.consecutiveFailures &&
     a.lastFailedTargetVersion === b.lastFailedTargetVersion &&
@@ -760,7 +761,7 @@ function schedulePluginSync(
         if (capturedSession !== sessionToken) return;
         activePluginSync = res.state;
         syncUi(orca);
-        if (res.action === "scheduled") {
+        if (res.action === "scheduled" || res.state.status === "scheduled") {
           startPluginSyncWatch(orca, capturedSession);
         }
       } catch (err: unknown) {
@@ -793,7 +794,7 @@ async function handleRetryPluginSync(orca: OrcaWorkerLike): Promise<PluginSyncSt
   if (capturedSession === sessionToken) {
     activePluginSync = res.state;
     syncUi(orca);
-    if (res.action === "scheduled") {
+    if (res.action === "scheduled" || res.state.status === "scheduled") {
       startPluginSyncWatch(orca, capturedSession);
     }
   }
