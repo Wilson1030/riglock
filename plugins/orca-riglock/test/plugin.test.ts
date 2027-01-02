@@ -7175,6 +7175,68 @@ describe("pluginSync detached trampoline & renamed ID", () => {
         `expected ~1h timer after sync spawn error, got ${rescheduled}ms (all=${JSON.stringify(recordedDelays)})`,
       );
       deactivate();
+
+      // (c) Stalled scheduled child whose watch expires must re-arm pluginSyncTimer
+      const homeC = join(tmp, "stalled-watch");
+      await mkdir(homeC, { recursive: true });
+      const stalledDelays: number[] = [];
+      globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+        if (ms === 15 || ms === 40 || ms === 10) {
+          stalledDelays.push(ms);
+        }
+        return origSetTimeout(fn, ms, ...args);
+      }) as typeof setTimeout;
+
+      let stalledCalls = 0;
+      let releaseStalledFirst!: () => void;
+      let stalledFirstEntered!: () => void;
+      const stalledFirstEnteredP = new Promise<void>((r) => { stalledFirstEntered = r; });
+
+      const fakeC = createFakeOrca([], null);
+      configureWorkerForTests({
+        disableAutoBootstrap: false,
+        env: makeCleanEnv(homeC),
+        bootstrap: { riglockHome: homeC, pythonProbe: async () => null },
+        pluginSyncDelayMs: 15,
+        pluginSyncIntervalMs: 40,
+        pluginSyncPollIntervalMs: 10,
+        pluginSyncPollSlowIntervalMs: 10,
+        pluginSyncPollTimeoutMs: 55,
+        pluginSync: {
+          riglockHome: homeC,
+          env: makeCleanEnv(homeC),
+          orcaCommand: process.execPath,
+          discoverPlugin: async () => {
+            stalledCalls += 1;
+            if (stalledCalls === 1) {
+              stalledFirstEntered();
+              await new Promise<void>((r) => { releaseStalledFirst = r; });
+              return null;
+            }
+            return { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.2.0", sourceKind: "marketplace" };
+          },
+          upstreamVersionCheck: async () => "0.3.0",
+          spawner: () => ({ unref() {} }),
+        },
+      });
+      activate(fakeC.orca);
+      const keepAliveC = setInterval(() => {}, 25);
+      try {
+        await stalledFirstEnteredP;
+        const stalledRetry = (await fakeC.request("riglock.retryPluginSync")) as { status: string };
+        assert.equal(stalledRetry.status, "scheduled");
+        releaseStalledFirst();
+        await new Promise((r) => origSetTimeout(r, 180));
+        assert.equal(stalledDelays[0], 15);
+        assert.ok(
+          stalledDelays.includes(40),
+          `expected 40ms recurring timer re-armed after watch timeout, got delays=${JSON.stringify(stalledDelays)}`,
+        );
+      } finally {
+        clearInterval(keepAliveC);
+        globalThis.setTimeout = origSetTimeout;
+        deactivate();
+      }
     } finally {
       globalThis.setTimeout = origSetTimeout;
       globalThis.clearTimeout = origClearTimeout;

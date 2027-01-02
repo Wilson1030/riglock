@@ -752,7 +752,7 @@ function startPluginSyncWatch(orca: OrcaWorkerLike, capturedSession: number): vo
     }
     const now = Date.now();
     if (diskState.status !== "scheduled" || now >= deadline) {
-      if (diskState.status !== "scheduled") {
+      if (diskState.status !== "scheduled" || !pluginSyncTimer) {
         schedulePluginSync(
           orca,
           computeNextPluginSyncDelayMs(diskState, now, runtimeOpts.pluginSyncIntervalMs),
