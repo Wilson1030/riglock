@@ -1202,9 +1202,18 @@ async function main() {
       return;
     }
 
-    const prevFailures = typeof prev.consecutiveFailures === "number" && Number.isInteger(prev.consecutiveFailures) && prev.consecutiveFailures >= 0
-      ? prev.consecutiveFailures
-      : 0;
+    const prevTarget =
+      typeof prev.lastFailedTargetVersion === "string" && prev.lastFailedTargetVersion.trim()
+        ? prev.lastFailedTargetVersion.trim()
+        : null;
+    const resetForNewTarget = Boolean(targetVersion && prevTarget && targetVersion !== prevTarget);
+    const prevFailures =
+      !resetForNewTarget &&
+      typeof prev.consecutiveFailures === "number" &&
+      Number.isInteger(prev.consecutiveFailures) &&
+      prev.consecutiveFailures >= 0
+        ? prev.consecutiveFailures
+        : 0;
     const nextFailures = prevFailures + 1;
     const backoffMs = BACKOFF_MS[Math.min(nextFailures - 1, BACKOFF_MS.length - 1)];
     const apiErrCode =
@@ -1316,6 +1325,13 @@ async function defaultUpstreamVersionCheck(
   }
 }
 
+function shouldResetFailureBudget(
+  targetVersion: string | null,
+  lastFailedTargetVersion: string | null,
+): boolean {
+  return Boolean(targetVersion && lastFailedTargetVersion && targetVersion !== lastFailedTargetVersion);
+}
+
 function buildSpawnErrorState(
   base: PluginSyncState,
   pluginKey: string,
@@ -1325,7 +1341,10 @@ function buildSpawnErrorState(
   err: unknown,
 ): PluginSyncState {
   const msg = err instanceof Error ? err.message : String(err);
-  const nextFails = base.consecutiveFailures + 1;
+  const prevFails = shouldResetFailureBudget(targetVersion, base.lastFailedTargetVersion)
+    ? 0
+    : base.consecutiveFailures;
+  const nextFails = prevFails + 1;
   const backoffMs =
     PLUGIN_BACKOFF_SCHEDULE_MS[
       Math.min(nextFails - 1, PLUGIN_BACKOFF_SCHEDULE_MS.length - 1)
@@ -1456,25 +1475,73 @@ export async function runPluginAutoSync(
 
   // Preflight fast check before spawning discovery/network calls (no disk writes without lock).
   const initialState = readPluginSyncState(safePaths.riglockHome);
-  if (!manualRetry) {
-    if (
-      initialState.lastAttemptAt !== null &&
+  const cooldownActive =
+    !manualRetry &&
+    ((initialState.lastAttemptAt !== null &&
       nowMs >= initialState.lastAttemptAt &&
-      nowMs - initialState.lastAttemptAt < PLUGIN_RESTART_COOLDOWN_MS
-    ) {
-      return { action: classifyActionFromState(initialState), state: initialState };
-    }
-    if (initialState.backoffUntil !== null) {
-      if (nowMs < initialState.backoffUntil) {
-        return { action: classifyActionFromState(initialState), state: initialState };
+      nowMs - initialState.lastAttemptAt < PLUGIN_RESTART_COOLDOWN_MS) ||
+      (initialState.backoffUntil !== null
+        ? nowMs < initialState.backoffUntil
+        : initialState.lastCheckedAt !== null &&
+          nowMs >= initialState.lastCheckedAt &&
+          nowMs - initialState.lastCheckedAt < PLUGIN_SYNC_COOLDOWN_MS));
+
+  if (cooldownActive) {
+    // Reconcile already-approved installs locally during 24h cooldown without any remote GitHub fetch.
+    if (initialState.approvalRequired) {
+      const localApprovalVer = initialState.approvalVersion ?? initialState.targetVersion;
+      const pendingParsed = localApprovalVer ? parseStableSemver(localApprovalVer) : null;
+      const localOrca = pendingParsed
+        ? resolveOrcaExecutable(env, platform, {
+            command: options.orcaCommand,
+            prefixArgs: options.orcaPrefixArgs,
+          })
+        : null;
+      if (pendingParsed && localOrca && !isCancelled()) {
+        const localInstalled =
+          options.installedPlugin !== undefined
+            ? options.installedPlugin
+            : await (options.discoverPlugin ?? discoverInstalledPlugin)(localOrca, env);
+        if (isCancelled()) return { action: "skipped", state: initialState };
+        const localCurParsed =
+          localInstalled &&
+          isValidPluginKey(localInstalled.pluginKey) &&
+          localInstalled.pluginKey.toLowerCase() === PLUGIN_KEY_DEFAULT
+            ? parseStableSemver(localInstalled.version)
+            : null;
+        if (localInstalled && localCurParsed && compareSemver(localCurParsed, pendingParsed) >= 0) {
+          const reconLock = tryAcquirePluginLock(riglockHome);
+          if (reconLock.status === "acquired") {
+            try {
+              if (!isCancelled()) {
+                const lockedFresh = readPluginSyncState(safePaths.riglockHome);
+                const freshApprovalVer = lockedFresh.approvalVersion ?? lockedFresh.targetVersion;
+                const freshPendingParsed = freshApprovalVer ? parseStableSemver(freshApprovalVer) : null;
+                if (
+                  lockedFresh.approvalRequired &&
+                  freshPendingParsed &&
+                  compareSemver(localCurParsed, freshPendingParsed) >= 0
+                ) {
+                  const reconciled = makeDefaultPluginSyncState({
+                    status: "up_to_date",
+                    pluginKey: localInstalled.pluginKey,
+                    currentVersion: localInstalled.version,
+                    lastCheckedAt: lockedFresh.lastCheckedAt ?? nowMs,
+                    lastUpdatedAt: nowMs,
+                  });
+                  await writePluginSyncStateAtomic(safePaths.riglockHome, reconciled);
+                  return { action: "up_to_date", state: reconciled };
+                }
+                return { action: classifyActionFromState(lockedFresh), state: lockedFresh };
+              }
+            } finally {
+              releasePluginLock(reconLock.lockPath, reconLock.token);
+            }
+          }
+        }
       }
-    } else if (
-      initialState.lastCheckedAt !== null &&
-      nowMs >= initialState.lastCheckedAt &&
-      nowMs - initialState.lastCheckedAt < PLUGIN_SYNC_COOLDOWN_MS
-    ) {
-      return { action: classifyActionFromState(initialState), state: initialState };
     }
+    return { action: classifyActionFromState(initialState), state: initialState };
   }
 
   const orca = resolveOrcaExecutable(env, platform, {
@@ -1668,7 +1735,8 @@ export async function runPluginAutoSync(
       lastAttemptAt: nowMs,
       backoffUntil: manualRetry ? null : freshState.backoffUntil,
       manualHint: null,
-      ...(manualRetry && freshState.consecutiveFailures >= PLUGIN_MAX_CONSECUTIVE_FAILURES
+      ...((manualRetry && freshState.consecutiveFailures >= PLUGIN_MAX_CONSECUTIVE_FAILURES) ||
+      shouldResetFailureBudget(targetVersion, freshState.lastFailedTargetVersion)
         ? { consecutiveFailures: 0, lastFailedTargetVersion: null }
         : {}),
     };
@@ -1769,9 +1837,16 @@ export async function runPluginAutoSync(
       runnerPath,
     };
   } catch (err) {
+    if (isCancelled()) {
+      return {
+        action: "skipped",
+        state: wroteScheduledState ? stateBeforeSchedule : readPluginSyncState(safePaths.riglockHome),
+      };
+    }
     const rawBaseOnErr = wroteScheduledState ? stateBeforeSchedule : readPluginSyncState(safePaths.riglockHome);
     const baseOnErr: PluginSyncState =
-      manualRetry && rawBaseOnErr.consecutiveFailures >= PLUGIN_MAX_CONSECUTIVE_FAILURES
+      (manualRetry && rawBaseOnErr.consecutiveFailures >= PLUGIN_MAX_CONSECUTIVE_FAILURES) ||
+      shouldResetFailureBudget(targetVersion, rawBaseOnErr.lastFailedTargetVersion)
         ? { ...rawBaseOnErr, consecutiveFailures: 0, lastFailedTargetVersion: null }
         : rawBaseOnErr;
     const failedState = buildSpawnErrorState(
@@ -1783,22 +1858,10 @@ export async function runPluginAutoSync(
       err,
     );
     wroteScheduledState = false;
-    if (!isCancelled()) {
-      try {
-        await writePluginSyncStateAtomic(safePaths.riglockHome, failedState);
-      } catch {
-        // non-fatal
-      }
-    } else {
-      try {
-        if (hadStateFileBeforeSchedule) {
-          await writePluginSyncStateAtomic(safePaths.riglockHome, stateBeforeSchedule);
-        } else {
-          rmSync(safePaths.statePath, { force: true });
-        }
-      } catch {
-        // non-fatal
-      }
+    try {
+      await writePluginSyncStateAtomic(safePaths.riglockHome, failedState);
+    } catch {
+      // non-fatal
     }
     return { action: "skipped", state: failedState };
   } finally {

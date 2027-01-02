@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { closeSync, existsSync, openSync, readFileSync, realpathSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, it } from "node:test";
@@ -76,6 +76,7 @@ import {
 } from "../src/pluginSync.js";
 import { renderStatusChip } from "../src/statusChip.js";
 import activate, {
+  computeNextPluginSyncDelayMs,
   configureWorkerForTests,
   deactivate,
   type OrcaWorkerLike,
@@ -6726,6 +6727,343 @@ describe("pluginSync detached trampoline & renamed ID", () => {
       assert.ok(afterRetry.lastError?.startsWith("[spawn_error]"));
     } finally {
       await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("PR44 R2 #1: pre-schedule EPERM throw + cancel preserves existing circuit_open state; post-write cancel rolls back both cases", async () => {
+    const tmp = await mkCanonicalTemp("riglock-pr44-r2-cancel-");
+    try {
+      // (a) Pre-schedule writeTrampolineScript failure (EPERM) + cancel must keep existing circuit_open state byte-for-byte
+      const homeA = join(tmp, "pre-schedule");
+      await mkdir(join(homeA, "run"), { recursive: true });
+      const statePathA = getPluginSyncStatePath(homeA);
+      const originalJson = `${JSON.stringify({
+        status: "circuit_open",
+        pluginKey: PLUGIN_KEY_DEFAULT,
+        currentVersion: "0.2.0",
+        targetVersion: "0.3.0",
+        approvalRequired: false,
+        approvalVersion: null,
+        approvalCommand: null,
+        approvalGrants: [],
+        consecutiveFailures: PLUGIN_MAX_CONSECUTIVE_FAILURES,
+        lastFailedTargetVersion: "0.3.0",
+        lastCheckedAt: 1_800_000_000_000,
+        lastUpdatedAt: null,
+        lastAttemptAt: 1_800_000_000_000,
+        backoffUntil: null,
+        lastError: "[network_error] down",
+        manualHint: null,
+      }, null, 2)}\n`;
+      await writeFile(statePathA, originalJson, "utf8");
+      const runnerPathA = join(homeA, PLUGIN_RUNNER_REL);
+      await writeFile(runnerPathA, "// existing runner\n", "utf8");
+
+      let lockedFd: number | null = null;
+      if (process.platform === "win32") {
+        lockedFd = openSync(runnerPathA, "r");
+      } else {
+        await chmod(join(homeA, "run"), 0o555);
+      }
+
+      let cancelledFlag = false;
+      let spawnedA = false;
+      const keepAliveA = setInterval(() => {}, 50);
+      try {
+        const resA = await runPluginAutoSync({
+          env: makeCleanEnv(homeA),
+          riglockHome: homeA,
+          manualRetry: true,
+          orcaCommand: process.execPath,
+          installedPlugin: { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.2.0", sourceKind: "marketplace" },
+          upstreamVersionCheck: async () => {
+            // Flip cancelled on the next check after pre-lock/upstream succeed (during EPERM retries)
+            setTimeout(() => { cancelledFlag = true; }, 20);
+            return "0.3.0";
+          },
+          isCancelled: () => cancelledFlag,
+          spawner: () => {
+            spawnedA = true;
+            return { unref() {} };
+          },
+        });
+        assert.equal(resA.action, "skipped");
+      } finally {
+        clearInterval(keepAliveA);
+        if (lockedFd !== null) closeSync(lockedFd);
+        if (process.platform !== "win32") await chmod(join(homeA, "run"), 0o755);
+      }
+
+      assert.equal(spawnedA, false);
+      assert.equal(existsSync(statePathA), true, "pre-existing state file must NOT be deleted");
+      assert.equal(readFileSync(statePathA, "utf8"), originalJson, "pre-existing state file must be byte-for-byte intact");
+      assert.equal(existsSync(join(homeA, PLUGIN_UPDATER_LOCK_FILE)), false, "lock must be released");
+
+      // (b1) Post-scheduled-write cancel WITH prior state file restores exact prior approval state
+      const homeB1 = join(tmp, "post-with-prior");
+      await mkdir(homeB1, { recursive: true });
+      const statePathB1 = getPluginSyncStatePath(homeB1);
+      const oldTime = Date.now() - PLUGIN_SYNC_COOLDOWN_MS - 10_000;
+      await writeFile(
+        statePathB1,
+        JSON.stringify({
+          status: "approval_required",
+          pluginKey: PLUGIN_KEY_DEFAULT,
+          currentVersion: "0.2.0",
+          targetVersion: "0.3.0",
+          approvalRequired: true,
+          approvalVersion: "0.3.0",
+          approvalCommand: "orca plugin update wilson1030.riglock --approve ap1-old",
+          approvalGrants: ["storage:own"],
+          consecutiveFailures: 0,
+          lastFailedTargetVersion: null,
+          lastCheckedAt: oldTime,
+          lastUpdatedAt: null,
+          lastAttemptAt: oldTime,
+          backoffUntil: null,
+          lastError: null,
+          manualHint: null,
+        }),
+        "utf8",
+      );
+      let spawnedB1 = false;
+      const resB1 = await runPluginAutoSync({
+        env: makeCleanEnv(homeB1),
+        riglockHome: homeB1,
+        orcaCommand: process.execPath,
+        installedPlugin: { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.2.0", sourceKind: "marketplace" },
+        upstreamVersionCheck: async () => "0.4.0",
+        isCancelled: () => existsSync(statePathB1) && readPluginSyncState(homeB1).status === "scheduled",
+        spawner: () => { spawnedB1 = true; return { unref() {} }; },
+      });
+      assert.equal(resB1.action, "skipped");
+      assert.equal(spawnedB1, false);
+      assert.equal(readPluginSyncState(homeB1).status, "approval_required");
+      assert.equal(readPluginSyncState(homeB1).approvalCommand, "orca plugin update wilson1030.riglock --approve ap1-old");
+      assert.equal(existsSync(join(homeB1, PLUGIN_UPDATER_LOCK_FILE)), false);
+
+      // (b2) Post-scheduled-write cancel WITHOUT prior state file deletes newly created state file
+      const homeB2 = join(tmp, "post-no-prior");
+      await mkdir(homeB2, { recursive: true });
+      const statePathB2 = getPluginSyncStatePath(homeB2);
+      let spawnedB2 = false;
+      const resB2 = await runPluginAutoSync({
+        env: makeCleanEnv(homeB2),
+        riglockHome: homeB2,
+        orcaCommand: process.execPath,
+        installedPlugin: { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.2.0", sourceKind: "marketplace" },
+        upstreamVersionCheck: async () => "0.3.0",
+        isCancelled: () => existsSync(statePathB2) && readPluginSyncState(homeB2).status === "scheduled",
+        spawner: () => { spawnedB2 = true; return { unref() {} }; },
+      });
+      assert.equal(resB2.action, "skipped");
+      assert.equal(spawnedB2, false);
+      assert.equal(existsSync(statePathB2), false, "newly created state file must be removed on cancel rollback");
+      assert.equal(existsSync(join(homeB2, PLUGIN_UPDATER_LOCK_FILE)), false);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("PR44 R1 #3: reconciles already-approved install locally during 24h cooldown with zero remote fetches", async () => {
+    const home = await mkCanonicalTemp("riglock-pr44-r1-3-");
+    try {
+      const recent = Date.now() - 60_000;
+      await writeFile(
+        getPluginSyncStatePath(home),
+        JSON.stringify({
+          status: "approval_required",
+          pluginKey: PLUGIN_KEY_DEFAULT,
+          currentVersion: "0.2.0",
+          targetVersion: "0.3.0",
+          approvalRequired: true,
+          approvalVersion: "0.3.0",
+          approvalCommand: "orca plugin update wilson1030.riglock --approve ap1-done",
+          approvalGrants: ["storage:own"],
+          consecutiveFailures: 0,
+          lastFailedTargetVersion: null,
+          lastCheckedAt: recent,
+          lastUpdatedAt: null,
+          lastAttemptAt: recent - 120_000,
+          backoffUntil: null,
+          lastError: null,
+          manualHint: null,
+        }),
+        "utf8",
+      );
+
+      let remoteCalls = 0;
+      const res = await runPluginAutoSync({
+        env: makeCleanEnv(home),
+        riglockHome: home,
+        orcaCommand: process.execPath,
+        installedPlugin: { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.3.0", sourceKind: "marketplace" },
+        upstreamVersionCheck: async () => {
+          remoteCalls += 1;
+          return "0.3.0";
+        },
+        spawner: () => ({ unref() {} }),
+      });
+      assert.equal(remoteCalls, 0, "must NOT perform remote GitHub fetch during 24h cooldown");
+      assert.equal(res.action, "up_to_date");
+      assert.equal(res.state.status, "up_to_date");
+      assert.equal(res.state.approvalRequired, false);
+      assert.equal(res.state.approvalCommand, null);
+      assert.equal(res.state.lastCheckedAt, recent);
+      assert.equal(readPluginSyncState(home).approvalRequired, false);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it("PR44 R1 #5: resets consecutiveFailures when targetVersion changes so new version gets fresh 3-attempt budget", async () => {
+    const home = await mkCanonicalTemp("riglock-pr44-r1-5-");
+    try {
+      const mockFail = join(home, "mock-fail.mjs");
+      await writeFile(mockFail, "console.error('transient'); process.exit(1);", "utf8");
+      const nowMs = Date.now();
+      await writeFile(
+        getPluginSyncStatePath(home),
+        JSON.stringify({
+          status: "circuit_open",
+          pluginKey: PLUGIN_KEY_DEFAULT,
+          currentVersion: "0.2.0",
+          targetVersion: "0.3.0",
+          approvalRequired: false,
+          approvalVersion: null,
+          approvalCommand: null,
+          approvalGrants: [],
+          consecutiveFailures: PLUGIN_MAX_CONSECUTIVE_FAILURES,
+          lastFailedTargetVersion: "0.3.0",
+          lastCheckedAt: nowMs - PLUGIN_SYNC_COOLDOWN_MS - 10_000,
+          lastUpdatedAt: null,
+          lastAttemptAt: nowMs - PLUGIN_SYNC_COOLDOWN_MS - 10_000,
+          backoffUntil: nowMs - 1_000,
+          lastError: "[network_error] old",
+          manualHint: null,
+        }),
+        "utf8",
+      );
+
+      const res = await runPluginAutoSync({
+        env: makeCleanEnv(home),
+        riglockHome: home,
+        nowMs,
+        orcaCommand: process.execPath,
+        orcaPrefixArgs: [mockFail],
+        installedPlugin: { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.2.0", sourceKind: "marketplace" },
+        upstreamVersionCheck: async () => "0.4.0",
+        trampolineDelayMs: 0,
+      });
+      assert.equal(res.action, "scheduled");
+      assert.equal(res.state.consecutiveFailures, 0);
+      assert.equal(res.state.lastFailedTargetVersion, null);
+
+      const afterFail = await waitForRunnerState(home, (s) => s.status === "error");
+      assert.equal(afterFail.status, "error", "new version 0.4.0 must NOT immediately re-open circuit_open");
+      assert.equal(afterFail.consecutiveFailures, 1);
+      assert.equal(afterFail.lastFailedTargetVersion, "0.4.0");
+      assert.ok(afterFail.backoffUntil !== null);
+      const delta = afterFail.backoffUntil! - nowMs;
+      assert.ok(delta >= PLUGIN_BACKOFF_SCHEDULE_MS[0] - 5_000 && delta <= PLUGIN_BACKOFF_SCHEDULE_MS[0] + 15_000);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it("PR44 R1 #8: computes next plugin-sync timer from persisted backoffUntil / lastCheckedAt with buffer", () => {
+    const nowMs = 1_800_000_000_000;
+    const oneHourState = {
+      status: "error" as const,
+      pluginKey: PLUGIN_KEY_DEFAULT,
+      currentVersion: "0.2.0",
+      targetVersion: "0.3.0",
+      approvalRequired: false,
+      approvalVersion: null,
+      approvalCommand: null,
+      approvalGrants: [],
+      consecutiveFailures: 1,
+      lastFailedTargetVersion: "0.3.0",
+      lastCheckedAt: nowMs,
+      lastUpdatedAt: null,
+      lastAttemptAt: nowMs,
+      backoffUntil: nowMs + PLUGIN_BACKOFF_SCHEDULE_MS[0],
+      lastError: "[network_error] boom",
+      manualHint: null,
+    };
+    assert.equal(computeNextPluginSyncDelayMs(oneHourState, nowMs), PLUGIN_BACKOFF_SCHEDULE_MS[0] + 2_000);
+
+    const sixHourState = {
+      ...oneHourState,
+      consecutiveFailures: 2,
+      backoffUntil: nowMs + PLUGIN_BACKOFF_SCHEDULE_MS[1],
+    };
+    assert.equal(computeNextPluginSyncDelayMs(sixHourState, nowMs), PLUGIN_BACKOFF_SCHEDULE_MS[1] + 2_000);
+
+    const upToDateState = {
+      ...oneHourState,
+      status: "up_to_date" as const,
+      consecutiveFailures: 0,
+      backoffUntil: null,
+      lastCheckedAt: nowMs - 10_000,
+    };
+    assert.equal(
+      computeNextPluginSyncDelayMs(upToDateState, nowMs),
+      PLUGIN_SYNC_COOLDOWN_MS - 10_000 + 2_000,
+    );
+    assert.equal(computeNextPluginSyncDelayMs(upToDateState, nowMs, 250), 250);
+  });
+
+  it("PR44 R1 #9: out-of-order overlapping retry completions never overwrite newer state with stale state", async () => {
+    const home = await mkCanonicalTemp("riglock-pr44-r1-9-");
+    try {
+      let callCount = 0;
+      let releaseFirst!: () => void;
+      let firstEntered!: () => void;
+      const firstEnteredP = new Promise<void>((r) => { firstEntered = r; });
+
+      const fake = createFakeOrca([], null);
+      configureWorkerForTests({
+        disableAutoBootstrap: false,
+        env: makeCleanEnv(home),
+        bootstrap: { riglockHome: home, pythonProbe: async () => null },
+        pluginSyncDelayMs: 60_000,
+        pluginSync: {
+          riglockHome: home,
+          env: makeCleanEnv(home),
+          orcaCommand: process.execPath,
+          discoverPlugin: async () => {
+            callCount += 1;
+            if (callCount === 1) {
+              firstEntered();
+              await new Promise<void>((r) => { releaseFirst = r; });
+              return null; // stale failure / no plugin
+            }
+            return { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.3.0", sourceKind: "marketplace" };
+          },
+          upstreamVersionCheck: async () => "0.3.0",
+        },
+      });
+      activate(fake.orca);
+
+      const firstP = fake.request("riglock.retryPluginSync") as Promise<{ status: string; currentVersion: string | null }>;
+      await firstEnteredP;
+
+      const secondRes = (await fake.request("riglock.retryPluginSync")) as { status: string; currentVersion: string | null };
+      assert.equal(secondRes.status, "up_to_date");
+      assert.equal(secondRes.currentVersion, "0.3.0");
+
+      releaseFirst();
+      const firstRes = await firstP;
+      const view = (await fake.request("riglock.getState")) as {
+        pluginSync?: { status: string; currentVersion: string | null };
+      };
+      assert.equal(firstRes.status, "up_to_date", "superseded request must return newest activePluginSync");
+      assert.equal(view.pluginSync?.status, "up_to_date", "stale completion must not clobber newer state");
+      assert.equal(view.pluginSync?.currentVersion, "0.3.0");
+      deactivate();
+    } finally {
+      await rm(home, { recursive: true, force: true });
     }
   });
 });
