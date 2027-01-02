@@ -769,6 +769,28 @@ function startPluginSyncWatch(orca: OrcaWorkerLike, capturedSession: number): vo
   pluginSyncPollTimer.unref();
 }
 
+function reconcileSupersededScheduled(
+  orca: OrcaWorkerLike,
+  capturedSession: number,
+): void {
+  if (capturedSession !== sessionToken) return;
+  const diskState = readPluginSyncState(getRigLockHomeForPluginSync());
+  if (!pluginSyncStateEquals(activePluginSync, diskState)) {
+    activePluginSync = diskState;
+    syncUi(orca);
+  }
+  if (diskState.status === "scheduled") {
+    startPluginSyncWatch(orca, capturedSession);
+  } else if (!pluginSyncTimer && !pluginSyncPollTimer) {
+    const nextDelay = computeNextPluginSyncDelayMs(
+      activePluginSync,
+      Date.now(),
+      runtimeOpts.pluginSyncIntervalMs,
+    );
+    schedulePluginSync(orca, nextDelay);
+  }
+}
+
 function schedulePluginSync(
   orca: OrcaWorkerLike,
   delayMs: number = runtimeOpts.pluginSyncDelayMs ?? PLUGIN_SYNC_DELAY_MS,
@@ -801,6 +823,8 @@ function schedulePluginSync(
           if (res.action === "scheduled" || res.state.status === "scheduled") {
             startPluginSyncWatch(orca, capturedSession);
           }
+        } else if (res.action === "scheduled" || res.state.status === "scheduled") {
+          reconcileSupersededScheduled(orca, capturedSession);
         }
       } catch (err: unknown) {
         orca.log(`plugin sync failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -852,6 +876,8 @@ async function handleRetryPluginSync(orca: OrcaWorkerLike): Promise<PluginSyncSt
         );
         schedulePluginSync(orca, nextDelay);
       }
+    } else if (res.action === "scheduled" || res.state.status === "scheduled") {
+      reconcileSupersededScheduled(orca, capturedSession);
     } else if (!pluginSyncTimer && !pluginSyncPollTimer) {
       const nextDelay = computeNextPluginSyncDelayMs(
         activePluginSync,

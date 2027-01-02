@@ -27,7 +27,6 @@ import {
   parseStableSemver,
   readJsonSafe,
   renameWithRetry,
-  selectReleaseVersions,
   writeJsonAtomic,
   type HttpFetcher,
 } from "./bootstrap.js";
@@ -40,7 +39,8 @@ import {
 export const PLUGIN_ID = "riglock" as const;
 export const PLUGIN_KEY_DEFAULT = "wilson1030.riglock" as const;
 export const PLUGIN_RELEASES_API =
-  "https://api.github.com/repos/Wilson1030/orca-riglock/releases?per_page=20" as const;
+  "https://api.github.com/repos/Wilson1030/riglock/contents/plugins/orca-riglock/orca-plugin.json?ref=main" as const;
+export const PLUGIN_MANIFEST_API = PLUGIN_RELEASES_API;
 export const PLUGIN_SYNC_STATE_FILE = "plugin_sync_state.json" as const;
 export const PLUGIN_UPDATER_LOCK_FILE = "plugin_updater.lock" as const;
 export const PLUGIN_RUNNER_REL = join("run", "plugin-sync-runner.mjs");
@@ -1298,6 +1298,7 @@ export interface PluginSyncOptions {
     env: NodeJS.ProcessEnv,
   ) => Promise<string | null>;
   readonly fetcher?: HttpFetcher;
+  readonly writeTrampoline?: (riglockHome: string) => Promise<string>;
   readonly spawner?: TrampolineSpawner;
   readonly trampolineDelayMs?: number;
   readonly isCancelled?: () => boolean;
@@ -1310,16 +1311,33 @@ export interface PluginSyncResult {
 }
 
 async function defaultUpstreamVersionCheck(
-  currentVersion: string,
+  _currentVersion: string,
   env: NodeJS.ProcessEnv,
   fetcher?: HttpFetcher,
 ): Promise<string | null> {
   const effectiveFetcher = fetcher ?? createDefaultFetcher(env);
   try {
-    const body = await effectiveFetcher(PLUGIN_RELEASES_API, PLUGIN_CHECK_TIMEOUT_MS, MAX_TEXT_BYTES);
-    const parsed = JSON.parse(body.toString("utf8")) as unknown;
-    const selection = selectReleaseVersions(parsed, currentVersion);
-    return selection.latestStable;
+    const body = await effectiveFetcher(PLUGIN_MANIFEST_API, PLUGIN_CHECK_TIMEOUT_MS, MAX_TEXT_BYTES);
+    const payload = JSON.parse(body.toString("utf8")) as unknown;
+    if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+      return null;
+    }
+    const rec = payload as Record<string, unknown>;
+    if (rec.encoding !== "base64" || typeof rec.content !== "string") {
+      return null;
+    }
+    const compact = rec.content.replace(/\s+/g, "");
+    if (!compact || compact.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(compact)) {
+      return null;
+    }
+    const decoded = Buffer.from(compact, "base64").toString("utf8");
+    const manifest = JSON.parse(decoded) as unknown;
+    if (typeof manifest !== "object" || manifest === null || Array.isArray(manifest)) {
+      return null;
+    }
+    const verRaw = (manifest as Record<string, unknown>).version;
+    if (typeof verRaw !== "string") return null;
+    return parseStableSemver(verRaw)?.raw ?? null;
   } catch {
     return null;
   }
@@ -1711,7 +1729,7 @@ export async function runPluginAutoSync(
       return { action: guard.action, state: freshState };
     }
 
-    const runnerPath = await writeTrampolineScript(safePaths.riglockHome);
+    const runnerPath = await (options.writeTrampoline ?? writeTrampolineScript)(safePaths.riglockHome);
     if (isCancelled()) {
       return { action: "skipped", state: freshState };
     }
