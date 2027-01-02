@@ -271,15 +271,10 @@ export function getRigLockHome(env: NodeJS.ProcessEnv = process.env): string {
   return join(homedir(), ".riglock");
 }
 
-export function getTrustedExecutableHome(env: NodeJS.ProcessEnv = process.env): string | null {
-  const override = (env.RIGLOCK_HOME ?? "").trim();
-  if (!override) return join(homedir(), ".riglock");
-  if (override === "~") return homedir();
-  if (override.startsWith("~/") || override.startsWith("~\\")) {
-    return join(homedir(), override.slice(2));
-  }
-  if (isAbsolute(override)) return resolve(override);
-  return null;
+export function getTrustedExecutableHome(env: NodeJS.ProcessEnv = process.env): string {
+  // Keep bootstrap and CLI resolution consistent: relative RIGLOCK_HOME falls back to ~/.riglock,
+  // never resolving against cwd / focused workspace repo.
+  return getRigLockHome(env);
 }
 
 export function getManagedAppDir(riglockHome: string): string {
@@ -1490,6 +1485,8 @@ async function recoverPendingTempBackup(
   python: PythonInvocation,
   healthCheckFn: HealthChecker,
   env: NodeJS.ProcessEnv,
+  mode: "install" | "startup" = "install",
+  nowMs?: number,
 ): Promise<string | null> {
   if (!existsSync(tempBackupDir)) return null;
   if (!isManagedInstall(tempBackupDir)) {
@@ -1504,6 +1501,76 @@ async function recoverPendingTempBackup(
       ? (await runHealthCheckWithCatch(healthCheckFn, python, appDir, readInstalledVersion(appDir) ?? "", env)).ok
       : false;
   if (existingAppHealthy) {
+    if (mode === "startup") {
+      const backupDir = join(riglockHome, "app.prev");
+      if (existsSync(backupDir) && !isManagedInstall(backupDir)) {
+        return "Refusing to overwrite unmarked ~/.riglock/app.prev directory; recoverable backup retained at ~/.riglock/.app.prev.tmp.";
+      }
+      if (!existsSync(tempBackupDir) || !isManagedInstall(tempBackupDir)) {
+        return "Managed marker disappeared from ~/.riglock/.app.prev.tmp during async check; aborting recovery.";
+      }
+      const previousVer = readInstalledVersion(tempBackupDir);
+      const activeVer = readInstalledVersion(appDir);
+      let postOldTrash: string | null = null;
+      if (existsSync(backupDir)) {
+        const candidateTrash = join(riglockHome, `.app.prev.old-${randomUUID()}`);
+        try {
+          await renameWithRetry(backupDir, candidateTrash);
+          postOldTrash = candidateTrash;
+        } catch (err) {
+          return `Failed to rotate existing app.prev during startup recovery (backup retained at ~/.riglock/.app.prev.tmp): ${sanitizeText(err instanceof Error ? err.message : String(err), 240)}`;
+        }
+        if (!isManagedInstall(postOldTrash) || !existsSync(tempBackupDir) || !isManagedInstall(tempBackupDir)) {
+          try {
+            if (!existsSync(backupDir)) {
+              await renameWithRetry(postOldTrash, backupDir);
+            }
+          } catch {
+            // best effort restore
+          }
+          return "Managed marker changed during startup backup rotation; aborting without losing backups.";
+        }
+      }
+      try {
+        await renameWithRetry(tempBackupDir, backupDir);
+      } catch (err) {
+        if (postOldTrash && !existsSync(backupDir) && existsSync(postOldTrash)) {
+          try {
+            await renameWithRetry(postOldTrash, backupDir);
+          } catch {
+            // best effort restore
+          }
+        }
+        return `Failed to rotate .app.prev.tmp to app.prev during startup recovery (backup retained at ~/.riglock/.app.prev.tmp): ${sanitizeText(err instanceof Error ? err.message : String(err), 240)}`;
+      }
+      if (postOldTrash && existsSync(postOldTrash)) {
+        try {
+          await rmDirWithRetry(postOldTrash);
+        } catch {
+          // best effort cleanup of replaced old backup
+        }
+      }
+      if (activeVer) {
+        const journalPath = join(riglockHome, "updater_journal.json");
+        const journal = readJsonSafe(journalPath);
+        journal.previous_version = previousVer ?? activeVer;
+        journal.installed_version = activeVer;
+        journal.last_auto_update_at =
+          typeof journal.last_auto_update_at === "number"
+            ? journal.last_auto_update_at
+            : (nowMs ?? Date.now()) / 1000;
+        journal.rollback_available = isDir(backupDir);
+        journal.rollback_dir = backupDir;
+        journal.last_result = "upgraded";
+        journal.failed_notice = null;
+        try {
+          await writeJsonAtomic(journalPath, journal);
+        } catch {
+          // non-fatal journal write
+        }
+      }
+      return null;
+    }
     return await quarantineAndDeleteManagedDir(riglockHome, tempBackupDir, "~/.riglock/.app.prev.tmp");
   }
   const tmpHealthy = isValidRigLockAppDir(tempBackupDir)
@@ -1718,6 +1785,34 @@ export async function installCoreArchive(
 
     const activeAppExists = existsSync(appDir);
     const activePreviousVersion = activeAppExists ? readInstalledVersion(appDir) : previousVersion;
+
+    // Re-check active version after recovery so recovering a newer backup never gets downgraded.
+    if (options.expectedInstalledVersion !== undefined) {
+      const recoveredInstalled = activeAppExists ? readInstalledVersion(appDir) : null;
+      const recoveredParsed = recoveredInstalled ? parseStableSemver(recoveredInstalled) : null;
+      if (
+        recoveredInstalled !== options.expectedInstalledVersion ||
+        (recoveredParsed !== null && compareSemver(recoveredParsed, parsed) >= 0)
+      ) {
+        return {
+          ok: false,
+          skipped: true,
+          errorCode: "io_error",
+          errorDetail: `Installed version after recovery (${String(recoveredInstalled)}) prevents installing v${ver} (expected ${String(options.expectedInstalledVersion)}); skipping.`,
+        };
+      }
+    }
+    if (activePreviousVersion !== previousVersion && activePreviousVersion) {
+      const recoveredParsed = parseStableSemver(activePreviousVersion);
+      if (recoveredParsed && compareSemver(recoveredParsed, parsed) >= 0) {
+        return {
+          ok: false,
+          skipped: true,
+          errorCode: "io_error",
+          errorDetail: `Recovered installed version v${activePreviousVersion} is already >= target v${ver}; skipping downgrade.`,
+        };
+      }
+    }
 
     // Rotate existing app.prev out atomically OUTSIDE stageRoot BEFORE touching app,
     // so a locked app.prev aborts cleanly before moving app AND finally stage cleanup
@@ -2043,10 +2138,69 @@ export async function ensureRigLockReady(options: BootstrapOptions = {}): Promis
     );
   }
 
-  // Priority 2: Managed ~/.riglock/app (fast-path when no pending .app.prev.tmp recovery exists)
+  // Priority 2a: Offline startup recovery for pending .app.prev.tmp before validity / PATH / opt-out checks
   const pendingTmpBackup = join(riglockHome, ".app.prev.tmp");
-  if (isValidRigLockAppDir(managedDir)) {
+  let probedManagedPython: PythonInvocation | null | undefined;
+  if (existsSync(pendingTmpBackup) && !findEnclosingGitRoot(riglockHome)) {
     const py = await (options.pythonProbe ?? ((e, p) => probePython(e, p, !options.force)))(env, platform);
+    probedManagedPython = py;
+    if (!py) {
+      return notify(
+        makeBootstrapState({
+          phase: "python_missing",
+          installSource:
+            isValidRigLockAppDir(managedDir) || isManagedInstall(pendingTmpBackup) ? "managed" : "none",
+          pythonCommandHint: getPythonInstallHint(platform),
+          message: "Python 3.10+ is required to run RigLock.",
+        }),
+      );
+    }
+    const lock = await acquireUpdaterLock(join(riglockHome, "updater.lock"), py, env);
+    if (!lock) {
+      return notify(
+        makeBootstrapState({
+          phase: "error",
+          installSource: isValidRigLockAppDir(managedDir) ? "managed" : "none",
+          errorCode: "io_error",
+          errorDetail: "Another RigLock update is already in progress while recovering .app.prev.tmp.",
+          message: "Recovery pending (lock busy).",
+        }),
+      );
+    }
+    let recoverErr: string | null = null;
+    try {
+      recoverErr = await recoverPendingTempBackup(
+        riglockHome,
+        managedDir,
+        pendingTmpBackup,
+        py,
+        options.healthCheck ?? defaultHealthCheck,
+        env,
+        "startup",
+        options.nowMs,
+      );
+    } finally {
+      await lock.release();
+    }
+    if (recoverErr) {
+      return notify(
+        makeBootstrapState({
+          phase: "error",
+          installSource: isValidRigLockAppDir(managedDir) ? "managed" : "none",
+          errorCode: "io_error",
+          errorDetail: recoverErr,
+          message: "Pending recovery failed.",
+        }),
+      );
+    }
+  }
+
+  // Priority 2b: Managed ~/.riglock/app (fast-path when no pending .app.prev.tmp recovery exists)
+  if (isValidRigLockAppDir(managedDir)) {
+    const py =
+      probedManagedPython !== undefined
+        ? probedManagedPython
+        : await (options.pythonProbe ?? ((e, p) => probePython(e, p, !options.force)))(env, platform);
     if (!py) {
       return notify(
         makeBootstrapState({
@@ -2056,44 +2210,6 @@ export async function ensureRigLockReady(options: BootstrapOptions = {}): Promis
           message: "Python 3.10+ is required to run RigLock.",
         }),
       );
-    }
-    if (existsSync(pendingTmpBackup) && !findEnclosingGitRoot(riglockHome)) {
-      const lock = await acquireUpdaterLock(join(riglockHome, "updater.lock"), py, env);
-      if (!lock) {
-        return notify(
-          makeBootstrapState({
-            phase: "error",
-            installSource: "managed",
-            errorCode: "io_error",
-            errorDetail: "Another RigLock update is already in progress while recovering .app.prev.tmp.",
-            message: "Recovery pending (lock busy).",
-          }),
-        );
-      }
-      let recoverErr: string | null = null;
-      try {
-        recoverErr = await recoverPendingTempBackup(
-          riglockHome,
-          managedDir,
-          pendingTmpBackup,
-          py,
-          options.healthCheck ?? defaultHealthCheck,
-          env,
-        );
-      } finally {
-        await lock.release();
-      }
-      if (recoverErr) {
-        return notify(
-          makeBootstrapState({
-            phase: "error",
-            installSource: "managed",
-            errorCode: "io_error",
-            errorDetail: recoverErr,
-            message: "Pending recovery failed.",
-          }),
-        );
-      }
     }
     return notify(
       makeBootstrapState({
@@ -2311,10 +2427,19 @@ export async function runCoreAutoSync(options: BootstrapOptions = {}): Promise<C
 
   const statePath = join(riglockHome, "update_state.json");
   const state = readJsonSafe(statePath);
+  if (state.update_check === false) {
+    return {
+      action: "skipped",
+      currentVersion,
+      targetVersion: null,
+      upgradeOffer: null,
+      errorCode: null,
+      errorDetail: null,
+    };
+  }
   const lastCheckedSec = typeof state.last_checked_at === "number" ? state.last_checked_at : null;
   const cachedLatest = typeof state.latest_version === "string" ? state.latest_version : null;
   const cachedPatch = typeof state.latest_patch_version === "string" ? state.latest_patch_version : null;
-  const pinnedVersion = state.pinned_version;
   const cacheFresh =
     !options.force &&
     lastCheckedSec !== null &&
@@ -2379,7 +2504,7 @@ export async function runCoreAutoSync(options: BootstrapOptions = {}): Promise<C
       errorDetail: null,
     };
   }
-  const freshPinned = effectiveState.pinned_version ?? pinnedVersion;
+  const freshPinned = effectiveState.pinned_version;
 
   const curParsed = parseStableSemver(freshInstalled);
   const stableParsed = selection.latestStable ? parseStableSemver(selection.latestStable) : null;

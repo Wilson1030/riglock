@@ -2,9 +2,14 @@ import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import {
   clearPythonProbeCache,
+  compareSemver,
   ensureRigLockReady,
+  getManagedAppDir,
+  getRigLockHome,
   installCoreArchive,
   makeBootstrapState,
+  parseStableSemver,
+  readInstalledVersion,
   runCoreAutoSync,
   type BootstrapOptions,
 } from "./bootstrap.js";
@@ -678,6 +683,12 @@ function runBootstrapSequence(orca: OrcaWorkerLike, force = false): Promise<Boot
   return task;
 }
 
+function readManagedVersionFromDisk(): string | null {
+  const env = runtimeOpts.env ?? process.env;
+  const riglockHome = runtimeOpts.bootstrap?.riglockHome ?? getRigLockHome(env);
+  return readInstalledVersion(getManagedAppDir(riglockHome));
+}
+
 function scheduleCoreSync(orca: OrcaWorkerLike): void {
   if (coreSyncTimer) {
     clearTimeout(coreSyncTimer);
@@ -689,10 +700,15 @@ function scheduleCoreSync(orca: OrcaWorkerLike): void {
     coreSyncTimer = null;
     if (capturedSession !== sessionToken) return;
     void (async () => {
-      // CR #8: Skip managed auto-sync entirely when active source is not managed (e.g. RIGLOCK_APP_DIR / PATH).
-      if (activeBootstrap.installSource !== "managed") return;
+      if (bootstrapInFlight) {
+        await bootstrapInFlight;
+      }
+      if (capturedSession !== sessionToken) return;
+      // CR #5 + CR #8 + Astra #2: Only sync when bootstrap settled in ready + managed state.
+      if (activeBootstrap.phase !== "ready" || activeBootstrap.installSource !== "managed") return;
       const mode = await readAutoUpdateMode(orca);
       if (capturedSession !== sessionToken) return;
+      if (activeBootstrap.phase !== "ready" || activeBootstrap.installSource !== "managed") return;
       const syncRes = await runCoreAutoSync({
         env: runtimeOpts.env ?? process.env,
         ...runtimeOpts.bootstrap,
@@ -732,17 +748,61 @@ async function handleUpgradeCore(orca: OrcaWorkerLike, input: unknown): Promise<
   if (activeBootstrap.installSource !== "managed") {
     return activeBootstrap;
   }
-  const req = (input && typeof input === "object" ? input : {}) as { targetVersion?: unknown };
-  const target =
-    typeof req.targetVersion === "string" && req.targetVersion.trim()
-      ? req.targetVersion.trim()
-      : activeBootstrap.upgradeOffer?.targetVersion ?? "";
-  if (!target) {
-    return activeBootstrap;
-  }
-  const capturedSession = sessionToken;
   const previousVersion = activeBootstrap.version;
   const previousOffer = activeBootstrap.upgradeOffer;
+  const req = (input && typeof input === "object" ? input : {}) as { targetVersion?: unknown };
+  const rawTarget =
+    typeof req.targetVersion === "string" && req.targetVersion.trim()
+      ? req.targetVersion.trim()
+      : previousOffer?.targetVersion ?? "";
+  if (!rawTarget) {
+    return activeBootstrap;
+  }
+
+  // CR #6: Validate target matches current offer (when present) and is strictly newer than installed version.
+  const isOfferNewer = (ver: string | null, offer: typeof previousOffer): boolean => {
+    if (!ver || !offer) return false;
+    const curP = parseStableSemver(ver);
+    const tgtP = parseStableSemver(offer.targetVersion);
+    return Boolean(curP && tgtP && compareSemver(tgtP, curP) > 0);
+  };
+  if (previousOffer && rawTarget !== previousOffer.targetVersion) {
+    const diskVer = readManagedVersionFromDisk();
+    activeBootstrap = {
+      ...activeBootstrap,
+      version: diskVer,
+      upgradeOffer:
+        diskVer && isOfferNewer(diskVer, previousOffer)
+          ? { currentVersion: diskVer, targetVersion: previousOffer.targetVersion }
+          : null,
+    };
+    syncUi(orca);
+    return activeBootstrap;
+  }
+
+  const target = rawTarget;
+  const diskVersion = readManagedVersionFromDisk();
+  const effectiveInstalled = diskVersion ?? previousOffer?.currentVersion ?? previousVersion;
+  const targetParsed = parseStableSemver(target);
+  const installedParsed = effectiveInstalled ? parseStableSemver(effectiveInstalled) : null;
+  if (!targetParsed || !installedParsed || compareSemver(targetParsed, installedParsed) <= 0) {
+    activeBootstrap = {
+      ...activeBootstrap,
+      phase: diskVersion ? "ready" : activeBootstrap.phase,
+      version: diskVersion ?? previousVersion,
+      upgradeOffer:
+        diskVersion && isOfferNewer(diskVersion, previousOffer) && previousOffer
+          ? { currentVersion: diskVersion, targetVersion: previousOffer.targetVersion }
+          : null,
+      errorCode: diskVersion ? null : activeBootstrap.errorCode,
+      errorDetail: diskVersion ? null : activeBootstrap.errorDetail,
+      message: diskVersion ? "Ready" : activeBootstrap.message,
+    };
+    syncUi(orca);
+    return activeBootstrap;
+  }
+
+  const capturedSession = sessionToken;
   activeBootstrap = {
     ...activeBootstrap,
     phase: "installing",
@@ -759,14 +819,33 @@ async function handleUpgradeCore(orca: OrcaWorkerLike, input: unknown): Promise<
       const res = await installCoreArchive(target, {
         env: runtimeOpts.env ?? process.env,
         ...runtimeOpts.bootstrap,
+        expectedInstalledVersion: previousOffer?.currentVersion ?? previousVersion ?? undefined,
       });
       if (capturedSession !== sessionToken) return activeBootstrap;
       if (!res.ok) {
+        const actualVersion = readManagedVersionFromDisk();
+        if (res.skipped) {
+          activeBootstrap = makeBootstrapState({
+            phase: "ready",
+            version: actualVersion,
+            installSource: "managed",
+            message: "Ready",
+            upgradeOffer: null,
+          });
+          activeCliMissing = false;
+          syncUi(orca);
+          return activeBootstrap;
+        }
+        const actualParsed = actualVersion ? parseStableSemver(actualVersion) : null;
+        const alreadyInstalledOrNewer = Boolean(
+          actualParsed && compareSemver(actualParsed, targetParsed) >= 0,
+        );
         activeBootstrap = {
           ...activeBootstrap,
           phase: "error",
-          version: previousVersion,
-          upgradeOffer: previousOffer,
+          installSource: "managed",
+          version: actualVersion,
+          upgradeOffer: alreadyInstalledOrNewer ? null : previousOffer,
           errorCode: res.errorCode,
           errorDetail: res.errorDetail,
           message: `Upgrade to v${target} failed (${res.errorCode}).`,
@@ -782,6 +861,25 @@ async function handleUpgradeCore(orca: OrcaWorkerLike, input: unknown): Promise<
         upgradeOffer: null,
       });
       activeCliMissing = false;
+      syncUi(orca);
+      return activeBootstrap;
+    } catch (err: unknown) {
+      if (capturedSession !== sessionToken) return activeBootstrap;
+      const actualVersion = readManagedVersionFromDisk();
+      const actualParsed = actualVersion ? parseStableSemver(actualVersion) : null;
+      const alreadyInstalledOrNewer = Boolean(
+        actualParsed && compareSemver(actualParsed, targetParsed) >= 0,
+      );
+      activeBootstrap = {
+        ...activeBootstrap,
+        phase: "error",
+        installSource: "managed",
+        version: actualVersion,
+        upgradeOffer: alreadyInstalledOrNewer ? null : previousOffer,
+        errorCode: "io_error",
+        errorDetail: err instanceof Error ? err.message : String(err),
+        message: `Upgrade to v${target} failed (io_error).`,
+      };
       syncUi(orca);
       return activeBootstrap;
     } finally {
