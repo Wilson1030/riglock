@@ -1,12 +1,14 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import {
+  CACHE_TTL_MS,
   clearPythonProbeCache,
   compareSemver,
   ensureRigLockReady,
   getManagedAppDir,
   getRigLockHome,
   installCoreArchive,
+  isValidRigLockAppDir,
   makeBootstrapState,
   parseStableSemver,
   readInstalledVersion,
@@ -70,6 +72,7 @@ export interface WorkerRuntimeOptions extends RunnerOptions {
   readonly canonicalize?: (path: string) => string | null;
   readonly bootstrap?: BootstrapOptions;
   readonly coreSyncDelayMs?: number;
+  readonly coreSyncIntervalMs?: number;
   readonly disableAutoBootstrap?: boolean;
 }
 
@@ -683,59 +686,93 @@ function runBootstrapSequence(orca: OrcaWorkerLike, force = false): Promise<Boot
   return task;
 }
 
-function readManagedVersionFromDisk(): string | null {
+function getManagedAppDirForWorker(): string {
   const env = runtimeOpts.env ?? process.env;
   const riglockHome = runtimeOpts.bootstrap?.riglockHome ?? getRigLockHome(env);
-  return readInstalledVersion(getManagedAppDir(riglockHome));
+  return getManagedAppDir(riglockHome);
 }
 
-function scheduleCoreSync(orca: OrcaWorkerLike): void {
+function readManagedVersionFromDisk(): string | null {
+  return readInstalledVersion(getManagedAppDirForWorker());
+}
+
+function scheduleCoreSync(
+  orca: OrcaWorkerLike,
+  delayMs: number = runtimeOpts.coreSyncDelayMs ?? CORE_SYNC_DELAY_MS,
+): void {
   if (coreSyncTimer) {
     clearTimeout(coreSyncTimer);
     coreSyncTimer = null;
   }
   const capturedSession = sessionToken;
-  const delayMs = runtimeOpts.coreSyncDelayMs ?? CORE_SYNC_DELAY_MS;
   coreSyncTimer = setTimeout(() => {
     coreSyncTimer = null;
     if (capturedSession !== sessionToken) return;
     void (async () => {
-      if (bootstrapInFlight) {
-        await bootstrapInFlight;
+      try {
+        if (bootstrapInFlight) {
+          await bootstrapInFlight;
+        }
+        if (capturedSession !== sessionToken) return;
+        // CR #5 + CR #8 + Astra #2: Only sync when bootstrap settled in ready + managed state.
+        if (activeBootstrap.phase !== "ready" || activeBootstrap.installSource !== "managed") return;
+        const mode = await readAutoUpdateMode(orca);
+        if (capturedSession !== sessionToken) return;
+        if (activeBootstrap.phase !== "ready" || activeBootstrap.installSource !== "managed") return;
+        const syncRes = await runCoreAutoSync({
+          env: runtimeOpts.env ?? process.env,
+          ...runtimeOpts.bootstrap,
+          autoUpdateMode: mode,
+        });
+        if (capturedSession !== sessionToken) return;
+        // CR #8: Do not overwrite active version / upgradeOffer when running a non-managed source (e.g. RIGLOCK_APP_DIR / PATH).
+        if (activeBootstrap.installSource !== "managed") return;
+        if (syncRes.action === "upgraded" && syncRes.targetVersion) {
+          activeBootstrap = {
+            ...activeBootstrap,
+            phase: "ready",
+            version: syncRes.targetVersion,
+            upgradeOffer: syncRes.upgradeOffer,
+            message: "Ready",
+          };
+          syncUi(orca);
+        } else if (syncRes.action === "skipped") {
+          // CR #3: Re-check managed version on disk on skipped sync without clobbering in-flight manual upgrades.
+          if (activeBootstrap.phase === "ready") {
+            const diskVersion = readManagedVersionFromDisk();
+            if (diskVersion && diskVersion !== activeBootstrap.version) {
+              const curOffer = activeBootstrap.upgradeOffer;
+              const diskParsed = parseStableSemver(diskVersion);
+              const tgtParsed = curOffer ? parseStableSemver(curOffer.targetVersion) : null;
+              const nextOffer =
+                curOffer && diskParsed && tgtParsed && compareSemver(tgtParsed, diskParsed) > 0
+                  ? { currentVersion: diskVersion, targetVersion: curOffer.targetVersion }
+                  : null;
+              activeBootstrap = {
+                ...activeBootstrap,
+                version: diskVersion,
+                upgradeOffer: nextOffer,
+                message: "Ready",
+              };
+              syncUi(orca);
+            }
+          }
+        } else if (syncRes.upgradeOffer) {
+          activeBootstrap = {
+            ...activeBootstrap,
+            upgradeOffer: syncRes.upgradeOffer,
+          };
+          syncUi(orca);
+        }
+      } catch (err: unknown) {
+        orca.log(`core sync failed: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        // CR #2: Reschedule next periodic check (default 24h) only for the still-active session.
+        if (capturedSession === sessionToken) {
+          scheduleCoreSync(orca, runtimeOpts.coreSyncIntervalMs ?? CACHE_TTL_MS);
+        }
       }
-      if (capturedSession !== sessionToken) return;
-      // CR #5 + CR #8 + Astra #2: Only sync when bootstrap settled in ready + managed state.
-      if (activeBootstrap.phase !== "ready" || activeBootstrap.installSource !== "managed") return;
-      const mode = await readAutoUpdateMode(orca);
-      if (capturedSession !== sessionToken) return;
-      if (activeBootstrap.phase !== "ready" || activeBootstrap.installSource !== "managed") return;
-      const syncRes = await runCoreAutoSync({
-        env: runtimeOpts.env ?? process.env,
-        ...runtimeOpts.bootstrap,
-        autoUpdateMode: mode,
-      });
-      if (capturedSession !== sessionToken) return;
-      // CR #8: Do not overwrite active version / upgradeOffer when running a non-managed source (e.g. RIGLOCK_APP_DIR / PATH).
-      if (activeBootstrap.installSource !== "managed") return;
-      if (syncRes.action === "upgraded" && syncRes.targetVersion) {
-        activeBootstrap = {
-          ...activeBootstrap,
-          phase: "ready",
-          version: syncRes.targetVersion,
-          upgradeOffer: syncRes.upgradeOffer,
-          message: "Ready",
-        };
-        syncUi(orca);
-      } else if (syncRes.upgradeOffer) {
-        activeBootstrap = {
-          ...activeBootstrap,
-          upgradeOffer: syncRes.upgradeOffer,
-        };
-        syncUi(orca);
-      }
-    })().catch((err: unknown) => {
-      orca.log(`core sync failed: ${err instanceof Error ? err.message : String(err)}`);
-    });
+    })();
   }, delayMs);
   coreSyncTimer.unref();
 }
@@ -824,7 +861,9 @@ async function handleUpgradeCore(orca: OrcaWorkerLike, input: unknown): Promise<
       if (capturedSession !== sessionToken) return activeBootstrap;
       if (!res.ok) {
         const actualVersion = readManagedVersionFromDisk();
-        if (res.skipped) {
+        const actualValid = isValidRigLockAppDir(getManagedAppDirForWorker());
+        // CR #4: Never publish ready/version=null when app is missing or invalid on disk.
+        if (res.skipped && actualVersion !== null && actualValid) {
           activeBootstrap = makeBootstrapState({
             phase: "ready",
             version: actualVersion,
@@ -840,6 +879,9 @@ async function handleUpgradeCore(orca: OrcaWorkerLike, input: unknown): Promise<
         const alreadyInstalledOrNewer = Boolean(
           actualParsed && compareSemver(actualParsed, targetParsed) >= 0,
         );
+        if (!actualValid || actualVersion === null) {
+          activeCliMissing = true;
+        }
         activeBootstrap = {
           ...activeBootstrap,
           phase: "error",

@@ -194,6 +194,7 @@ export interface BootstrapOptions {
   readonly fetcher?: HttpFetcher;
   readonly pythonProbe?: (env: NodeJS.ProcessEnv, platform: NodeJS.Platform) => Promise<PythonInvocation | null>;
   readonly healthCheck?: HealthChecker;
+  readonly removeDir?: (target: string) => Promise<void>;
   readonly targetVersion?: string;
   readonly expectedInstalledVersion?: string;
   readonly nowMs?: number;
@@ -1426,6 +1427,7 @@ async function quarantineAndDeleteManagedDir(
   riglockHome: string,
   target: string,
   label: string,
+  removeDirFn: (dir: string) => Promise<void> = rmDirWithRetry,
 ): Promise<string | null> {
   if (!existsSync(target)) return null;
   if (!isManagedInstall(target)) {
@@ -1446,16 +1448,10 @@ async function quarantineAndDeleteManagedDir(
     return `Managed marker disappeared from ${label} during async check; restored original directory untouched.`;
   }
   try {
-    await rmDirWithRetry(quarantine);
-  } catch (err) {
-    try {
-      if (!existsSync(target)) {
-        await renameWithRetry(quarantine, target);
-      }
-    } catch {
-      // best effort restore
-    }
-    return `Failed to remove quarantined ${label}: ${sanitizeText(err instanceof Error ? err.message : String(err), 240)}`;
+    await removeDirFn(quarantine);
+  } catch {
+    // Once target is vacated and deletion started, never rename a partially deleted
+    // (possibly unmarked) directory back to target; leave it outside managed paths.
   }
   return null;
 }
@@ -1492,6 +1488,7 @@ async function recoverPendingTempBackup(
   env: NodeJS.ProcessEnv,
   mode: "install" | "startup" = "install",
   nowMs?: number,
+  removeDirFn: (dir: string) => Promise<void> = rmDirWithRetry,
 ): Promise<RecoveryResult> {
   const fail = (error: string): RecoveryResult => ({ error, restored: false });
   if (!existsSync(tempBackupDir)) return { error: null, restored: false };
@@ -1577,7 +1574,12 @@ async function recoverPendingTempBackup(
       }
       return { error: null, restored: false };
     }
-    const delErr = await quarantineAndDeleteManagedDir(riglockHome, tempBackupDir, "~/.riglock/.app.prev.tmp");
+    const delErr = await quarantineAndDeleteManagedDir(
+      riglockHome,
+      tempBackupDir,
+      "~/.riglock/.app.prev.tmp",
+      removeDirFn,
+    );
     return { error: delErr, restored: false };
   }
   const tmpHealthy = isValidRigLockAppDir(tempBackupDir)
@@ -1590,7 +1592,7 @@ async function recoverPendingTempBackup(
     return fail("Managed marker disappeared from ~/.riglock/.app.prev.tmp during async check; aborting recovery.");
   }
   if (existsSync(appDir)) {
-    const delAppErr = await quarantineAndDeleteManagedDir(riglockHome, appDir, "~/.riglock/app");
+    const delAppErr = await quarantineAndDeleteManagedDir(riglockHome, appDir, "~/.riglock/app", removeDirFn);
     if (delAppErr) return fail(delAppErr);
   }
   if (!existsSync(tempBackupDir) || !isManagedInstall(tempBackupDir)) {
@@ -1639,6 +1641,7 @@ export async function installCoreArchive(
   const fetcher = options.fetcher ?? createDefaultFetcher(env);
   const pythonProbeFn = options.pythonProbe ?? ((e, p) => probePython(e, p, true));
   const healthCheckFn = options.healthCheck ?? defaultHealthCheck;
+  const removeDirFn = options.removeDir ?? rmDirWithRetry;
 
   const gitRoot = findEnclosingGitRoot(riglockHome);
   if (gitRoot) {
@@ -1785,6 +1788,9 @@ export async function installCoreArchive(
       python,
       healthCheckFn,
       env,
+      "install",
+      undefined,
+      removeDirFn,
     );
     if (recovery.error) {
       return { ok: false, errorCode: "io_error", errorDetail: recovery.error };
@@ -1875,19 +1881,47 @@ export async function installCoreArchive(
 
     const rollbackFromDisplaced = async (): Promise<{ restored: boolean; valid: boolean }> => {
       let removeFailed = false;
-      if (placedNewApp && existsSync(appDir) && isManagedInstall(appDir)) {
-        try {
-          rmSync(appDir, { recursive: true, force: true });
-          placedNewApp = false;
-        } catch {
+      let discardPath: string | null = null;
+      if (placedNewApp && existsSync(appDir)) {
+        if (!isManagedInstall(appDir)) {
           removeFailed = true;
+        } else {
+          const candidateDiscard = join(riglockHome, `.app.discard.${randomUUID()}`);
+          try {
+            await renameWithRetry(appDir, candidateDiscard);
+            if (!isManagedInstall(candidateDiscard)) {
+              try {
+                if (!existsSync(appDir)) {
+                  await renameWithRetry(candidateDiscard, appDir);
+                }
+              } catch {
+                // best effort restore of unmarked directory
+              }
+              removeFailed = true;
+            } else {
+              discardPath = candidateDiscard;
+              placedNewApp = false;
+            }
+          } catch {
+            removeFailed = true;
+          }
         }
       }
+      const cleanupDiscard = async (): Promise<void> => {
+        if (discardPath && existsSync(discardPath)) {
+          try {
+            await removeDirFn(discardPath);
+          } catch {
+            // Best-effort cleanup outside managed paths; never block rollback or leave unmarked app.
+          }
+        }
+      };
       if (!removeFailed && displacedPath && existsSync(displacedPath)) {
         try {
           await renameWithRetry(displacedPath, appDir);
           displacedPath = null;
           await restoreOldBackupIfMoved();
+          await cleanupDiscard();
           const rbCheck =
             isValidRigLockAppDir(appDir)
               ? await runHealthCheckSafe(appDir, readInstalledVersion(appDir) ?? "")
@@ -1895,10 +1929,12 @@ export async function installCoreArchive(
           return { restored: true, valid: rbCheck.ok };
         } catch {
           await restoreOldBackupIfMoved();
+          await cleanupDiscard();
           return { restored: false, valid: false };
         }
       }
       await restoreOldBackupIfMoved();
+      await cleanupDiscard();
       if (removeFailed) {
         return { restored: false, valid: false };
       }
@@ -2186,6 +2222,7 @@ export async function ensureRigLockReady(options: BootstrapOptions = {}): Promis
         env,
         "startup",
         options.nowMs,
+        options.removeDir ?? rmDirWithRetry,
       );
     } finally {
       await lock.release();
