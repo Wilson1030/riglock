@@ -86,14 +86,18 @@ export interface WorkerRuntimeOptions extends RunnerOptions {
   readonly pluginSyncDelayMs?: number;
   readonly pluginSyncIntervalMs?: number;
   readonly pluginSyncPollIntervalMs?: number;
+  readonly pluginSyncPollSlowIntervalMs?: number;
+  readonly pluginSyncPollFastPhaseMs?: number;
   readonly pluginSyncPollTimeoutMs?: number;
   readonly disableAutoBootstrap?: boolean;
 }
 
 const CORE_SYNC_DELAY_MS = 5_000;
 const PLUGIN_SYNC_DELAY_MS = 10_000;
-const PLUGIN_SYNC_POLL_INTERVAL_MS = 200;
-const PLUGIN_SYNC_POLL_TIMEOUT_MS = 10_000;
+const PLUGIN_SYNC_POLL_FAST_INTERVAL_MS = 200;
+const PLUGIN_SYNC_POLL_FAST_PHASE_MS = 5_000;
+const PLUGIN_SYNC_POLL_SLOW_INTERVAL_MS = 1_000;
+const PLUGIN_SYNC_POLL_TIMEOUT_MS = 135_000;
 
 let runtimeOpts: WorkerRuntimeOptions = {};
 
@@ -701,9 +705,12 @@ function pluginSyncStateEquals(a: PluginSyncState, b: PluginSyncState): boolean 
 
 function startPluginSyncWatch(orca: OrcaWorkerLike, capturedSession: number): void {
   stopPluginSyncWatch();
-  const intervalMs = runtimeOpts.pluginSyncPollIntervalMs ?? PLUGIN_SYNC_POLL_INTERVAL_MS;
+  const fastIntervalMs = runtimeOpts.pluginSyncPollIntervalMs ?? PLUGIN_SYNC_POLL_FAST_INTERVAL_MS;
+  const slowIntervalMs = runtimeOpts.pluginSyncPollSlowIntervalMs ?? PLUGIN_SYNC_POLL_SLOW_INTERVAL_MS;
+  const fastPhaseMs = runtimeOpts.pluginSyncPollFastPhaseMs ?? PLUGIN_SYNC_POLL_FAST_PHASE_MS;
   const timeoutMs = runtimeOpts.pluginSyncPollTimeoutMs ?? PLUGIN_SYNC_POLL_TIMEOUT_MS;
-  const deadline = Date.now() + timeoutMs;
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
 
   const tick = (): void => {
     pluginSyncPollTimer = null;
@@ -713,14 +720,16 @@ function startPluginSyncWatch(orca: OrcaWorkerLike, capturedSession: number): vo
       activePluginSync = diskState;
       syncUi(orca);
     }
-    if (diskState.status !== "scheduled" || Date.now() >= deadline) {
+    const now = Date.now();
+    if (diskState.status !== "scheduled" || now >= deadline) {
       return;
     }
-    pluginSyncPollTimer = setTimeout(tick, intervalMs);
+    const nextInterval = now - startedAt < fastPhaseMs ? fastIntervalMs : slowIntervalMs;
+    pluginSyncPollTimer = setTimeout(tick, nextInterval);
     pluginSyncPollTimer.unref();
   };
 
-  pluginSyncPollTimer = setTimeout(tick, intervalMs);
+  pluginSyncPollTimer = setTimeout(tick, fastIntervalMs);
   pluginSyncPollTimer.unref();
 }
 

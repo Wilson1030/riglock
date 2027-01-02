@@ -5640,7 +5640,18 @@ describe("pluginSync detached trampoline & renamed ID", () => {
       await mkdir(home, { recursive: true });
       await mkdir(join(targetRepo, ".git"), { recursive: true });
       const linkType = process.platform === "win32" ? "junction" : "dir";
-      await symlink(targetRepo, join(home, "run"), linkType);
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        try {
+          await symlink(targetRepo, join(home, "run"), linkType);
+          break;
+        } catch (err) {
+          const code = String((err as NodeJS.ErrnoException)?.code ?? "");
+          if ((code !== "EBUSY" && code !== "EPERM" && code !== "EACCES") || attempt === 4) {
+            throw err;
+          }
+          await new Promise((r) => setTimeout(r, 50 * (attempt + 1)));
+        }
+      }
 
       let spawned = false;
       const res = await runPluginAutoSync({
@@ -6074,6 +6085,218 @@ describe("pluginSync detached trampoline & renamed ID", () => {
       });
       assert.equal(missingRes.action, "skipped");
       assert.equal(missingRes.state.manualHint, PLUGIN_MANUAL_UPDATE_HINT);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it("P1 #3 round 2: staggered preflight races (exit 0, exit 1, offline after exit 3) and async spawn error recovery", async () => {
+    const tmp = await mkCanonicalTemp("riglock-psync-stagger-");
+    try {
+      const makeMockOrca = async (dir: string, name: string, mode: "ok" | "fail" | "approval", callsFile: string) => {
+        const script = join(dir, name);
+        const body =
+          mode === "ok"
+            ? [
+                "import { appendFileSync } from 'node:fs';",
+                `appendFileSync(${JSON.stringify(callsFile)}, process.argv.slice(2).join(' ') + '\\n', 'utf8');`,
+                "console.log(JSON.stringify({ ok: true, result: { version: '0.3.0' } }));",
+                "process.exit(0);",
+              ]
+            : mode === "fail"
+              ? [
+                  "import { appendFileSync } from 'node:fs';",
+                  `appendFileSync(${JSON.stringify(callsFile)}, process.argv.slice(2).join(' ') + '\\n', 'utf8');`,
+                  "console.error('network error');",
+                  "process.exit(1);",
+                ]
+              : [
+                  "import { appendFileSync } from 'node:fs';",
+                  `appendFileSync(${JSON.stringify(callsFile)}, process.argv.slice(2).join(' ') + '\\n', 'utf8');`,
+                  "console.log(JSON.stringify({ ok: false, error: { code: 'approval_required', data: { version: '0.3.0', command: 'orca plugin update wilson1030.riglock --approve ap1-stagger', grants: ['storage:own'] } } }));",
+                  "process.exit(3);",
+                ];
+        await writeFile(script, body.join("\n"), "utf8");
+        return script;
+      };
+
+      const runStagger = async (label: string, mode: "ok" | "fail" | "approval", bUpstream: string | null) => {
+        const home = join(tmp, label);
+        await mkdir(home, { recursive: true });
+        const callsFile = join(home, "calls.log");
+        const mockOrca = await makeMockOrca(home, `mock-${label}.mjs`, mode, callsFile);
+
+        let releaseB!: () => void;
+        let bEntered!: () => void;
+        const bEnteredP = new Promise<void>((r) => { bEntered = r; });
+
+        const reqB = runPluginAutoSync({
+          env: makeCleanEnv(home),
+          riglockHome: home,
+          orcaCommand: process.execPath,
+          orcaPrefixArgs: [mockOrca],
+          installedPlugin: { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.2.0", sourceKind: "marketplace" },
+          upstreamVersionCheck: async () => {
+            bEntered();
+            await new Promise<void>((r) => { releaseB = r; });
+            return bUpstream;
+          },
+          trampolineDelayMs: 0,
+        });
+        await bEnteredP;
+
+        const reqA = await runPluginAutoSync({
+          env: makeCleanEnv(home),
+          riglockHome: home,
+          orcaCommand: process.execPath,
+          orcaPrefixArgs: [mockOrca],
+          installedPlugin: { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.2.0", sourceKind: "marketplace" },
+          upstreamVersionCheck: async () => "0.3.0",
+          trampolineDelayMs: 0,
+        });
+        assert.equal(reqA.action, "scheduled", label);
+
+        const expectedStatus = mode === "ok" ? "updated" : mode === "fail" ? "error" : "approval_required";
+        await waitForRunnerState(home, (s) => s.status === expectedStatus);
+        // Ensure lock is released before releasing staggered request B
+        const lockPath = join(home, PLUGIN_UPDATER_LOCK_FILE);
+        const lockDeadline = Date.now() + 2_000;
+        while (existsSync(lockPath) && Date.now() < lockDeadline) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+
+        releaseB();
+        const resB = await reqB;
+        const calls = existsSync(callsFile)
+          ? readFileSync(callsFile, "utf8").trim().split(/\r?\n/).filter(Boolean)
+          : [];
+        const finalState = readPluginSyncState(home);
+        return { resB, calls, finalState };
+      };
+
+      // (a) Staggered late request after exit 0: only 1 update call, stays updated
+      const raceOk = await runStagger("ok", "ok", "0.3.0");
+      assert.equal(raceOk.calls.length, 1);
+      assert.equal(raceOk.finalState.status, "updated");
+      assert.equal(raceOk.finalState.currentVersion, "0.3.0");
+      assert.notEqual(raceOk.resB.action, "scheduled");
+
+      // (b) Staggered late request after exit 1: must NOT overwrite error with scheduled
+      const raceFail = await runStagger("fail", "fail", "0.3.0");
+      assert.equal(raceFail.calls.length, 1);
+      assert.equal(raceFail.finalState.status, "error");
+      assert.equal(raceFail.finalState.consecutiveFailures, 1);
+      assert.notEqual(raceFail.resB.action, "scheduled");
+
+      // (c) Staggered late offline preflight after exit 3: preserves approval_required
+      const raceOffline = await runStagger("offline", "approval", null);
+      assert.equal(raceOffline.calls.length, 1);
+      assert.equal(raceOffline.finalState.status, "approval_required");
+      assert.equal(raceOffline.finalState.approvalRequired, true);
+      assert.equal(
+        raceOffline.finalState.approvalCommand,
+        "orca plugin update wilson1030.riglock --approve ap1-stagger",
+      );
+
+      // (d) Async spawn error releases lock and transitions scheduled -> error
+      const errHome = join(tmp, "spawn-err");
+      await mkdir(errHome, { recursive: true });
+      const errListeners: Array<(e: unknown) => void> = [];
+      const errRes = await runPluginAutoSync({
+        env: makeCleanEnv(errHome),
+        riglockHome: errHome,
+        nowMs: 1_800_000_000_000,
+        orcaCommand: process.execPath,
+        installedPlugin: { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.2.0", sourceKind: "marketplace" },
+        upstreamVersionCheck: async () => "0.3.0",
+        spawner: () => ({
+          unref() {},
+          on(ev: string, fn: (...args: unknown[]) => void) {
+            if (ev === "error") errListeners.push(fn);
+          },
+        }),
+      });
+      assert.equal(errRes.action, "scheduled");
+      assert.equal(existsSync(join(errHome, PLUGIN_UPDATER_LOCK_FILE)), true);
+      assert.ok(errListeners.length >= 1);
+      errListeners[0]!(new Error("EACCES launch failed"));
+      await waitForRunnerState(errHome, (s) => s.status === "error");
+      assert.equal(existsSync(join(errHome, PLUGIN_UPDATER_LOCK_FILE)), false);
+      const recovered = readPluginSyncState(errHome);
+      assert.equal(recovered.status, "error");
+      assert.ok(recovered.lastError?.startsWith("[spawn_error]"));
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("P1 #4 round 2: slow detached runner (>10s) still updates getState() in the same active session", async () => {
+    const home = await mkCanonicalTemp("riglock-psync-slow-");
+    try {
+      const mockOrca = join(home, "mock-orca-slow.mjs");
+      await writeFile(
+        mockOrca,
+        [
+          "setTimeout(() => {",
+          "  console.log(JSON.stringify({",
+          "    ok: false,",
+          "    error: {",
+          "      code: 'approval_required',",
+          "      data: {",
+          "        version: '0.6.0',",
+          "        command: 'orca plugin update wilson1030.riglock --approve ap1-slow',",
+          "        grants: { capabilities: [{ kind: 'storage:own' }] }",
+          "      }",
+          "    }",
+          "  }));",
+          "  process.exit(3);",
+          "}, 11000);",
+        ].join("\n"),
+        "utf8",
+      );
+
+      const fake = createFakeOrca([], null);
+      configureWorkerForTests({
+        disableAutoBootstrap: false,
+        env: makeCleanEnv(home),
+        bootstrap: { riglockHome: home, pythonProbe: async () => null },
+        pluginSyncDelayMs: 60_000,
+        // Use the production default 135s adaptive ceiling (no short override!).
+        pluginSync: {
+          riglockHome: home,
+          env: makeCleanEnv(home),
+          orcaCommand: process.execPath,
+          orcaPrefixArgs: [mockOrca],
+          installedPlugin: { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.2.0", sourceKind: "marketplace" },
+          upstreamVersionCheck: async () => "0.6.0",
+          trampolineDelayMs: 0,
+        },
+      });
+      activate(fake.orca);
+      const retryRes = (await fake.request("riglock.retryPluginSync")) as { status: string };
+      assert.equal(retryRes.status, "scheduled");
+
+      let sawApproval = false;
+      const keepAlive = setInterval(() => {}, 250);
+      try {
+        const deadline = Date.now() + 18_000;
+        while (Date.now() < deadline) {
+          const view = (await fake.request("riglock.getState")) as {
+            pluginSync?: { status: string; approvalRequired: boolean; approvalCommand: string | null };
+          };
+          if (view.pluginSync?.approvalRequired) {
+            assert.equal(view.pluginSync.status, "approval_required");
+            assert.equal(view.pluginSync.approvalCommand, "orca plugin update wilson1030.riglock --approve ap1-slow");
+            sawApproval = true;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 200));
+        }
+      } finally {
+        clearInterval(keepAlive);
+      }
+      assert.equal(sawApproval, true, "same active session must see approval_required even after >10s runner");
+      deactivate();
     } finally {
       await rm(home, { recursive: true, force: true });
     }

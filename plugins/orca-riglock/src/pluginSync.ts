@@ -1063,6 +1063,9 @@ async function main() {
       if (prev.approvalRequired === true) {
         const pendingParsed = parseSemver(prev.targetVersion);
         if (!targetParsed || !pendingParsed || cmpSemver(targetParsed, pendingParsed) <= 0) {
+          if (prev.status === "scheduled") {
+            await writeStateAtomic(statePath, { ...prev, status: "approval_required" }, expectedDir);
+          }
           return;
         }
       }
@@ -1072,11 +1075,31 @@ async function main() {
           return;
         }
       }
+      if (prev.status === "scheduled" && prev.lastUpdatedAt && targetParsed) {
+        const curParsed = parseSemver(prev.currentVersion);
+        if (curParsed && cmpSemver(curParsed, targetParsed) >= 0) {
+          await writeStateAtomic(statePath, { ...prev, status: "updated", targetVersion: null }, expectedDir);
+          return;
+        }
+      }
       const prevFails = typeof prev.consecutiveFailures === "number" ? prev.consecutiveFailures : 0;
       if (prevFails >= MAX_FAILURES && targetVersion && prev.lastFailedTargetVersion === targetVersion) {
+        if (prev.status === "scheduled") {
+          await writeStateAtomic(statePath, { ...prev, status: "circuit_open" }, expectedDir);
+        }
         return;
       }
       if (typeof prev.backoffUntil === "number" && Date.now() < prev.backoffUntil) {
+        if (prev.status === "scheduled") {
+          const reconciledStatus = prev.approvalRequired
+            ? "approval_required"
+            : prevFails >= MAX_FAILURES
+              ? "circuit_open"
+              : prevFails > 0
+                ? "error"
+                : "skipped";
+          await writeStateAtomic(statePath, { ...prev, status: reconciledStatus }, expectedDir);
+        }
         return;
       }
     }
@@ -1292,50 +1315,99 @@ export async function runPluginAutoSync(
     };
   }
 
-  let state = readPluginSyncState(safePaths.riglockHome);
+  const classifyActionFromState = (
+    s: PluginSyncState,
+  ): "approval_required" | "circuit_open" | "skipped" =>
+    s.approvalRequired
+      ? "approval_required"
+      : s.consecutiveFailures >= PLUGIN_MAX_CONSECUTIVE_FAILURES
+        ? "circuit_open"
+        : "skipped";
 
-  if (!manualRetry) {
-    // 1. Restart-loop floor: never re-trigger immediately after a recent attempt.
-    if (
-      state.lastAttemptAt !== null &&
-      nowMs >= state.lastAttemptAt &&
-      nowMs - state.lastAttemptAt < PLUGIN_RESTART_COOLDOWN_MS
-    ) {
-      return {
-        action: state.approvalRequired
-          ? "approval_required"
-          : state.consecutiveFailures >= PLUGIN_MAX_CONSECUTIVE_FAILURES
-            ? "circuit_open"
-            : "skipped",
-        state,
-      };
+  const checkFreshGuards = (
+    s: PluginSyncState,
+    upstreamParsedVal: ReturnType<typeof parseStableSemver>,
+    targetVer: string | null,
+  ): { blocked: false } | { blocked: true; action: PluginSyncResult["action"] } => {
+    if (manualRetry) return { blocked: false };
+
+    // 1. Already updated to targetVersion or newer.
+    if (s.status === "updated" && targetVer) {
+      const updatedParsed = s.currentVersion ? parseStableSemver(s.currentVersion) : null;
+      if (
+        (updatedParsed && upstreamParsedVal && compareSemver(updatedParsed, upstreamParsedVal) >= 0) ||
+        s.currentVersion === targetVer
+      ) {
+        return { blocked: true, action: "up_to_date" };
+      }
     }
 
-    // 2. Backoff takes precedence over the 24h check TTL so 1h/6h retries fire on schedule.
-    if (state.backoffUntil !== null) {
-      if (nowMs < state.backoffUntil) {
-        return {
-          action: state.approvalRequired
-            ? "approval_required"
-            : state.consecutiveFailures >= PLUGIN_MAX_CONSECUTIVE_FAILURES
-              ? "circuit_open"
-              : "skipped",
-          state,
-        };
+    // 2. Pending approval for same or older target.
+    if (s.approvalRequired) {
+      const pendingParsed = s.targetVersion ? parseStableSemver(s.targetVersion) : null;
+      const strictlyNewer = Boolean(
+        upstreamParsedVal && pendingParsed && compareSemver(upstreamParsedVal, pendingParsed) > 0,
+      );
+      if (!strictlyNewer) {
+        return { blocked: true, action: "approval_required" };
+      }
+    }
+
+    // 3. Circuit breaker open for same failed target.
+    if (s.consecutiveFailures >= PLUGIN_MAX_CONSECUTIVE_FAILURES) {
+      const versionChanged = Boolean(
+        targetVer && s.lastFailedTargetVersion && targetVer !== s.lastFailedTargetVersion,
+      );
+      if (!versionChanged) {
+        return { blocked: true, action: "circuit_open" };
+      }
+    }
+
+    // 4. Restart-loop floor (60s).
+    if (
+      s.lastAttemptAt !== null &&
+      nowMs >= s.lastAttemptAt &&
+      nowMs - s.lastAttemptAt < PLUGIN_RESTART_COOLDOWN_MS
+    ) {
+      return { blocked: true, action: classifyActionFromState(s) };
+    }
+
+    // 5. Backoff takes precedence over 24h TTL.
+    if (s.backoffUntil !== null) {
+      if (nowMs < s.backoffUntil) {
+        return { blocked: true, action: classifyActionFromState(s) };
       }
     } else if (
-      state.lastCheckedAt !== null &&
-      nowMs >= state.lastCheckedAt &&
-      nowMs - state.lastCheckedAt < PLUGIN_SYNC_COOLDOWN_MS
+      s.lastCheckedAt !== null &&
+      nowMs >= s.lastCheckedAt &&
+      nowMs - s.lastCheckedAt < PLUGIN_SYNC_COOLDOWN_MS
     ) {
-      return {
-        action: state.approvalRequired
-          ? "approval_required"
-          : state.consecutiveFailures >= PLUGIN_MAX_CONSECUTIVE_FAILURES
-            ? "circuit_open"
-            : "skipped",
-        state,
-      };
+      return { blocked: true, action: classifyActionFromState(s) };
+    }
+
+    return { blocked: false };
+  };
+
+  // Preflight fast check before spawning discovery/network calls (no disk writes without lock).
+  const initialState = readPluginSyncState(safePaths.riglockHome);
+  if (!manualRetry) {
+    if (
+      initialState.lastAttemptAt !== null &&
+      nowMs >= initialState.lastAttemptAt &&
+      nowMs - initialState.lastAttemptAt < PLUGIN_RESTART_COOLDOWN_MS
+    ) {
+      return { action: classifyActionFromState(initialState), state: initialState };
+    }
+    if (initialState.backoffUntil !== null) {
+      if (nowMs < initialState.backoffUntil) {
+        return { action: classifyActionFromState(initialState), state: initialState };
+      }
+    } else if (
+      initialState.lastCheckedAt !== null &&
+      nowMs >= initialState.lastCheckedAt &&
+      nowMs - initialState.lastCheckedAt < PLUGIN_SYNC_COOLDOWN_MS
+    ) {
+      return { action: classifyActionFromState(initialState), state: initialState };
     }
   }
 
@@ -1344,212 +1416,154 @@ export async function runPluginAutoSync(
     prefixArgs: options.orcaPrefixArgs,
   });
   if (!orca) {
-    const hinted: PluginSyncState = {
-      ...state,
-      manualHint: PLUGIN_MANUAL_UPDATE_HINT,
-    };
     return {
-      action: state.approvalRequired
-        ? "approval_required"
-        : state.consecutiveFailures >= PLUGIN_MAX_CONSECUTIVE_FAILURES
-          ? "circuit_open"
-          : "skipped",
-      state: hinted,
+      action: classifyActionFromState(initialState),
+      state: { ...initialState, manualHint: PLUGIN_MANUAL_UPDATE_HINT },
     };
   }
 
-  if (isCancelled()) return { action: "skipped", state };
+  if (isCancelled()) return { action: "skipped", state: initialState };
 
   const installed =
     options.installedPlugin !== undefined
       ? options.installedPlugin
       : await (options.discoverPlugin ?? discoverInstalledPlugin)(orca, env);
-  if (isCancelled()) return { action: "skipped", state };
+  if (isCancelled()) return { action: "skipped", state: initialState };
   if (
     !installed ||
     !isValidPluginKey(installed.pluginKey) ||
     installed.pluginKey.toLowerCase() !== PLUGIN_KEY_DEFAULT
   ) {
-    return { action: "skipped", state };
+    return { action: "skipped", state: initialState };
   }
 
   const currentParsed = parseStableSemver(installed.version);
   if (!currentParsed) {
-    return { action: "skipped", state };
-  }
-
-  // Clear pending approval banner if user manually updated past the pending target.
-  if (state.approvalRequired && state.targetVersion) {
-    const pendingParsed = parseStableSemver(state.targetVersion);
-    if (pendingParsed && compareSemver(currentParsed, pendingParsed) >= 0) {
-      if (isCancelled()) return { action: "skipped", state };
-      state = makeDefaultPluginSyncState({
-        status: "up_to_date",
-        pluginKey: installed.pluginKey,
-        currentVersion: installed.version,
-        lastCheckedAt: nowMs,
-        lastUpdatedAt: nowMs,
-      });
-      await writePluginSyncStateAtomic(safePaths.riglockHome, state);
-    }
+    return { action: "skipped", state: initialState };
   }
 
   const upstreamRaw = options.upstreamVersionCheck
     ? await options.upstreamVersionCheck(installed.version, env)
     : await defaultUpstreamVersionCheck(installed.version, env, options.fetcher);
-  if (isCancelled()) return { action: "skipped", state };
+  if (isCancelled()) return { action: "skipped", state: initialState };
   const upstreamParsed = upstreamRaw ? parseStableSemver(upstreamRaw) : null;
-
-  if (!upstreamParsed) {
-    // Persist bounded preflight cooldown without incrementing update failure counter.
-    if (!manualRetry) {
-      const cooledState: PluginSyncState = {
-        ...state,
-        pluginKey: installed.pluginKey,
-        currentVersion: installed.version,
-        lastCheckedAt: nowMs,
-        backoffUntil: nowMs + PLUGIN_PREFLIGHT_COOLDOWN_MS,
-        lastError:
-          state.approvalRequired || state.consecutiveFailures >= PLUGIN_MAX_CONSECUTIVE_FAILURES
-            ? state.lastError
-            : "[preflight_error] Upstream release check unavailable.",
-      };
-      if (!isCancelled()) {
-        try {
-          await writePluginSyncStateAtomic(safePaths.riglockHome, cooledState);
-        } catch {
-          // non-fatal cooldown write
-        }
-      }
-      return {
-        action: state.approvalRequired
-          ? "approval_required"
-          : state.consecutiveFailures >= PLUGIN_MAX_CONSECUTIVE_FAILURES
-            ? "circuit_open"
-            : "skipped",
-        state: cooledState,
-      };
-    }
-  } else if (compareSemver(upstreamParsed, currentParsed) <= 0) {
-    if (isCancelled()) return { action: "skipped", state };
-    const nextState = makeDefaultPluginSyncState({
-      status: "up_to_date",
-      pluginKey: installed.pluginKey,
-      currentVersion: installed.version,
-      lastCheckedAt: nowMs,
-      lastUpdatedAt: state.lastUpdatedAt,
-    });
-    await writePluginSyncStateAtomic(safePaths.riglockHome, nextState);
-    return { action: "up_to_date", state: nextState };
-  }
-
   const targetVersion = upstreamParsed?.raw ?? null;
 
-  if (!manualRetry) {
-    if (state.approvalRequired) {
-      const pendingParsed = state.targetVersion ? parseStableSemver(state.targetVersion) : null;
-      const strictlyNewer = Boolean(
-        upstreamParsed && pendingParsed && compareSemver(upstreamParsed, pendingParsed) > 0,
-      );
-      if (!strictlyNewer) {
-        const nextState: PluginSyncState = {
-          ...state,
-          status: "approval_required",
-          pluginKey: installed.pluginKey,
-          currentVersion: installed.version,
-          lastCheckedAt: nowMs,
-          backoffUntil: null,
-        };
-        await writePluginSyncStateAtomic(safePaths.riglockHome, nextState);
-        return { action: "approval_required", state: nextState };
-      }
-    }
-
-    if (state.consecutiveFailures >= PLUGIN_MAX_CONSECUTIVE_FAILURES) {
-      const versionChanged = Boolean(
-        targetVersion &&
-        state.lastFailedTargetVersion &&
-        targetVersion !== state.lastFailedTargetVersion,
-      );
-      if (!versionChanged) {
-        const nextState: PluginSyncState = {
-          ...state,
-          status: "circuit_open",
-          pluginKey: installed.pluginKey,
-          currentVersion: installed.version,
-          lastCheckedAt: nowMs,
-          backoffUntil: null,
-        };
-        await writePluginSyncStateAtomic(safePaths.riglockHome, nextState);
-        return { action: "circuit_open", state: nextState };
-      }
-    }
-  }
-
-  if (isCancelled()) return { action: "skipped", state };
-
-  // Re-verify safe paths and acquire exclusive lock BEFORE writing runner, scheduled state, or spawning.
+  // Re-verify safe paths and acquire exclusive lock BEFORE any state commit, runner write, or spawn.
   try {
     safePaths = assertSafePluginSyncPaths(riglockHome);
   } catch {
-    return { action: "skipped", state };
+    return { action: "skipped", state: initialState };
   }
   const lock = acquirePluginLock(safePaths.riglockHome);
   if (!lock) {
-    return { action: "skipped", state };
+    const busyState = readPluginSyncState(safePaths.riglockHome);
+    return { action: classifyActionFromState(busyState), state: busyState };
   }
 
   let handoffToRunner = false;
   try {
     if (isCancelled()) {
-      return { action: "skipped", state };
+      return { action: "skipped", state: initialState };
     }
 
-    // Re-read state inside the lock so concurrent updates never clobber or duplicate work.
-    const lockedState = readPluginSyncState(safePaths.riglockHome);
-    if (!manualRetry) {
-      if (lockedState.approvalRequired) {
-        const pendingParsed = lockedState.targetVersion
-          ? parseStableSemver(lockedState.targetVersion)
-          : null;
-        if (!upstreamParsed || !pendingParsed || compareSemver(upstreamParsed, pendingParsed) <= 0) {
-          return { action: "approval_required", state: lockedState };
+    // Re-read authoritative state inside the lock so staggered preflights never clobber newer outcomes.
+    let freshState = readPluginSyncState(safePaths.riglockHome);
+
+    // Clear pending approval banner only if installed version already caught up/passed pending target.
+    if (freshState.approvalRequired && freshState.targetVersion) {
+      const pendingParsed = parseStableSemver(freshState.targetVersion);
+      if (pendingParsed && compareSemver(currentParsed, pendingParsed) >= 0) {
+        freshState = makeDefaultPluginSyncState({
+          status: "up_to_date",
+          pluginKey: installed.pluginKey,
+          currentVersion: installed.version,
+          lastCheckedAt: nowMs,
+          lastUpdatedAt: nowMs,
+        });
+        await writePluginSyncStateAtomic(safePaths.riglockHome, freshState);
+      }
+    }
+
+    // Offline / unavailable preflight: record bounded cooldown while preserving existing approval/circuit/error/updated state.
+    if (!upstreamParsed) {
+      if (!manualRetry) {
+        const keepBackoff =
+          freshState.backoffUntil !== null && freshState.backoffUntil > nowMs
+            ? freshState.backoffUntil
+            : nowMs + PLUGIN_PREFLIGHT_COOLDOWN_MS;
+        const preserveLastError =
+          freshState.approvalRequired ||
+          freshState.consecutiveFailures >= PLUGIN_MAX_CONSECUTIVE_FAILURES ||
+          freshState.status === "updated" ||
+          freshState.status === "error";
+        const cooledState: PluginSyncState = {
+          ...freshState,
+          pluginKey: freshState.pluginKey ?? installed.pluginKey,
+          currentVersion: freshState.currentVersion ?? installed.version,
+          lastCheckedAt: nowMs,
+          backoffUntil: freshState.approvalRequired ? null : keepBackoff,
+          lastError: preserveLastError
+            ? freshState.lastError
+            : "[preflight_error] Upstream release check unavailable.",
+        };
+        if (!isCancelled()) {
+          try {
+            await writePluginSyncStateAtomic(safePaths.riglockHome, cooledState);
+          } catch {
+            // non-fatal cooldown write
+          }
         }
+        return {
+          action: classifyActionFromState(cooledState),
+          state: cooledState,
+        };
       }
-      if (
-        lockedState.consecutiveFailures >= PLUGIN_MAX_CONSECUTIVE_FAILURES &&
-        targetVersion &&
-        lockedState.lastFailedTargetVersion === targetVersion
-      ) {
-        return { action: "circuit_open", state: lockedState };
-      }
+    } else if (compareSemver(upstreamParsed, currentParsed) <= 0) {
+      const nextState = makeDefaultPluginSyncState({
+        status: "up_to_date",
+        pluginKey: installed.pluginKey,
+        currentVersion: freshState.status === "updated" && freshState.currentVersion
+          ? freshState.currentVersion
+          : installed.version,
+        lastCheckedAt: nowMs,
+        lastUpdatedAt: freshState.lastUpdatedAt,
+      });
+      await writePluginSyncStateAtomic(safePaths.riglockHome, nextState);
+      return { action: "up_to_date", state: nextState };
+    }
+
+    // Full guard re-check against authoritative locked state (already-updated, approval, circuit, restart-loop, backoff, TTL).
+    const guard = checkFreshGuards(freshState, upstreamParsed, targetVersion);
+    if (guard.blocked) {
+      return { action: guard.action, state: freshState };
     }
 
     const runnerPath = await writeTrampolineScript(safePaths.riglockHome);
     if (isCancelled()) {
-      return { action: "skipped", state: lockedState };
+      return { action: "skipped", state: freshState };
     }
     safePaths = assertSafePluginSyncPaths(riglockHome);
 
     const delayMs = options.trampolineDelayMs ?? PLUGIN_TRAMPOLINE_DELAY_MS;
     const scheduledState: PluginSyncState = {
-      ...lockedState,
+      ...freshState,
       status: "scheduled",
       pluginKey: installed.pluginKey,
       currentVersion: installed.version,
       targetVersion,
       lastCheckedAt: nowMs,
       lastAttemptAt: nowMs,
-      backoffUntil: manualRetry ? null : lockedState.backoffUntil,
+      backoffUntil: manualRetry ? null : freshState.backoffUntil,
       manualHint: null,
-      ...(manualRetry && lockedState.consecutiveFailures >= PLUGIN_MAX_CONSECUTIVE_FAILURES
+      ...(manualRetry && freshState.consecutiveFailures >= PLUGIN_MAX_CONSECUTIVE_FAILURES
         ? { consecutiveFailures: 0, lastFailedTargetVersion: null }
         : {}),
     };
     await writePluginSyncStateAtomic(safePaths.riglockHome, scheduledState);
 
     if (isCancelled()) {
-      return { action: "skipped", state: lockedState };
+      return { action: "skipped", state: freshState };
     }
     safePaths = assertSafePluginSyncPaths(riglockHome);
 
@@ -1575,6 +1589,34 @@ export async function runPluginAutoSync(
       shell: false,
     };
 
+    let handledSpawnError = false;
+    const handleAsyncSpawnError = (spawnErr: unknown): void => {
+      if (handledSpawnError) return;
+      handledSpawnError = true;
+      try {
+        releasePluginLock(lock.lockPath, lock.token);
+        const cur = readPluginSyncState(safePaths.riglockHome);
+        if (cur.status !== "scheduled" || cur.lastAttemptAt !== nowMs) return;
+        const msg = spawnErr instanceof Error ? spawnErr.message : String(spawnErr);
+        const nextFails = cur.consecutiveFailures + 1;
+        const backoffMs =
+          PLUGIN_BACKOFF_SCHEDULE_MS[
+            Math.min(nextFails - 1, PLUGIN_BACKOFF_SCHEDULE_MS.length - 1)
+          ]!;
+        const recovered: PluginSyncState = {
+          ...cur,
+          status: nextFails >= PLUGIN_MAX_CONSECUTIVE_FAILURES ? "circuit_open" : "error",
+          consecutiveFailures: nextFails,
+          lastFailedTargetVersion: targetVersion,
+          backoffUntil: Date.now() + backoffMs,
+          lastError: `[spawn_error] ${sanitizeSecretError(msg)}`,
+        };
+        void writePluginSyncStateAtomic(safePaths.riglockHome, recovered).catch(() => {});
+      } catch {
+        // non-fatal async error recovery
+      }
+    };
+
     const spawner: TrampolineSpawner =
       options.spawner ??
       ((cmd, args, opts) => {
@@ -1586,16 +1628,12 @@ export async function runPluginAutoSync(
           windowsHide: opts.windowsHide,
           shell: opts.shell,
         });
-        proc.on("error", () => {
-          // Prevent unhandled async spawn errors from crashing the worker.
-        });
+        proc.on("error", handleAsyncSpawnError);
         return proc;
       });
 
     const child = spawner(process.execPath, spawnArgs, spawnOpts);
-    child.on?.("error", () => {
-      // Prevent unhandled async spawn errors on injected spawners too.
-    });
+    child.on?.("error", handleAsyncSpawnError);
     child.unref();
     handoffToRunner = true;
 
@@ -1605,16 +1643,18 @@ export async function runPluginAutoSync(
       runnerPath,
     };
   } catch (err) {
+    const lockedOnErr = readPluginSyncState(safePaths.riglockHome);
     const detail = `[spawn_error] ${sanitizeSecretError(err instanceof Error ? err.message : String(err))}`;
+    const nextFails = lockedOnErr.consecutiveFailures + 1;
     const failedState: PluginSyncState = {
-      ...state,
-      status: "error",
+      ...lockedOnErr,
+      status: nextFails >= PLUGIN_MAX_CONSECUTIVE_FAILURES ? "circuit_open" : "error",
       pluginKey: installed.pluginKey,
       currentVersion: installed.version,
       targetVersion,
       lastCheckedAt: nowMs,
       lastAttemptAt: nowMs,
-      consecutiveFailures: state.consecutiveFailures + 1,
+      consecutiveFailures: nextFails,
       lastFailedTargetVersion: targetVersion,
       lastError: detail,
     };
