@@ -91,6 +91,34 @@ export interface BootstrapState {
   readonly upgradeOffer: CoreUpgradeOffer | null;
 }
 
+export type PluginSyncStatus =
+  | "idle"
+  | "checking"
+  | "scheduled"
+  | "up_to_date"
+  | "updated"
+  | "approval_required"
+  | "circuit_open"
+  | "error"
+  | "skipped";
+
+export interface PluginSyncState {
+  readonly status: PluginSyncStatus;
+  readonly pluginKey: string | null;
+  readonly currentVersion: string | null;
+  readonly targetVersion: string | null;
+  readonly approvalRequired: boolean;
+  readonly approvalCommand: string | null;
+  readonly approvalGrants: readonly string[];
+  readonly consecutiveFailures: number;
+  readonly lastFailedTargetVersion: string | null;
+  readonly lastCheckedAt: number | null;
+  readonly lastUpdatedAt: number | null;
+  readonly lastAttemptAt: number | null;
+  readonly backoffUntil: number | null;
+  readonly lastError: string | null;
+}
+
 export interface WorkerViewState {
   readonly generation: number;
   readonly workspaceId: string | null;
@@ -107,6 +135,7 @@ export interface WorkerViewState {
   readonly snapshot: RigLockSnapshot | null;
   readonly error: string | null;
   readonly bootstrap?: BootstrapState;
+  readonly pluginSync?: PluginSyncState;
 }
 
 export interface ReportResult {

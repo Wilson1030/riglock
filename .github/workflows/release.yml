@@ -87,15 +87,16 @@ jobs:
 
           manifest = json.loads(Path("plugins/orca-riglock/orca-plugin.json").read_text(encoding="utf-8"))
           assert manifest["manifestVersion"] == 2
-          assert manifest["id"] == "orca-riglock"
+          assert manifest["id"] == "riglock", f"Expected non-reserved plugin id 'riglock', got {manifest['id']!r}"
           assert manifest["execution"] == "trusted-worker"
           assert manifest["main"] == "src/worker.ts"
           assert "hooks" not in manifest.get("contributes", {})
           caps = {c["kind"] for c in manifest["capabilities"]}
           assert caps == {"workspace:read", "workspace:write", "agent:read", "notifications:show", "settings:own"}, caps
           pkg = json.loads(Path("plugins/orca-riglock/package.json").read_text(encoding="utf-8"))
+          assert pkg.get("name") == "riglock", f"Expected plugin package name 'riglock', got {pkg.get('name')!r}"
           assert not pkg.get("dependencies"), "Runtime dependencies forbidden in plugins/orca-riglock"
-          print("Validated plugins/orca-riglock manifest:", manifest["version"])
+          print("Validated plugins/orca-riglock manifest:", manifest["id"], manifest["version"])
           PY
 
       - name: Build Node CLI and verify npm pack

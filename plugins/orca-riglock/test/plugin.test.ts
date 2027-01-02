@@ -48,6 +48,26 @@ import {
 async function mkCanonicalTemp(prefix: string): Promise<string> {
   return realpathSync.native(await mkdtemp(join(tmpdir(), prefix)));
 }
+import {
+  PLUGIN_ID,
+  PLUGIN_KEY_DEFAULT,
+  PLUGIN_MAX_CONSECUTIVE_FAILURES,
+  PLUGIN_RESTART_COOLDOWN_MS,
+  PLUGIN_RUNNER_REL,
+  PLUGIN_SYNC_COOLDOWN_MS,
+  PLUGIN_SYNC_STATE_FILE,
+  buildTrampolineEnv,
+  buildTrampolineScript,
+  getPluginSyncStatePath,
+  isValidPluginKey,
+  parseInstalledPluginFromList,
+  readPluginSyncState,
+  resolveOrcaExecutable,
+  runPluginAutoSync,
+  sanitizeSecretError,
+  writeTrampolineScript,
+  type TrampolineSpawnOptions,
+} from "../src/pluginSync.js";
 import { renderStatusChip } from "../src/statusChip.js";
 import activate, {
   configureWorkerForTests,
@@ -5016,6 +5036,527 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
           assert.equal(s.bootstrap?.upgradeOffer, null);
         }
         deactivate();
+      }
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("pluginSync detached trampoline & renamed ID", () => {
+  afterEach(() => {
+    deactivate();
+    configureWorkerForTests({});
+  });
+
+  function makeCleanEnv(riglockHome: string): NodeJS.ProcessEnv {
+    return {
+      RIGLOCK_HOME: riglockHome,
+      PATH: "",
+      CI: "",
+      GITHUB_ACTIONS: "",
+      PYTEST_CURRENT_TEST: "",
+      RIGLOCK_NO_AUTO_UPDATE: "",
+      RIGLOCK_NO_UPDATE_CHECK: "",
+    };
+  }
+
+  async function waitForRunnerState(
+    riglockHome: string,
+    predicate: (s: ReturnType<typeof readPluginSyncState>) => boolean,
+    timeoutMs = 10_000,
+  ): Promise<ReturnType<typeof readPluginSyncState>> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const s = readPluginSyncState(riglockHome);
+      if (predicate(s)) return s;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    return readPluginSyncState(riglockHome);
+  }
+
+  it("renames plugin ID to riglock with zero runtime deps and exact 5 capabilities", () => {
+    const pluginDir = resolve(process.cwd());
+    const manifest = JSON.parse(readFileSync(join(pluginDir, "orca-plugin.json"), "utf8")) as {
+      id: string;
+      capabilities: Array<{ kind: string }>;
+      contributes: Record<string, unknown>;
+    };
+    const pkg = JSON.parse(readFileSync(join(pluginDir, "package.json"), "utf8")) as {
+      name: string;
+      dependencies?: Record<string, string>;
+      devDependencies?: Record<string, string>;
+    };
+    assert.equal(manifest.id, PLUGIN_ID);
+    assert.equal(pkg.name, PLUGIN_ID);
+    assert.deepEqual(pkg.dependencies ?? {}, {});
+    assert.deepEqual(pkg.devDependencies ?? {}, {});
+    assert.equal("hooks" in manifest.contributes, false);
+    assert.deepEqual(
+      new Set(manifest.capabilities.map((c) => c.kind)),
+      new Set(["workspace:read", "workspace:write", "agent:read", "notifications:show", "settings:own"]),
+    );
+    assert.equal(isValidPluginKey(PLUGIN_KEY_DEFAULT), true);
+    assert.equal(isValidPluginKey("wilson1030.orca-riglock"), false);
+    assert.equal(isValidPluginKey("--all"), false);
+  });
+
+  it("parses installed plugin list skipping dev, bundled, and folder installs", () => {
+    const raw = JSON.stringify({
+      ok: true,
+      result: {
+        plugins: [
+          { pluginKey: "local.riglock", version: "0.2.0", isDev: true, bundled: false, source: { kind: "folder" } },
+          { pluginKey: "stablyai.riglock", version: "0.2.0", isDev: false, bundled: true, source: { kind: "bundled" } },
+          { pluginKey: "local.riglock", version: "0.2.0", isDev: false, bundled: false, source: { kind: "folder" } },
+          { pluginKey: "other.riglock", version: "0.2.1", isDev: false, bundled: false, source: { kind: "git" } },
+          { pluginKey: "wilson1030.riglock", version: "0.2.0", isDev: false, bundled: false, source: { kind: "marketplace" } },
+        ],
+      },
+    });
+    const parsed = parseInstalledPluginFromList(raw);
+    assert.deepEqual(parsed, {
+      pluginKey: "wilson1030.riglock",
+      version: "0.2.0",
+      sourceKind: "marketplace",
+    });
+
+    const folderOnly = JSON.stringify({
+      ok: true,
+      result: {
+        plugins: [
+          { pluginKey: "wilson1030.riglock", version: "0.2.0", isDev: false, bundled: false, source: { kind: "folder" } },
+        ],
+      },
+    });
+    assert.equal(parseInstalledPluginFromList(folderOnly), null);
+  });
+
+  it("refuses Windows shell script wrappers and scrubs secrets from trampoline env and errors", () => {
+    if (process.platform === "win32") {
+      assert.equal(
+        resolveOrcaExecutable({}, "win32", { command: "C:\\Tools\\orca.cmd" }),
+        null,
+      );
+      assert.equal(
+        resolveOrcaExecutable({}, "win32", { command: "C:\\Tools\\orca.bat" }),
+        null,
+      );
+    }
+    const scrubbed = buildTrampolineEnv({
+      PATH: "/usr/bin",
+      HOME: "/home/u",
+      OPENAI_API_KEY: "sk-secret",
+      GITHUB_TOKEN: "ghp_secret",
+      ORCA_PAIRING_CODE: "pair-secret",
+      ORCA_CLI_COMMAND: "/bin/orca",
+    });
+    assert.equal(scrubbed.OPENAI_API_KEY, undefined);
+    assert.equal(scrubbed.GITHUB_TOKEN, undefined);
+    assert.equal(scrubbed.ORCA_PAIRING_CODE, undefined);
+    assert.equal(scrubbed.ORCA_CLI_COMMAND, "/bin/orca");
+
+    const sanitized = sanitizeSecretError("auth failed ghp_1234567890abcdef and Bearer secret.token.val");
+    assert.equal(sanitized.includes("ghp_1234567890abcdef"), false);
+    assert.equal(sanitized.includes("secret.token.val"), false);
+    assert.equal(sanitized.includes("[REDACTED]"), true);
+  });
+
+  it("refuses writing trampoline or state when RIGLOCK_HOME is inside a Git working tree", async () => {
+    const tmp = await mkCanonicalTemp("riglock-psync-git-");
+    try {
+      await mkdir(join(tmp, ".git"), { recursive: true });
+      const nestedHome = join(tmp, ".riglock");
+      let spawned = false;
+      const res = await runPluginAutoSync({
+        env: makeCleanEnv(nestedHome),
+        riglockHome: nestedHome,
+        orcaCommand: process.execPath,
+        installedPlugin: { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.2.0", sourceKind: "marketplace" },
+        upstreamVersionCheck: async () => "0.3.0",
+        spawner: () => {
+          spawned = true;
+          return { unref() {} };
+        },
+      });
+      assert.equal(res.action, "skipped");
+      assert.equal(spawned, false);
+      assert.equal(existsSync(join(nestedHome, PLUGIN_RUNNER_REL)), false);
+      assert.equal(existsSync(join(nestedHome, PLUGIN_SYNC_STATE_FILE)), false);
+      await assert.rejects(() => writeTrampolineScript(nestedHome), /Git working tree/i);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("spawns detached trampoline with safe options and no shell", async () => {
+    const home = await mkCanonicalTemp("riglock-psync-spawn-");
+    try {
+      let capturedCmd = "";
+      let capturedArgs: readonly string[] = [];
+      let capturedOpts: TrampolineSpawnOptions | null = null;
+      let unreffed = false;
+
+      const res = await runPluginAutoSync({
+        env: makeCleanEnv(home),
+        riglockHome: home,
+        nowMs: 1_800_000_000_000,
+        orcaCommand: process.execPath,
+        installedPlugin: { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.2.0", sourceKind: "marketplace" },
+        upstreamVersionCheck: async () => "0.3.0",
+        spawner: (cmd, args, opts) => {
+          capturedCmd = cmd;
+          capturedArgs = args;
+          capturedOpts = opts;
+          return { unref() { unreffed = true; } };
+        },
+      });
+
+      assert.equal(res.action, "scheduled");
+      assert.equal(unreffed, true);
+      assert.equal(capturedCmd, process.execPath);
+      assert.equal(capturedArgs[0], join(home, PLUGIN_RUNNER_REL));
+      assert.equal(existsSync(join(home, PLUGIN_RUNNER_REL)), true);
+      const opts = capturedOpts as TrampolineSpawnOptions | null;
+      assert.ok(opts);
+      assert.equal(opts.detached, true);
+      assert.equal(opts.stdio, "ignore");
+      assert.equal(opts.cwd, homedir());
+      assert.equal(opts.windowsHide, true);
+      assert.equal(opts.shell, false);
+
+      const script = buildTrampolineScript();
+      assert.equal(script.includes("shell: false"), true);
+      assert.equal(script.includes("windowsHide: true"), true);
+      assert.equal(script.includes("cwd: homedir()"), true);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it("respects opt-outs (CI, GITHUB_ACTIONS, RIGLOCK_NO_AUTO_UPDATE, RIGLOCK_NO_UPDATE_CHECK, autoSyncPlugin=false, update_check=false) with zero spawns and zero writes", async () => {
+    const home = await mkCanonicalTemp("riglock-psync-optout-");
+    try {
+      const cases: Array<{ label: string; env: NodeJS.ProcessEnv; autoSyncPlugin?: boolean; updateCheck?: boolean }> = [
+        { label: "CI=true", env: { ...makeCleanEnv(home), CI: "true" } },
+        { label: "GITHUB_ACTIONS=true", env: { ...makeCleanEnv(home), GITHUB_ACTIONS: "true" } },
+        { label: "RIGLOCK_NO_AUTO_UPDATE=1", env: { ...makeCleanEnv(home), RIGLOCK_NO_AUTO_UPDATE: "1" } },
+        { label: "RIGLOCK_NO_UPDATE_CHECK=1", env: { ...makeCleanEnv(home), RIGLOCK_NO_UPDATE_CHECK: "1" } },
+        { label: "autoSyncPlugin=false", env: makeCleanEnv(home), autoSyncPlugin: false },
+        { label: "update_check=false", env: makeCleanEnv(home), updateCheck: false },
+      ];
+
+      for (const tc of cases) {
+        const subHome = join(home, tc.label.replace(/[^a-z0-9]/gi, "_"));
+        if (tc.updateCheck === false) {
+          await mkdir(subHome, { recursive: true });
+          await writeFile(join(subHome, "update_state.json"), JSON.stringify({ update_check: false }), "utf8");
+        }
+        let spawned = false;
+        const res = await runPluginAutoSync({
+          env: tc.env,
+          riglockHome: subHome,
+          autoSyncPlugin: tc.autoSyncPlugin,
+          orcaCommand: process.execPath,
+          installedPlugin: { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.2.0", sourceKind: "marketplace" },
+          upstreamVersionCheck: async () => "0.3.0",
+          spawner: () => {
+            spawned = true;
+            return { unref() {} };
+          },
+        });
+        assert.equal(res.action, "skipped", tc.label);
+        assert.equal(spawned, false, `${tc.label} must not spawn`);
+        assert.equal(existsSync(join(subHome, PLUGIN_RUNNER_REL)), false, `${tc.label} must not write runner`);
+        assert.equal(existsSync(join(subHome, PLUGIN_SYNC_STATE_FILE)), false, `${tc.label} must not write state`);
+      }
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces restart-loop guard, 24h cooldown, and 3-failure circuit breaker (reset on version bump or manual retry)", async () => {
+    const home = await mkCanonicalTemp("riglock-psync-guards-");
+    try {
+      const baseNow = 1_800_000_000_000;
+      let spawnCount = 0;
+      const spawner = () => {
+        spawnCount += 1;
+        return { unref() {} };
+      };
+
+      // Initial spawn
+      const first = await runPluginAutoSync({
+        env: makeCleanEnv(home),
+        riglockHome: home,
+        nowMs: baseNow,
+        orcaCommand: process.execPath,
+        installedPlugin: { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.2.0", sourceKind: "marketplace" },
+        upstreamVersionCheck: async () => "0.3.0",
+        spawner,
+      });
+      assert.equal(first.action, "scheduled");
+      assert.equal(spawnCount, 1);
+
+      // Immediate restart-loop attempt blocked
+      const immediate = await runPluginAutoSync({
+        env: makeCleanEnv(home),
+        riglockHome: home,
+        nowMs: baseNow + PLUGIN_RESTART_COOLDOWN_MS - 1_000,
+        orcaCommand: process.execPath,
+        installedPlugin: { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.2.0", sourceKind: "marketplace" },
+        upstreamVersionCheck: async () => "0.3.0",
+        spawner,
+      });
+      assert.equal(immediate.action, "skipped");
+      assert.equal(spawnCount, 1);
+
+      // Within 24h cooldown blocked
+      const midWindow = await runPluginAutoSync({
+        env: makeCleanEnv(home),
+        riglockHome: home,
+        nowMs: baseNow + PLUGIN_SYNC_COOLDOWN_MS - 5_000,
+        orcaCommand: process.execPath,
+        installedPlugin: { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.2.0", sourceKind: "marketplace" },
+        upstreamVersionCheck: async () => "0.3.0",
+        spawner,
+      });
+      assert.equal(midWindow.action, "skipped");
+      assert.equal(spawnCount, 1);
+
+      // Circuit breaker open after 3 consecutive failures for 0.3.0
+      await writeFile(
+        getPluginSyncStatePath(home),
+        JSON.stringify({
+          status: "circuit_open",
+          pluginKey: PLUGIN_KEY_DEFAULT,
+          currentVersion: "0.2.0",
+          targetVersion: "0.3.0",
+          approvalRequired: false,
+          approvalCommand: null,
+          approvalGrants: [],
+          consecutiveFailures: PLUGIN_MAX_CONSECUTIVE_FAILURES,
+          lastFailedTargetVersion: "0.3.0",
+          lastCheckedAt: baseNow,
+          lastUpdatedAt: null,
+          lastAttemptAt: baseNow,
+          backoffUntil: null,
+          lastError: "network error",
+        }),
+        "utf8",
+      );
+
+      const blocked = await runPluginAutoSync({
+        env: makeCleanEnv(home),
+        riglockHome: home,
+        nowMs: baseNow + PLUGIN_SYNC_COOLDOWN_MS + 1_000,
+        orcaCommand: process.execPath,
+        installedPlugin: { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.2.0", sourceKind: "marketplace" },
+        upstreamVersionCheck: async () => "0.3.0",
+        spawner,
+      });
+      assert.equal(blocked.action, "circuit_open");
+      assert.equal(spawnCount, 1);
+
+      // New upstream version 0.3.1 reopens auto-sync past circuit breaker
+      const newVer = await runPluginAutoSync({
+        env: makeCleanEnv(home),
+        riglockHome: home,
+        nowMs: baseNow + 2 * PLUGIN_SYNC_COOLDOWN_MS + 2_000,
+        orcaCommand: process.execPath,
+        installedPlugin: { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.2.0", sourceKind: "marketplace" },
+        upstreamVersionCheck: async () => "0.3.1",
+        spawner,
+      });
+      assert.equal(newVer.action, "scheduled");
+      assert.equal(spawnCount, 2);
+
+      // Manual retry bypasses cooldown and circuit breaker
+      await writeFile(
+        getPluginSyncStatePath(home),
+        JSON.stringify({
+          ...readPluginSyncState(home),
+          status: "circuit_open",
+          consecutiveFailures: PLUGIN_MAX_CONSECUTIVE_FAILURES,
+          lastFailedTargetVersion: "0.3.1",
+          lastCheckedAt: baseNow + 2 * PLUGIN_SYNC_COOLDOWN_MS + 2_000,
+        }),
+        "utf8",
+      );
+      const manual = await runPluginAutoSync({
+        env: makeCleanEnv(home),
+        riglockHome: home,
+        nowMs: baseNow + 2 * PLUGIN_SYNC_COOLDOWN_MS + 3_000,
+        manualRetry: true,
+        orcaCommand: process.execPath,
+        installedPlugin: { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.2.0", sourceKind: "marketplace" },
+        upstreamVersionCheck: async () => "0.3.1",
+        spawner,
+      });
+      assert.equal(manual.action, "scheduled");
+      assert.equal(manual.state.consecutiveFailures, 0);
+      assert.equal(spawnCount, 3);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it("executes real detached trampoline against mock orca CLI for exit 0, exit 3, and exit 1", async () => {
+    const home = await mkCanonicalTemp("riglock-psync-e2e-");
+    try {
+      const mockOrca = join(home, "mock-orca.mjs");
+      await writeFile(
+        mockOrca,
+        [
+          "const mode = process.env.MOCK_ORCA_MODE || 'ok';",
+          "if (mode === 'ok') {",
+          "  console.log(JSON.stringify({ ok: true, result: { version: '0.3.0' } }));",
+          "  process.exit(0);",
+          "}",
+          "if (mode === 'approval') {",
+          "  console.log(JSON.stringify({",
+          "    ok: false,",
+          "    error: {",
+          "      code: 'approval_required',",
+          "      data: {",
+          "        version: '0.4.0',",
+          "        command: 'orca plugin update wilson1030.riglock --approve ap1-deadbeef',",
+          "        grants: { capabilities: [{ kind: 'storage:own' }] }",
+          "      }",
+          "    }",
+          "  }));",
+          "  process.exit(3);",
+          "}",
+          "console.error('update failed with ghp_1234567890abcdef');",
+          "process.exit(1);",
+        ].join("\n"),
+        "utf8",
+      );
+
+      // 1) exit 0 resets failures and records updated version
+      await writeFile(
+        getPluginSyncStatePath(home),
+        JSON.stringify({
+          status: "error",
+          pluginKey: PLUGIN_KEY_DEFAULT,
+          currentVersion: "0.2.0",
+          targetVersion: "0.3.0",
+          approvalRequired: false,
+          approvalCommand: null,
+          approvalGrants: [],
+          consecutiveFailures: 2,
+          lastFailedTargetVersion: "0.3.0",
+          lastCheckedAt: null,
+          lastUpdatedAt: null,
+          lastAttemptAt: null,
+          backoffUntil: null,
+          lastError: "old err",
+        }),
+        "utf8",
+      );
+      const okEnv = { ...makeCleanEnv(home), MOCK_ORCA_MODE: "ok" };
+      const okRes = await runPluginAutoSync({
+        env: okEnv,
+        riglockHome: home,
+        nowMs: 1_800_000_000_000,
+        orcaCommand: process.execPath,
+        orcaPrefixArgs: [mockOrca],
+        installedPlugin: { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.2.0", sourceKind: "marketplace" },
+        upstreamVersionCheck: async () => "0.3.0",
+        trampolineDelayMs: 0,
+      });
+      assert.equal(okRes.action, "scheduled");
+      const okState = await waitForRunnerState(home, (s) => s.status === "updated");
+      assert.equal(okState.status, "updated");
+      assert.equal(okState.currentVersion, "0.3.0");
+      assert.equal(okState.consecutiveFailures, 0);
+      assert.equal(okState.approvalRequired, false);
+      assert.equal(okState.approvalCommand, null);
+      assert.ok(okState.lastUpdatedAt !== null);
+
+      // 2) exit 3 records approval_required WITHOUT incrementing failure counter, and worker surfaces it
+      const appEnv = { ...makeCleanEnv(home), MOCK_ORCA_MODE: "approval" };
+      // Run real trampoline directly via spawn to preserve MOCK_ORCA_MODE env without polluting prod allowlist
+      const runnerPath = await writeTrampolineScript(home);
+      const statePath = getPluginSyncStatePath(home);
+      const lockPath = join(home, "plugin_updater.lock");
+      const spawnChild = (mode: string): Promise<number | null> =>
+        new Promise((done) => {
+          const c = spawn(
+            process.execPath,
+            [
+              runnerPath,
+              statePath,
+              lockPath,
+              process.execPath,
+              JSON.stringify([mockOrca]),
+              PLUGIN_KEY_DEFAULT,
+              "0.4.0",
+              "0",
+            ],
+            { env: { ...appEnv, MOCK_ORCA_MODE: mode }, stdio: "ignore", shell: false, windowsHide: true },
+          );
+          c.on("close", (code) => done(code));
+        });
+
+      assert.equal(await spawnChild("approval"), 0);
+      const approvalState = readPluginSyncState(home);
+      assert.equal(approvalState.status, "approval_required");
+      assert.equal(approvalState.approvalRequired, true);
+      assert.equal(approvalState.approvalCommand, "orca plugin update wilson1030.riglock --approve ap1-deadbeef");
+      assert.deepEqual(approvalState.approvalGrants, ["storage:own"]);
+      assert.equal(approvalState.consecutiveFailures, 0);
+      assert.equal(approvalState.backoffUntil, null);
+
+      // Follow-up sync past 24h cooldown does NOT retry pending approval target
+      let approvalRespawned = false;
+      const noRetry = await runPluginAutoSync({
+        env: makeCleanEnv(home),
+        riglockHome: home,
+        nowMs: Date.now() + PLUGIN_SYNC_COOLDOWN_MS + 60_000,
+        orcaCommand: process.execPath,
+        orcaPrefixArgs: [mockOrca],
+        installedPlugin: { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.3.0", sourceKind: "marketplace" },
+        upstreamVersionCheck: async () => "0.4.0",
+        spawner: () => {
+          approvalRespawned = true;
+          return { unref() {} };
+        },
+      });
+      assert.equal(noRetry.action, "approval_required");
+      assert.equal(approvalRespawned, false);
+
+      // Worker activation surfaces persisted approval_required banner immediately
+      const fake = createFakeOrca([], null);
+      configureWorkerForTests({
+        disableAutoBootstrap: false,
+        env: makeCleanEnv(home),
+        bootstrap: { riglockHome: home, pythonProbe: async () => null },
+        pluginSync: {
+          riglockHome: home,
+          env: makeCleanEnv(home),
+          spawner: () => ({ unref() {} }),
+        },
+        pluginSyncDelayMs: 60_000,
+      });
+      activate(fake.orca);
+      const view = (await fake.request("riglock.getState")) as {
+        pluginSync?: { approvalRequired: boolean; approvalCommand: string | null; targetVersion: string | null };
+      };
+      assert.equal(view.pluginSync?.approvalRequired, true);
+      assert.equal(view.pluginSync?.targetVersion, "0.4.0");
+      assert.equal(view.pluginSync?.approvalCommand, "orca plugin update wilson1030.riglock --approve ap1-deadbeef");
+      deactivate();
+
+      // 3) exit 1 x3 increments failures, scrubs secrets, and opens circuit breaker
+      for (let i = 1; i <= 3; i += 1) {
+        assert.equal(await spawnChild("fail"), 0);
+        const s = readPluginSyncState(home);
+        assert.equal(s.consecutiveFailures, i);
+        assert.equal(s.lastError?.includes("ghp_1234567890abcdef"), false);
+        assert.equal(s.lastError?.includes("[REDACTED]"), true);
+        assert.equal(s.status, i >= 3 ? "circuit_open" : "error");
+        assert.ok(s.backoffUntil !== null);
       }
     } finally {
       await rm(home, { recursive: true, force: true });

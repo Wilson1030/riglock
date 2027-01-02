@@ -28,6 +28,7 @@ import {
   PYTHON_DOWNLOAD_URL,
   type BootstrapState,
   type OpenViolationResult,
+  type PluginSyncState,
   type ReportResult,
   type SetRecheckResult,
   type SnapshotStatus,
@@ -261,6 +262,19 @@ async function upgradeCore(targetVersion: string): Promise<void> {
   }
 }
 
+async function retryPluginSync(): Promise<void> {
+  set(actionErrorAtom, null);
+  try {
+    const nextSync = (await plugin.request("riglock.retryPluginSync")) as PluginSyncState | undefined;
+    const current = read(viewAtom);
+    if (current && nextSync) {
+      set(viewAtom, { ...current, pluginSync: nextSync });
+    }
+  } catch (err) {
+    set(actionErrorAtom, err instanceof Error ? err.message : String(err));
+  }
+}
+
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(
     plugin.on("riglock.stateChanged", (payload: unknown) => {
@@ -283,6 +297,7 @@ export default function Panel() {
 
   const snap = view?.snapshot ?? null;
   const boot = view?.bootstrap ?? null;
+  const pluginSync = view?.pluginSync ?? null;
   const observedMs = parseIsoMs(snap?.observed_at);
   const ledgerUnverified = snap?.ledger?.source_status === "unverified";
   const coordMs = parseIsoMs(snap?.coordination?.observed_at);
@@ -384,6 +399,48 @@ export default function Panel() {
               Upgrade to v{boot.upgradeOffer.targetVersion}
             </Button>
           </Row>
+        </Callout>
+      ) : null}
+
+      {pluginSync?.approvalRequired ? (
+        <Callout
+          tone="warning"
+          title={
+            pluginSync.targetVersion
+              ? `Plugin update v${pluginSync.targetVersion} needs approval`
+              : "Plugin update needs approval"
+          }
+          icon="warning"
+        >
+          <Stack gap="xs">
+            <Text size="xs">
+              A newer RigLock plugin requires your approval in Orca (for example, new capabilities or contributions). The current version keeps running safely until approved.
+            </Text>
+            {pluginSync.approvalGrants.length > 0 ? (
+              <Text muted size="xs">
+                Requested access: {pluginSync.approvalGrants.join(", ")}
+              </Text>
+            ) : null}
+            {pluginSync.approvalCommand ? (
+              <Code block>{pluginSync.approvalCommand}</Code>
+            ) : null}
+          </Stack>
+        </Callout>
+      ) : null}
+
+      {!pluginSync?.approvalRequired && pluginSync?.status === "circuit_open" ? (
+        <Callout tone="warning" title="Plugin auto-sync paused" icon="warning">
+          <Stack gap="xs">
+            <Text size="xs">
+              Automatic plugin updates paused after {String(pluginSync.consecutiveFailures)} consecutive failures.
+              {pluginSync.lastError ? ` Last error: ${pluginSync.lastError}` : ""}
+            </Text>
+            <Row gap="xs">
+              <Button size="xs" variant="outline" icon="refresh" onPress={() => retryPluginSync()}>
+                Retry Plugin Sync
+              </Button>
+            </Row>
+          </Stack>
         </Callout>
       ) : null}
 

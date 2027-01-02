@@ -160,6 +160,27 @@ const UPGRADE_OFFER = {
   },
 };
 
+const PLUGIN_APPROVAL_REQUIRED = {
+  ...BASE_IDLE,
+  generation: 8,
+  pluginSync: {
+    status: "approval_required",
+    pluginKey: "wilson1030.riglock",
+    currentVersion: "0.2.0",
+    targetVersion: "0.3.0",
+    approvalRequired: true,
+    approvalCommand: "orca plugin update wilson1030.riglock --approve ap1-example",
+    approvalGrants: ["storage:own"],
+    consecutiveFailures: 0,
+    lastFailedTargetVersion: null,
+    lastCheckedAt: 1767200000000,
+    lastUpdatedAt: null,
+    lastAttemptAt: 1767200000000,
+    backoffUntil: null,
+    lastError: null,
+  },
+};
+
 export default defineCheck({
   idle: {
     requests: {
@@ -205,6 +226,11 @@ export default defineCheck({
         version: "0.7.0",
         upgradeOffer: null,
       },
+    },
+  },
+  pluginApprovalRequired: {
+    requests: {
+      "riglock.getState": PLUGIN_APPROVAL_REQUIRED,
     },
   },
 });

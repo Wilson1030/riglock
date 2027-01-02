@@ -23,10 +23,18 @@ import {
   type RunnerOptions,
 } from "./cliRunner.js";
 import {
+  PLUGIN_SYNC_COOLDOWN_MS,
+  makeDefaultPluginSyncState,
+  readPluginSyncState,
+  runPluginAutoSync,
+  type PluginSyncOptions,
+} from "./pluginSync.js";
+import {
   isSafeRepoRelativePath,
   type AutoUpdateMode,
   type BootstrapState,
   type OpenViolationResult,
+  type PluginSyncState,
   type ReportResult,
   type RigLockSnapshot,
   type SetRecheckResult,
@@ -72,12 +80,16 @@ interface CacheEntry {
 export interface WorkerRuntimeOptions extends RunnerOptions {
   readonly canonicalize?: (path: string) => string | null;
   readonly bootstrap?: BootstrapOptions;
+  readonly pluginSync?: PluginSyncOptions;
   readonly coreSyncDelayMs?: number;
   readonly coreSyncIntervalMs?: number;
+  readonly pluginSyncDelayMs?: number;
+  readonly pluginSyncIntervalMs?: number;
   readonly disableAutoBootstrap?: boolean;
 }
 
 const CORE_SYNC_DELAY_MS = 5_000;
+const PLUGIN_SYNC_DELAY_MS = 10_000;
 
 let runtimeOpts: WorkerRuntimeOptions = {};
 
@@ -87,11 +99,13 @@ export function configureWorkerForTests(opts: WorkerRuntimeOptions): void {
 
 let sessionToken = 0;
 let coreSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let pluginSyncTimer: ReturnType<typeof setTimeout> | null = null;
 let bootstrapInFlight: Promise<BootstrapState> | null = null;
 let upgradeInFlight: Promise<BootstrapState> | null = null;
 let activeManagedOwned = false;
 let activeManagedAppDir: string | null = null;
 let activeBootstrap: BootstrapState = makeBootstrapState({ phase: "idle" });
+let activePluginSync: PluginSyncState = makeDefaultPluginSyncState();
 let generation = 0;
 let focusGeneration = 0;
 let lookupSeq = 0;
@@ -166,6 +180,7 @@ function buildViewStateWithChip(): { view: WorkerViewState; chip: StatusChipUpda
     snapshot: activeSnapshot,
     error: activeError,
     bootstrap: activeBootstrap,
+    pluginSync: activePluginSync,
   };
   return { view, chip };
 }
@@ -626,6 +641,85 @@ async function readAutoUpdateMode(orca: OrcaWorkerLike): Promise<AutoUpdateMode>
     // default to patch
   }
   return "patch";
+}
+
+async function readAutoSyncPlugin(orca: OrcaWorkerLike): Promise<boolean> {
+  if (!orca.host.has("settings.get")) return true;
+  try {
+    const res = (await orca.host.call("settings.get")) as { settings?: Record<string, unknown> } | null;
+    if (res?.settings?.autoSyncPlugin === false) return false;
+  } catch {
+    // default to true
+  }
+  return true;
+}
+
+function shouldRunLifecyclePluginSync(): boolean {
+  if (runtimeOpts.disableAutoBootstrap) return false;
+  if (runtimeOpts.pluginSync) return true;
+  if (runtimeOpts.cliCommand && runtimeOpts.cliCommand !== "riglock") return false;
+  return true;
+}
+
+function getRigLockHomeForPluginSync(): string {
+  const env = runtimeOpts.pluginSync?.env ?? runtimeOpts.env ?? process.env;
+  return runtimeOpts.pluginSync?.riglockHome ?? runtimeOpts.bootstrap?.riglockHome ?? getRigLockHome(env);
+}
+
+function schedulePluginSync(
+  orca: OrcaWorkerLike,
+  delayMs: number = runtimeOpts.pluginSyncDelayMs ?? PLUGIN_SYNC_DELAY_MS,
+): void {
+  if (pluginSyncTimer) {
+    clearTimeout(pluginSyncTimer);
+    pluginSyncTimer = null;
+  }
+  const capturedSession = sessionToken;
+  pluginSyncTimer = setTimeout(() => {
+    pluginSyncTimer = null;
+    if (capturedSession !== sessionToken) return;
+    void (async () => {
+      try {
+        const autoSyncPlugin = await readAutoSyncPlugin(orca);
+        if (capturedSession !== sessionToken) return;
+        const env = runtimeOpts.pluginSync?.env ?? runtimeOpts.env ?? process.env;
+        const res = await runPluginAutoSync({
+          env,
+          riglockHome: getRigLockHomeForPluginSync(),
+          autoSyncPlugin,
+          ...runtimeOpts.pluginSync,
+        });
+        if (capturedSession !== sessionToken) return;
+        activePluginSync = res.state;
+        syncUi(orca);
+      } catch (err: unknown) {
+        orca.log(`plugin sync failed: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        if (capturedSession === sessionToken) {
+          schedulePluginSync(orca, runtimeOpts.pluginSyncIntervalMs ?? PLUGIN_SYNC_COOLDOWN_MS);
+        }
+      }
+    })();
+  }, delayMs);
+  pluginSyncTimer.unref();
+}
+
+async function handleRetryPluginSync(orca: OrcaWorkerLike): Promise<PluginSyncState> {
+  const capturedSession = sessionToken;
+  const autoSyncPlugin = await readAutoSyncPlugin(orca);
+  const env = runtimeOpts.pluginSync?.env ?? runtimeOpts.env ?? process.env;
+  const res = await runPluginAutoSync({
+    env,
+    riglockHome: getRigLockHomeForPluginSync(),
+    autoSyncPlugin,
+    ...runtimeOpts.pluginSync,
+    manualRetry: true,
+  });
+  if (capturedSession === sessionToken) {
+    activePluginSync = res.state;
+    syncUi(orca);
+  }
+  return res.state;
 }
 
 function shouldRunLifecycleBootstrap(): boolean {
@@ -1117,11 +1211,16 @@ export default function activate(orca: OrcaWorkerLike): void {
   orca.panels.handle("riglock.setRecheck", (input: unknown) => handleSetRecheck(orca, input));
   orca.panels.handle("riglock.retryBootstrap", () => runBootstrapSequence(orca, true));
   orca.panels.handle("riglock.upgradeCore", (input: unknown) => handleUpgradeCore(orca, input));
+  orca.panels.handle("riglock.retryPluginSync", () => handleRetryPluginSync(orca));
 
   // Fire-and-forget bootstrap + delayed 24h core auto-sync (never blocks activate or getState).
   if (shouldRunLifecycleBootstrap()) {
     void runBootstrapSequence(orca, false);
     scheduleCoreSync(orca);
+  }
+  if (shouldRunLifecyclePluginSync()) {
+    activePluginSync = readPluginSyncState(getRigLockHomeForPluginSync());
+    schedulePluginSync(orca);
   }
 
   orca.commands.register("refresh", async () => {
@@ -1211,11 +1310,16 @@ export function deactivate(): void {
     clearTimeout(coreSyncTimer);
     coreSyncTimer = null;
   }
+  if (pluginSyncTimer) {
+    clearTimeout(pluginSyncTimer);
+    pluginSyncTimer = null;
+  }
   bootstrapInFlight = null;
   upgradeInFlight = null;
   activeManagedOwned = false;
   activeManagedAppDir = null;
   activeBootstrap = makeBootstrapState({ phase: "idle" });
+  activePluginSync = makeDefaultPluginSyncState();
   cancelInFlight();
   focusGeneration += 1;
   generation += 1;
