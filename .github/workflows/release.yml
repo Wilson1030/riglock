@@ -92,7 +92,7 @@ jobs:
           assert manifest["main"] == "src/worker.ts"
           assert "hooks" not in manifest.get("contributes", {})
           caps = {c["kind"] for c in manifest["capabilities"]}
-          assert caps == {"workspace:read", "workspace:write", "agent:read", "notifications:show"}, caps
+          assert caps == {"workspace:read", "workspace:write", "agent:read", "notifications:show", "settings:own"}, caps
           pkg = json.loads(Path("plugins/orca-riglock/package.json").read_text(encoding="utf-8"))
           assert not pkg.get("dependencies"), "Runtime dependencies forbidden in plugins/orca-riglock"
           print("Validated plugins/orca-riglock manifest:", manifest["version"])

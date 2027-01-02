@@ -109,13 +109,33 @@ class TestV030SelfUpdate(unittest.TestCase):
         save_journal({"agent_notice": "riglock_updated: 0.3.0 -> 0.3.1", "last_attempt_at": time.time()})
         stdout_buf = io.StringIO()
         stderr_buf = io.StringIO()
-        with patch("sys.stdout", stdout_buf), patch("riglock.updater.fetch_latest_version", side_effect=AssertionError("NO INLINE NETWORK")), patch("riglock.updater.spawn_background_updater") as mock_spawn:
+        clean_env = {"CI": "", "GITHUB_ACTIONS": "", "PYTEST_CURRENT_TEST": "", "RIGLOCK_NO_AUTO_UPDATE": ""}
+        with patch.dict(os.environ, clean_env, clear=False), patch("sys.stdout", stdout_buf), patch("riglock.updater.fetch_latest_version", side_effect=AssertionError("NO INLINE NETWORK")), patch("riglock.updater.spawn_background_updater") as mock_spawn:
             res = maybe_notify_update(current_version="0.3.1", interactive_tty=False, stream=stderr_buf)
         self.assertTrue(res["notified"])
         self.assertEqual(stdout_buf.getvalue(), "")
         self.assertEqual(stderr_buf.getvalue().strip(), "riglock_updated: 0.3.0 -> 0.3.1")
         self.assertIsNone(load_journal().get("agent_notice"))
         mock_spawn.assert_not_called()
+
+    def test_non_tty_agent_notice_in_ci_emits_without_writing_journal(self) -> None:
+        save_journal({"agent_notice": "riglock_updated: 0.3.0 -> 0.3.1", "last_attempt_at": time.time()})
+        journal_path = self.home / "updater_journal.json"
+        before_bytes = journal_path.read_bytes()
+        for ci_env in (
+            {"CI": "true", "GITHUB_ACTIONS": "", "PYTEST_CURRENT_TEST": "", "RIGLOCK_NO_AUTO_UPDATE": ""},
+            {"CI": "", "GITHUB_ACTIONS": "true", "PYTEST_CURRENT_TEST": "", "RIGLOCK_NO_AUTO_UPDATE": ""},
+        ):
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            with patch.dict(os.environ, ci_env, clear=False), patch("sys.stdout", stdout_buf), patch("riglock.updater.spawn_background_updater") as mock_spawn, patch("riglock.updater.save_journal") as mock_save:
+                res = maybe_notify_update(current_version="0.3.1", interactive_tty=False, stream=stderr_buf)
+            self.assertTrue(res["notified"])
+            self.assertEqual(stdout_buf.getvalue(), "")
+            self.assertEqual(stderr_buf.getvalue().strip(), "riglock_updated: 0.3.0 -> 0.3.1")
+            mock_spawn.assert_not_called()
+            mock_save.assert_not_called()
+            self.assertEqual(journal_path.read_bytes(), before_bytes)
 
     def test_advisory_lock_prevents_concurrent_claim(self) -> None:
         lock_file = self.home / "test.lock"

@@ -79,6 +79,7 @@ export function configureWorkerForTests(opts: WorkerRuntimeOptions): void {
 let sessionToken = 0;
 let coreSyncTimer: ReturnType<typeof setTimeout> | null = null;
 let bootstrapInFlight: Promise<BootstrapState> | null = null;
+let upgradeInFlight: Promise<BootstrapState> | null = null;
 let activeBootstrap: BootstrapState = makeBootstrapState({ phase: "idle" });
 let generation = 0;
 let focusGeneration = 0;
@@ -688,6 +689,8 @@ function scheduleCoreSync(orca: OrcaWorkerLike): void {
     coreSyncTimer = null;
     if (capturedSession !== sessionToken) return;
     void (async () => {
+      // CR #8: Skip managed auto-sync entirely when active source is not managed (e.g. RIGLOCK_APP_DIR / PATH).
+      if (activeBootstrap.installSource !== "managed") return;
       const mode = await readAutoUpdateMode(orca);
       if (capturedSession !== sessionToken) return;
       const syncRes = await runCoreAutoSync({
@@ -696,6 +699,8 @@ function scheduleCoreSync(orca: OrcaWorkerLike): void {
         autoUpdateMode: mode,
       });
       if (capturedSession !== sessionToken) return;
+      // CR #8: Do not overwrite active version / upgradeOffer when running a non-managed source (e.g. RIGLOCK_APP_DIR / PATH).
+      if (activeBootstrap.installSource !== "managed") return;
       if (syncRes.action === "upgraded" && syncRes.targetVersion) {
         activeBootstrap = {
           ...activeBootstrap,
@@ -720,6 +725,13 @@ function scheduleCoreSync(orca: OrcaWorkerLike): void {
 }
 
 async function handleUpgradeCore(orca: OrcaWorkerLike, input: unknown): Promise<BootstrapState> {
+  if (upgradeInFlight) {
+    return upgradeInFlight;
+  }
+  // CR #8: Never force installSource="managed" or upgrade when active source is not managed.
+  if (activeBootstrap.installSource !== "managed") {
+    return activeBootstrap;
+  }
   const req = (input && typeof input === "object" ? input : {}) as { targetVersion?: unknown };
   const target =
     typeof req.targetVersion === "string" && req.targetVersion.trim()
@@ -729,42 +741,58 @@ async function handleUpgradeCore(orca: OrcaWorkerLike, input: unknown): Promise<
     return activeBootstrap;
   }
   const capturedSession = sessionToken;
+  const previousVersion = activeBootstrap.version;
+  const previousOffer = activeBootstrap.upgradeOffer;
   activeBootstrap = {
     ...activeBootstrap,
     phase: "installing",
-    version: target,
+    version: previousVersion,
     errorCode: null,
     errorDetail: null,
     message: `Upgrading to v${target}...`,
   };
   syncUi(orca);
 
-  const res = await installCoreArchive(target, {
-    env: runtimeOpts.env ?? process.env,
-    ...runtimeOpts.bootstrap,
-  });
-  if (capturedSession !== sessionToken) return activeBootstrap;
-  if (!res.ok) {
-    activeBootstrap = {
-      ...activeBootstrap,
-      phase: "error",
-      errorCode: res.errorCode,
-      errorDetail: res.errorDetail,
-      message: `Upgrade to v${target} failed (${res.errorCode}).`,
-    };
-    syncUi(orca);
-    return activeBootstrap;
-  }
-  activeBootstrap = makeBootstrapState({
-    phase: "ready",
-    version: res.version,
-    installSource: "managed",
-    message: "Ready",
-    upgradeOffer: null,
-  });
-  activeCliMissing = false;
-  syncUi(orca);
-  return activeBootstrap;
+  let task!: Promise<BootstrapState>;
+  task = (async (): Promise<BootstrapState> => {
+    try {
+      const res = await installCoreArchive(target, {
+        env: runtimeOpts.env ?? process.env,
+        ...runtimeOpts.bootstrap,
+      });
+      if (capturedSession !== sessionToken) return activeBootstrap;
+      if (!res.ok) {
+        activeBootstrap = {
+          ...activeBootstrap,
+          phase: "error",
+          version: previousVersion,
+          upgradeOffer: previousOffer,
+          errorCode: res.errorCode,
+          errorDetail: res.errorDetail,
+          message: `Upgrade to v${target} failed (${res.errorCode}).`,
+        };
+        syncUi(orca);
+        return activeBootstrap;
+      }
+      activeBootstrap = makeBootstrapState({
+        phase: "ready",
+        version: res.version,
+        installSource: "managed",
+        message: "Ready",
+        upgradeOffer: null,
+      });
+      activeCliMissing = false;
+      syncUi(orca);
+      return activeBootstrap;
+    } finally {
+      if (upgradeInFlight === task) {
+        upgradeInFlight = null;
+      }
+    }
+  })();
+
+  upgradeInFlight = task;
+  return task;
 }
 
 export default function activate(orca: OrcaWorkerLike): void {
@@ -879,6 +907,7 @@ export function deactivate(): void {
     coreSyncTimer = null;
   }
   bootstrapInFlight = null;
+  upgradeInFlight = null;
   activeBootstrap = makeBootstrapState({ phase: "idle" });
   cancelInFlight();
   focusGeneration += 1;

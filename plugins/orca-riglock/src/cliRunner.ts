@@ -1,15 +1,16 @@
 import { spawn } from "node:child_process";
-import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, realpathSync, statSync } from "node:fs";
 import { lstat, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import {
   buildRigLockCliArgs,
   getManagedAppDir,
-  getRigLockHome,
+  getTrustedExecutableHome,
   isValidRigLockAppDir,
   probePython,
   probePythonSync,
+  resolveJsFromShim,
   type PythonInvocation,
 } from "./bootstrap.js";
 import {
@@ -237,11 +238,6 @@ export const defaultExecutor: CommandExecutor = (command, args, options) =>
     });
   });
 
-const WINDOWS_SHIM_JS = [
-  join("node_modules", "@wilson1030", "riglock", "bin", "riglock.js"),
-  join("..", "@wilson1030", "riglock", "bin", "riglock.js"),
-];
-
 function isFile(p: string): boolean {
   try { return statSync(p).isFile(); } catch { return false; }
 }
@@ -250,28 +246,6 @@ function isExec(p: string): boolean {
   if (!isFile(p)) return false;
   if (process.platform === "win32") return true;
   try { accessSync(p, constants.X_OK); return true; } catch { return false; }
-}
-
-function resolveJsFromShim(shimPath: string): string | null {
-  const dir = dirname(shimPath);
-  let content = "";
-  try {
-    content = readFileSync(shimPath, "utf8");
-  } catch {
-    return null;
-  }
-  const m = /"(?:%dp0%|%~dp0)[\\/]([^"]+?riglock\.js)"/i.exec(content);
-  if (m?.[1]) {
-    const c = resolve(dir, m[1]);
-    if (isFile(c)) return c;
-  }
-  if (/riglock\.js/i.test(content)) {
-    for (const rel of WINDOWS_SHIM_JS) {
-      const c = resolve(dir, rel);
-      if (isFile(c)) return c;
-    }
-  }
-  return null;
 }
 
 export interface ResolvedCli {
@@ -363,11 +337,22 @@ export function resolveCliInvocation(
   }
 
   if (trimmed === "riglock" && prefixArgs.length === 0) {
-    // Priority 1: RIGLOCK_APP_DIR env override
+    // Priority 1: RIGLOCK_APP_DIR env override (strictly absolute trusted paths only)
     const envAppDir = (env.RIGLOCK_APP_DIR ?? "").trim();
     const resolveForAppDir = (appDir: string, source: "env" | "managed"): ResolvedCli => {
       const absRoot = resolve(appDir);
-      const py = resolvePythonCommandOnPath(pythonOverride ?? probePythonSync(env, platform), dirs, platform);
+      // CR #7: Distinguish explicit failed probe (pythonOverride === null) from unprobed sync call (undefined).
+      if (pythonOverride === null) {
+        return {
+          command: null,
+          prefixArgs: [],
+          error: "Python 3.10+ not found to run RigLock.",
+          missing: true,
+          source,
+        };
+      }
+      const effectivePython = pythonOverride !== undefined ? pythonOverride : probePythonSync(env, platform);
+      const py = resolvePythonCommandOnPath(effectivePython, dirs, platform);
       if (!py) {
         return {
           command: null,
@@ -387,14 +372,17 @@ export function resolveCliInvocation(
       };
     };
 
-    if (envAppDir && isValidRigLockAppDir(envAppDir)) {
+    if (envAppDir && isAbsolute(envAppDir) && isValidRigLockAppDir(envAppDir)) {
       return resolveForAppDir(envAppDir, "env");
     }
 
-    // Priority 2: Managed ~/.riglock/app
-    const managedDir = getManagedAppDir(getRigLockHome(env));
-    if (isValidRigLockAppDir(managedDir)) {
-      return resolveForAppDir(managedDir, "managed");
+    // Priority 2: Managed ~/.riglock/app (never resolve relative RIGLOCK_HOME against workspace repo!)
+    const trustedHome = getTrustedExecutableHome(env);
+    if (trustedHome) {
+      const managedDir = getManagedAppDir(trustedHome);
+      if (isValidRigLockAppDir(managedDir)) {
+        return resolveForAppDir(managedDir, "managed");
+      }
     }
 
     // Priority 3: Existing riglock on PATH (never overwrite external install)
@@ -431,7 +419,6 @@ export interface RunnerOptions {
 }
 
 const RELATIVE_PATH_ENV_KEYS = new Set([
-  "RIGLOCK_HOME",
   "RIGLOCK_WORKTREE_ROOT",
   "RIGLOCK_TASK_STATE_ROOT",
   "PED_TASK_STATE_ROOT",
@@ -467,8 +454,12 @@ async function resolveCliForRun(
   let pyOverride: PythonInvocation | null | undefined;
   if (cmd.trim() === "riglock" && prefix.length === 0) {
     const envAppDir = (env.RIGLOCK_APP_DIR ?? "").trim();
-    const managedDir = getManagedAppDir(getRigLockHome(env));
-    if ((envAppDir && isValidRigLockAppDir(envAppDir)) || isValidRigLockAppDir(managedDir)) {
+    const trustedHome = getTrustedExecutableHome(env);
+    const managedDir = trustedHome ? getManagedAppDir(trustedHome) : null;
+    if (
+      (envAppDir && isAbsolute(envAppDir) && isValidRigLockAppDir(envAppDir)) ||
+      (managedDir && isValidRigLockAppDir(managedDir))
+    ) {
       pyOverride = await probePython(env, process.platform, true);
     }
   }

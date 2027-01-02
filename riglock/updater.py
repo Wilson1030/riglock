@@ -550,7 +550,16 @@ def check_for_update(
     now_ts = time.time() if now is None else now
     last_checked = state.get("last_checked_at")
     cached_latest = state.get("latest_version")
-    cached_patch = state.get("latest_patch_version") if isinstance(state.get("latest_patch_version"), str) else None
+    raw_cached_patch = state.get("latest_patch_version")
+    cached_patch = (
+        raw_cached_patch
+        if (
+            isinstance(raw_cached_patch, str)
+            and is_stable_semver(raw_cached_patch)
+            and classify_update_tier(current_version, raw_cached_patch) == "minor"
+        )
+        else None
+    )
     cached_source = str(state.get("source") or "cache")
 
     if (
@@ -561,13 +570,12 @@ def check_for_update(
         and 0 <= (now_ts - float(last_checked)) < CACHE_TTL_SECONDS
     ):
         avail = is_newer_version(cached_latest, current_version)
-        patch_avail = cached_patch if (cached_patch and is_newer_version(cached_patch, current_version)) else None
         return {
             "status": "ok",
             "current": current_version,
             "latest": cached_latest,
             "latest_stable": cached_latest,
-            "latest_patch": patch_avail,
+            "latest_patch": cached_patch,
             "update_available": avail,
             "tier": classify_update_tier(current_version, cached_latest) if avail else "none",
             "source": cached_source,
@@ -577,13 +585,12 @@ def check_for_update(
     if is_network_blocked(offline=offline):
         if isinstance(cached_latest, str) and parse_semver(cached_latest) is not None and not offline:
             avail = is_newer_version(cached_latest, current_version)
-            patch_avail = cached_patch if (cached_patch and is_newer_version(cached_patch, current_version)) else None
             return {
                 "status": "skipped",
                 "current": current_version,
                 "latest": cached_latest,
                 "latest_stable": cached_latest,
-                "latest_patch": patch_avail,
+                "latest_patch": cached_patch,
                 "update_available": avail,
                 "tier": classify_update_tier(current_version, cached_latest) if avail else "none",
                 "source": cached_source,

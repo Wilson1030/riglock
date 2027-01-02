@@ -584,18 +584,26 @@ def _handle_auto_mode(args: argparse.Namespace, home: Path, install_dir: Path, s
 
     tier = _classify_tier(args.current_version, effective_latest)
     auto_enabled = bool(state_fresh.get("auto_update", False))
+    pinned = state_fresh.get("pinned_version")
+    major_pinned = _record_pin_check(journal, pinned, effective_latest)
 
-    # If a newer major/cross-minor exists AND a same-line stable patch exists, record the major offer
-    # without letting it hide the eligible security patch on the current major.minor line.
+    # If a newer major/cross-minor exists AND a same-line stable patch exists, evaluate pins independently
+    # so pinning blocks offers/updates cleanly while pin=0.6.2 still allows patch 0.6.2.
     if tier == "major" and isinstance(latest_patch, str) and _is_stable_semver(latest_patch) and _classify_tier(args.current_version, latest_patch) == "minor":
-        journal["major_offer"] = {"version": effective_latest, "current": args.current_version, "headline": headline, "offered_at": now_ts}
-        if auto_enabled and not _record_pin_check(journal, state_fresh.get("pinned_version"), latest_patch):
+        patch_pinned = _record_pin_check(journal, pinned, latest_patch)
+        if auto_enabled and not patch_pinned:
+            if not major_pinned:
+                journal["major_offer"] = {"version": effective_latest, "current": args.current_version, "headline": headline, "offered_at": now_ts}
             res = _install_npm_exact(latest_patch) if args.method == "npm-global" else _install_archive_exact(latest_patch, install_dir, home)
             return _record_minor_result(journal, res, args, latest_patch, patch_headline, now_ts)
+        if major_pinned:
+            journal["last_result"] = "pinned"
+            return None
+        journal["major_offer"] = {"version": effective_latest, "current": args.current_version, "headline": headline, "offered_at": now_ts}
         journal["last_result"] = "offered"
         return {"kind": "major_available", "current_version": args.current_version, "latest_version": effective_latest, "headline": headline}
 
-    if tier == "none" or _record_pin_check(journal, state_fresh.get("pinned_version"), effective_latest):
+    if tier == "none" or major_pinned:
         return None
     if tier == "major" or not _is_stable_semver(effective_latest) or not auto_enabled:
         journal["major_offer"] = {"version": effective_latest, "current": args.current_version, "headline": headline, "offered_at": now_ts}

@@ -1,6 +1,8 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import {
+  accessSync,
+  constants,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -115,7 +117,50 @@ const ALLOWED_HTTPS_HOSTS = new Set([
 ]);
 
 const TRUTHY_ENV = new Set(["1", "true", "yes", "on"]);
+const NUM_ID_RE = "(?:0|[1-9][0-9]*)";
+const PRE_ID_RE = "(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)";
 const SEMVER_CORE_RE = /^(?:v|V)?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
+const SEMVER_FULL_RE = new RegExp(
+  `^[vV]?(${NUM_ID_RE})\\.(${NUM_ID_RE})\\.(${NUM_ID_RE})(?:-((?:${PRE_ID_RE})(?:\\.${PRE_ID_RE})*))?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$`,
+);
+
+export const WINDOWS_SHIM_JS = [
+  join("node_modules", "@wilson1030", "riglock", "bin", "riglock.js"),
+  join("..", "@wilson1030", "riglock", "bin", "riglock.js"),
+] as const;
+
+export function resolveJsFromShim(shimPath: string): string | null {
+  const dir = dirname(shimPath);
+  let content = "";
+  try {
+    content = readFileSync(shimPath, "utf8");
+  } catch {
+    return null;
+  }
+  const m = /"(?:%dp0%|%~dp0)[\\/]([^"]+?riglock\.js)"/i.exec(content);
+  if (m?.[1]) {
+    const c = resolve(dir, m[1]);
+    if (isFile(c)) return c;
+  }
+  if (/riglock\.js/i.test(content)) {
+    for (const rel of WINDOWS_SHIM_JS) {
+      const c = resolve(dir, rel);
+      if (isFile(c)) return c;
+    }
+  }
+  return null;
+}
+
+function isExecFile(p: string, platform: NodeJS.Platform): boolean {
+  if (!isFile(p)) return false;
+  if (platform === "win32") return true;
+  try {
+    accessSync(p, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export interface PythonInvocation {
   readonly command: string;
@@ -150,6 +195,7 @@ export interface BootstrapOptions {
   readonly pythonProbe?: (env: NodeJS.ProcessEnv, platform: NodeJS.Platform) => Promise<PythonInvocation | null>;
   readonly healthCheck?: HealthChecker;
   readonly targetVersion?: string;
+  readonly expectedInstalledVersion?: string;
   readonly nowMs?: number;
   readonly autoUpdateMode?: AutoUpdateMode;
   readonly onProgress?: (state: BootstrapState) => void;
@@ -216,9 +262,24 @@ export function getRigLockHome(env: NodeJS.ProcessEnv = process.env): string {
     if (override.startsWith("~/") || override.startsWith("~\\")) {
       return join(homedir(), override.slice(2));
     }
-    return resolve(override);
+    if (isAbsolute(override)) {
+      return resolve(override);
+    }
+    // Never resolve a relative RIGLOCK_HOME against cwd / focused workspace repo.
+    return join(homedir(), ".riglock");
   }
   return join(homedir(), ".riglock");
+}
+
+export function getTrustedExecutableHome(env: NodeJS.ProcessEnv = process.env): string | null {
+  const override = (env.RIGLOCK_HOME ?? "").trim();
+  if (!override) return join(homedir(), ".riglock");
+  if (override === "~") return homedir();
+  if (override.startsWith("~/") || override.startsWith("~\\")) {
+    return join(homedir(), override.slice(2));
+  }
+  if (isAbsolute(override)) return resolve(override);
+  return null;
 }
 
 export function getManagedAppDir(riglockHome: string): string {
@@ -318,12 +379,66 @@ export function isSameMinorPatchBump(current: string, candidate: string): boolea
   return c.major === t.major && c.minor === t.minor && t.patch > c.patch;
 }
 
+export type SemverKey = readonly [
+  number,
+  number,
+  number,
+  0 | 1,
+  readonly (readonly [0 | 1, number, string])[],
+];
+
+/**
+ * Parse full SemVer 2.0.0 (including prerelease and build metadata) matching
+ * Python `riglock.updater.parse_semver_key` for `pinned_version` comparison parity.
+ */
+export function parseSemverKey(version: string): SemverKey | null {
+  const m = SEMVER_FULL_RE.exec(version.trim());
+  if (!m) return null;
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  const patch = Number(m[3]);
+  if (!Number.isSafeInteger(major) || !Number.isSafeInteger(minor) || !Number.isSafeInteger(patch)) {
+    return null;
+  }
+  const preRaw = m[4];
+  if (!preRaw) {
+    return [major, minor, patch, 1, []];
+  }
+  const ids: Array<readonly [0 | 1, number, string]> = [];
+  for (const ident of preRaw.split(".")) {
+    if (/^[0-9]+$/.test(ident)) {
+      const n = Number(ident);
+      if (!Number.isSafeInteger(n)) return null;
+      ids.push([0, n, ""]);
+    } else {
+      ids.push([1, 0, ident]);
+    }
+  }
+  return [major, minor, patch, 0, ids];
+}
+
+export function compareSemverKeys(a: SemverKey, b: SemverKey): number {
+  if (a[0] !== b[0]) return a[0] - b[0];
+  if (a[1] !== b[1]) return a[1] - b[1];
+  if (a[2] !== b[2]) return a[2] - b[2];
+  if (a[3] !== b[3]) return a[3] - b[3];
+  const minLen = Math.min(a[4].length, b[4].length);
+  for (let i = 0; i < minLen; i += 1) {
+    const ai = a[4][i]!;
+    const bi = b[4][i]!;
+    if (ai[0] !== bi[0]) return ai[0] - bi[0];
+    if (ai[1] !== bi[1]) return ai[1] - bi[1];
+    if (ai[2] !== bi[2]) return ai[2] < bi[2] ? -1 : 1;
+  }
+  return a[4].length - b[4].length;
+}
+
 export function isPinnedBlocking(candidate: string, pinned: unknown): boolean {
   if (typeof pinned !== "string" || !pinned.trim()) return false;
-  const p = parseStableSemver(pinned);
-  const c = parseStableSemver(candidate);
+  const p = parseSemverKey(pinned);
+  const c = parseSemverKey(candidate);
   if (!p || !c) return false;
-  return compareSemver(c, p) > 0;
+  return compareSemverKeys(c, p) > 0;
 }
 
 export function selectReleaseVersions(releases: unknown, currentVersion: string): ReleaseSelection {
@@ -668,31 +783,69 @@ export function classifyNetworkError(err: unknown, usingProxy: boolean): Bootstr
   return "http_error";
 }
 
-function shouldBypassProxy(hostname: string, noProxyRaw: string): boolean {
+export function shouldBypassProxy(target: URL | string, noProxyRaw: string): boolean {
   if (!noProxyRaw.trim()) return false;
-  const host = hostname.toLowerCase();
+  const targetUrl = typeof target === "string" ? new URL(target) : target;
+  const host = targetUrl.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const targetPort = targetUrl.port || (targetUrl.protocol === "http:" ? "80" : "443");
+
   for (const rawEntry of noProxyRaw.split(",")) {
     const entry = rawEntry.trim().toLowerCase();
     if (!entry) continue;
     if (entry === "*") return true;
-    const clean = entry.replace(/^\./, "").split(":")[0] ?? "";
-    if (!clean) continue;
-    if (host === clean || host.endsWith(`.${clean}`)) return true;
+
+    let entryHost = entry;
+    let entryPort: string | null = null;
+    if (entry.startsWith("[")) {
+      const closeIdx = entry.indexOf("]");
+      if (closeIdx > 0) {
+        entryHost = entry.slice(1, closeIdx);
+        const rest = entry.slice(closeIdx + 1);
+        if (rest.startsWith(":")) {
+          entryPort = rest.slice(1) || null;
+        }
+      }
+    } else {
+      const colonIdx = entry.lastIndexOf(":");
+      if (colonIdx > 0 && entry.indexOf(":") === colonIdx) {
+        entryHost = entry.slice(0, colonIdx);
+        entryPort = entry.slice(colonIdx + 1) || null;
+      }
+    }
+
+    const cleanHost = entryHost.replace(/^\./, "");
+    if (!cleanHost) continue;
+    if (entryPort !== null && entryPort !== targetPort) continue;
+    if (host === cleanHost || host.endsWith(`.${cleanHost}`)) return true;
   }
   return false;
 }
 
-function pickProxyUrl(target: URL, env: NodeJS.ProcessEnv): URL | null {
+export function pickProxyUrl(target: URL, env: NodeJS.ProcessEnv): URL | null {
   const noProxy = env.NO_PROXY ?? env.no_proxy ?? "";
-  if (shouldBypassProxy(target.hostname, noProxy)) return null;
-  const raw = env.HTTPS_PROXY ?? env.https_proxy ?? env.HTTP_PROXY ?? env.http_proxy ?? "";
-  if (!raw.trim()) return null;
+  if (shouldBypassProxy(target, noProxy)) return null;
+  const raw = (env.HTTPS_PROXY ?? env.https_proxy ?? env.HTTP_PROXY ?? env.http_proxy ?? "").trim();
+  if (!raw) return null;
+  let parsed: URL;
   try {
-    const parsed = new URL(raw.trim());
-    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed : null;
+    parsed = new URL(raw);
   } catch {
-    return null;
+    // Never echo raw proxy string (may contain credentials).
+    throw new BootstrapError("proxy_error", "Invalid proxy URL configuration.");
   }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new BootstrapError(
+      "proxy_error",
+      `Unsupported proxy scheme '${parsed.protocol}' (only http: and https: are supported).`,
+    );
+  }
+  if (parsed.protocol === "http:" && (parsed.username || parsed.password)) {
+    throw new BootstrapError(
+      "proxy_error",
+      "Authenticated plaintext HTTP proxy is refused; use an HTTPS proxy URL.",
+    );
+  }
+  return parsed;
 }
 
 function requestViaHttps(
@@ -778,13 +931,16 @@ function requestViaHttps(
       headers: proxyHeaders,
       timeout: timeoutMs,
     });
-    connectReq.on("connect", (res, socket) => {
+    connectReq.on("connect", (res, socket, head) => {
       if ((res.statusCode ?? 0) !== 200) {
         socket.destroy();
         rejectPromise(
           new BootstrapError("proxy_error", `Proxy CONNECT failed with HTTP ${String(res.statusCode ?? 0)}.`),
         );
         return;
+      }
+      if (head && head.length > 0) {
+        socket.unshift(head);
       }
       const tlsSocket = tls.connect({ socket, servername: url.hostname });
       tlsSocket.on("error", (err) => {
@@ -1039,6 +1195,26 @@ function readTarOctal(buf: Buffer, start: number, len: number): number {
   return parseInt(raw, 8);
 }
 
+function parsePaxPath(content: Buffer): string | null {
+  let pos = 0;
+  let pathVal: string | null = null;
+  while (pos < content.length) {
+    const sp = content.indexOf(0x20, pos);
+    if (sp < 0) break;
+    const lenStr = content.subarray(pos, sp).toString("ascii");
+    if (!/^[0-9]+$/.test(lenStr)) break;
+    const recLen = parseInt(lenStr, 10);
+    if (recLen <= sp - pos + 1 || pos + recLen > content.length) break;
+    const rec = content.subarray(sp + 1, pos + recLen).toString("utf8").replace(/\n$/, "");
+    pos += recLen;
+    const eq = rec.indexOf("=");
+    if (eq > 0 && rec.slice(0, eq) === "path") {
+      pathVal = rec.slice(eq + 1);
+    }
+  }
+  return pathVal;
+}
+
 function extractTarGzSafe(archiveBytes: Buffer, destDir: string): void {
   const absDest = resolve(destDir);
   mkdirSync(absDest, { recursive: true });
@@ -1057,6 +1233,7 @@ function extractTarGzSafe(archiveBytes: Buffer, destDir: string): void {
   let fileCount = 0;
   let totalBytes = 0;
   let gnuLongName: string | null = null;
+  let paxPath: string | null = null;
   const seenFiles = new Set<string>();
   const seenDirs = new Set<string>();
 
@@ -1083,12 +1260,19 @@ function extractTarGzSafe(archiveBytes: Buffer, destDir: string): void {
       gnuLongName = content.toString("utf8").replace(/\0+$/, "");
       continue;
     }
-    if (typeFlag === "x" || typeFlag === "g") {
-      // PAX metadata header: skip cleanly
+    if (typeFlag === "x") {
+      const parsedPax = parsePaxPath(content);
+      if (parsedPax !== null) {
+        paxPath = parsedPax;
+      }
+      continue;
+    }
+    if (typeFlag === "g") {
       continue;
     }
 
-    const rawName = gnuLongName ?? (prefix ? `${prefix}/${baseName}` : baseName);
+    const rawName = paxPath ?? gnuLongName ?? (prefix ? `${prefix}/${baseName}` : baseName);
+    paxPath = null;
     gnuLongName = null;
 
     if (typeFlag === "1" || typeFlag === "2") {
@@ -1243,10 +1427,125 @@ async function writeJsonAtomic(path: string, data: Record<string, unknown>): Pro
   }
 }
 
+async function quarantineAndDeleteManagedDir(
+  riglockHome: string,
+  target: string,
+  label: string,
+): Promise<string | null> {
+  if (!existsSync(target)) return null;
+  if (!isManagedInstall(target)) {
+    return `Refusing to delete unmarked ${label} directory.`;
+  }
+  const quarantine = join(riglockHome, `.app.discard.${randomUUID()}`);
+  try {
+    await renameWithRetry(target, quarantine);
+  } catch (err) {
+    return `Failed to quarantine ${label}: ${sanitizeText(err instanceof Error ? err.message : String(err), 240)}`;
+  }
+  if (!isManagedInstall(quarantine)) {
+    try {
+      await renameWithRetry(quarantine, target);
+    } catch {
+      // best effort restore of unmarked directory
+    }
+    return `Managed marker disappeared from ${label} during async check; restored original directory untouched.`;
+  }
+  try {
+    await rmDirWithRetry(quarantine);
+  } catch (err) {
+    try {
+      if (!existsSync(target)) {
+        await renameWithRetry(quarantine, target);
+      }
+    } catch {
+      // best effort restore
+    }
+    return `Failed to remove quarantined ${label}: ${sanitizeText(err instanceof Error ? err.message : String(err), 240)}`;
+  }
+  return null;
+}
+
+async function runHealthCheckWithCatch(
+  healthCheckFn: HealthChecker,
+  python: PythonInvocation,
+  dir: string,
+  expectedVer: string,
+  env: NodeJS.ProcessEnv,
+): Promise<HealthCheckerResult> {
+  try {
+    return await healthCheckFn(python, dir, expectedVer, env);
+  } catch (err) {
+    return {
+      ok: false,
+      output: "",
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+async function recoverPendingTempBackup(
+  riglockHome: string,
+  appDir: string,
+  tempBackupDir: string,
+  python: PythonInvocation,
+  healthCheckFn: HealthChecker,
+  env: NodeJS.ProcessEnv,
+): Promise<string | null> {
+  if (!existsSync(tempBackupDir)) return null;
+  if (!isManagedInstall(tempBackupDir)) {
+    return "Refusing to remove unmarked ~/.riglock/.app.prev.tmp directory.";
+  }
+  const appExistsNow = existsSync(appDir);
+  if (appExistsNow && !isManagedInstall(appDir)) {
+    return "Refusing to modify unmarked ~/.riglock/app directory.";
+  }
+  const existingAppHealthy =
+    appExistsNow && isValidRigLockAppDir(appDir)
+      ? (await runHealthCheckWithCatch(healthCheckFn, python, appDir, readInstalledVersion(appDir) ?? "", env)).ok
+      : false;
+  if (existingAppHealthy) {
+    return await quarantineAndDeleteManagedDir(riglockHome, tempBackupDir, "~/.riglock/.app.prev.tmp");
+  }
+  const tmpHealthy = isValidRigLockAppDir(tempBackupDir)
+    ? (await runHealthCheckWithCatch(healthCheckFn, python, tempBackupDir, readInstalledVersion(tempBackupDir) ?? "", env)).ok
+    : false;
+  if (!tmpHealthy) {
+    return "Recoverable managed backup exists in ~/.riglock/.app.prev.tmp while app is missing or unhealthy; refusing to delete it.";
+  }
+  if (existsSync(tempBackupDir) && !isManagedInstall(tempBackupDir)) {
+    return "Managed marker disappeared from ~/.riglock/.app.prev.tmp during async check; aborting recovery.";
+  }
+  if (existsSync(appDir)) {
+    const delAppErr = await quarantineAndDeleteManagedDir(riglockHome, appDir, "~/.riglock/app");
+    if (delAppErr) return delAppErr;
+  }
+  if (!existsSync(tempBackupDir) || !isManagedInstall(tempBackupDir)) {
+    return "Managed backup ~/.riglock/.app.prev.tmp changed during async check; aborting recovery.";
+  }
+  try {
+    await renameWithRetry(tempBackupDir, appDir);
+  } catch (err) {
+    return `Failed to recover app from .app.prev.tmp: ${sanitizeText(err instanceof Error ? err.message : String(err), 240)}`;
+  }
+  const recoveredCheck = await runHealthCheckWithCatch(healthCheckFn, python, appDir, readInstalledVersion(appDir) ?? "", env);
+  if (!recoveredCheck.ok) {
+    try {
+      await renameWithRetry(appDir, tempBackupDir);
+    } catch {
+      // best effort preserve recovered copy
+    }
+    return `Recovered app from .app.prev.tmp failed health check: ${sanitizeText(recoveredCheck.error ?? recoveredCheck.output, 240)}`;
+  }
+  return null;
+}
+
 export async function installCoreArchive(
   targetVersion: string,
   options: BootstrapOptions = {},
-): Promise<{ ok: true; version: string; appDir: string; sha256: string } | { ok: false; errorCode: BootstrapErrorCode; errorDetail: string }> {
+): Promise<
+  | { ok: true; version: string; appDir: string; sha256: string }
+  | { ok: false; skipped?: boolean; errorCode: BootstrapErrorCode; errorDetail: string }
+> {
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
   const riglockHome = options.riglockHome ?? getRigLockHome(env);
@@ -1311,6 +1610,20 @@ export async function installCoreArchive(
     return { ok: false, errorCode: "io_error", errorDetail: lockedErr };
   }
 
+  // Re-verify expectedInstalledVersion under updater.lock to prevent concurrent downgrades.
+  if (options.expectedInstalledVersion !== undefined) {
+    const actualInstalled = existsSync(appDir) ? readInstalledVersion(appDir) : null;
+    if (actualInstalled !== options.expectedInstalledVersion) {
+      await lock.release();
+      return {
+        ok: false,
+        skipped: true,
+        errorCode: "io_error",
+        errorDetail: `Installed version changed concurrently (${String(options.expectedInstalledVersion)} -> ${String(actualInstalled)}); skipping auto-sync.`,
+      };
+    }
+  }
+
   const hadExistingApp = existsSync(appDir);
   const previousVersion = hadExistingApp ? readInstalledVersion(appDir) : null;
 
@@ -1322,9 +1635,15 @@ export async function installCoreArchive(
       archiveBytes = await fetcher(archiveUrl, REQUEST_TIMEOUT_MS, MAX_UNCOMPRESSED_BYTES);
       sumsBytes = await fetcher(sumsUrl, REQUEST_TIMEOUT_MS, MAX_TEXT_BYTES);
     } catch (err) {
+      let usingProxy = false;
+      try {
+        usingProxy = Boolean(pickProxyUrl(new URL(archiveUrl), env));
+      } catch {
+        usingProxy = true;
+      }
       return {
         ok: false,
-        errorCode: classifyNetworkError(err, Boolean(pickProxyUrl(new URL(archiveUrl), env))),
+        errorCode: classifyNetworkError(err, usingProxy),
         errorDetail: sanitizeText(err instanceof Error ? err.message : String(err), 300),
       };
     }
@@ -1380,133 +1699,21 @@ export async function installCoreArchive(
       };
     }
 
-    const runHealthCheckSafe = async (
+    const runHealthCheckSafe = (
       dir: string,
       expectedVer: string,
-    ): Promise<HealthCheckerResult> => {
-      try {
-        return await healthCheckFn(python, dir, expectedVer, env);
-      } catch (err) {
-        return {
-          ok: false,
-          output: "",
-          error: err instanceof Error ? err.message : String(err),
-        };
-      }
-    };
+    ): Promise<HealthCheckerResult> => runHealthCheckWithCatch(healthCheckFn, python, dir, expectedVer, env);
 
-    const quarantineAndDeleteManagedDir = async (
-      target: string,
-      label: string,
-    ): Promise<string | null> => {
-      if (!existsSync(target)) return null;
-      if (!isManagedInstall(target)) {
-        return `Refusing to delete unmarked ${label} directory.`;
-      }
-      const quarantine = join(riglockHome, `.app.discard.${randomUUID()}`);
-      try {
-        await renameWithRetry(target, quarantine);
-      } catch (err) {
-        return `Failed to quarantine ${label}: ${sanitizeText(err instanceof Error ? err.message : String(err), 240)}`;
-      }
-      if (!isManagedInstall(quarantine)) {
-        try {
-          await renameWithRetry(quarantine, target);
-        } catch {
-          // best effort restore of unmarked directory
-        }
-        return `Managed marker disappeared from ${label} during async check; restored original directory untouched.`;
-      }
-      try {
-        await rmDirWithRetry(quarantine);
-      } catch (err) {
-        try {
-          if (!existsSync(target)) {
-            await renameWithRetry(quarantine, target);
-          }
-        } catch {
-          // best effort restore
-        }
-        return `Failed to remove quarantined ${label}: ${sanitizeText(err instanceof Error ? err.message : String(err), 240)}`;
-      }
-      return null;
-    };
-
-    // Never blindly delete .app.prev.tmp based on file existence alone: require app to PASS
-    // the actual health check first. If app is missing/unhealthy, recover from .app.prev.tmp
-    // before attempting any new swap; if recovery fails, abort leaving .app.prev.tmp intact.
-    if (existsSync(tempBackupDir)) {
-      if (!isManagedInstall(tempBackupDir)) {
-        return {
-          ok: false,
-          errorCode: "io_error",
-          errorDetail: "Refusing to remove unmarked ~/.riglock/.app.prev.tmp directory.",
-        };
-      }
-      const existingAppHealthy =
-        appExistsNow && isValidRigLockAppDir(appDir)
-          ? (await runHealthCheckSafe(appDir, readInstalledVersion(appDir) ?? "")).ok
-          : false;
-      if (existingAppHealthy) {
-        const delTmpErr = await quarantineAndDeleteManagedDir(tempBackupDir, "~/.riglock/.app.prev.tmp");
-        if (delTmpErr) {
-          return { ok: false, errorCode: "io_error", errorDetail: delTmpErr };
-        }
-      } else {
-        const tmpHealthy = isValidRigLockAppDir(tempBackupDir)
-          ? (await runHealthCheckSafe(tempBackupDir, readInstalledVersion(tempBackupDir) ?? "")).ok
-          : false;
-        if (!tmpHealthy) {
-          return {
-            ok: false,
-            errorCode: "io_error",
-            errorDetail: "Recoverable managed backup exists in ~/.riglock/.app.prev.tmp while app is missing or unhealthy; refusing to delete it.",
-          };
-        }
-        // Re-verify ownership on both app and .app.prev.tmp AFTER awaiting async health checks.
-        if (existsSync(tempBackupDir) && !isManagedInstall(tempBackupDir)) {
-          return {
-            ok: false,
-            errorCode: "io_error",
-            errorDetail: "Managed marker disappeared from ~/.riglock/.app.prev.tmp during async check; aborting recovery.",
-          };
-        }
-        if (existsSync(appDir)) {
-          const delAppErr = await quarantineAndDeleteManagedDir(appDir, "~/.riglock/app");
-          if (delAppErr) {
-            return { ok: false, errorCode: "io_error", errorDetail: delAppErr };
-          }
-        }
-        if (!existsSync(tempBackupDir) || !isManagedInstall(tempBackupDir)) {
-          return {
-            ok: false,
-            errorCode: "io_error",
-            errorDetail: "Managed backup ~/.riglock/.app.prev.tmp changed during async check; aborting recovery.",
-          };
-        }
-        try {
-          await renameWithRetry(tempBackupDir, appDir);
-        } catch (err) {
-          return {
-            ok: false,
-            errorCode: "io_error",
-            errorDetail: `Failed to recover app from .app.prev.tmp: ${sanitizeText(err instanceof Error ? err.message : String(err), 240)}`,
-          };
-        }
-        const recoveredCheck = await runHealthCheckSafe(appDir, readInstalledVersion(appDir) ?? "");
-        if (!recoveredCheck.ok) {
-          try {
-            await renameWithRetry(appDir, tempBackupDir);
-          } catch {
-            // best effort preserve recovered copy
-          }
-          return {
-            ok: false,
-            errorCode: "io_error",
-            errorDetail: `Recovered app from .app.prev.tmp failed health check: ${sanitizeText(recoveredCheck.error ?? recoveredCheck.output, 240)}`,
-          };
-        }
-      }
+    const recoverErr = await recoverPendingTempBackup(
+      riglockHome,
+      appDir,
+      tempBackupDir,
+      python,
+      healthCheckFn,
+      env,
+    );
+    if (recoverErr) {
+      return { ok: false, errorCode: "io_error", errorDetail: recoverErr };
     }
 
     const activeAppExists = existsSync(appDir);
@@ -1728,19 +1935,46 @@ export async function installCoreArchive(
   }
 }
 
-export async function fetchRemoteReleaseSelection(
+export interface ReleaseDiscoveryResult {
+  readonly selection: ReleaseSelection | null;
+  readonly errorCode: BootstrapErrorCode | null;
+  readonly errorDetail: string | null;
+}
+
+export async function fetchRemoteReleaseSelectionDetailed(
   currentVersion: string,
   options: { env?: NodeJS.ProcessEnv; fetcher?: HttpFetcher } = {},
-): Promise<ReleaseSelection | null> {
+): Promise<ReleaseDiscoveryResult> {
   const env = options.env ?? process.env;
   const fetcher = options.fetcher ?? createDefaultFetcher(env);
   try {
     const body = await fetcher(GITHUB_RELEASES_API, CHECK_TIMEOUT_MS, MAX_TEXT_BYTES);
     const parsed = JSON.parse(body.toString("utf8")) as unknown;
-    return selectReleaseVersions(parsed, currentVersion);
-  } catch {
-    return null;
+    return {
+      selection: selectReleaseVersions(parsed, currentVersion),
+      errorCode: null,
+      errorDetail: null,
+    };
+  } catch (err) {
+    let usingProxy = false;
+    try {
+      usingProxy = Boolean(pickProxyUrl(new URL(GITHUB_RELEASES_API), env));
+    } catch {
+      usingProxy = true;
+    }
+    return {
+      selection: null,
+      errorCode: classifyNetworkError(err, usingProxy),
+      errorDetail: sanitizeText(err instanceof Error ? err.message : String(err), 240),
+    };
   }
+}
+
+export async function fetchRemoteReleaseSelection(
+  currentVersion: string,
+  options: { env?: NodeJS.ProcessEnv; fetcher?: HttpFetcher } = {},
+): Promise<ReleaseSelection | null> {
+  return (await fetchRemoteReleaseSelectionDetailed(currentVersion, options)).selection;
 }
 
 export function hasRigLockOnPath(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): boolean {
@@ -1752,8 +1986,10 @@ export function hasRigLockOnPath(env: NodeJS.ProcessEnv = process.env, platform:
     .filter((d) => d.length > 0 && isAbsolute(d));
   for (const dir of dirs) {
     if (platform === "win32") {
-      if (isFile(join(dir, "riglock.exe")) || isFile(join(dir, "riglock.cmd"))) return true;
-    } else if (isFile(join(dir, "riglock"))) {
+      if (isFile(join(dir, "riglock.exe"))) return true;
+      const cmd = join(dir, "riglock.cmd");
+      if (isFile(cmd) && resolveJsFromShim(cmd)) return true;
+    } else if (isExecFile(join(dir, "riglock"), platform)) {
       return true;
     }
   }
@@ -1783,10 +2019,10 @@ export async function ensureRigLockReady(options: BootstrapOptions = {}): Promis
     return s;
   };
 
-  // Priority 1: RIGLOCK_APP_DIR env override
+  // Priority 1: RIGLOCK_APP_DIR env override (must be absolute trusted path)
   const envAppDir = (env.RIGLOCK_APP_DIR ?? "").trim();
-  if (envAppDir && isValidRigLockAppDir(envAppDir)) {
-    const py = await (options.pythonProbe ?? ((e, p) => probePython(e, p, true)))(env, platform);
+  if (envAppDir && isAbsolute(envAppDir) && isValidRigLockAppDir(envAppDir)) {
+    const py = await (options.pythonProbe ?? ((e, p) => probePython(e, p, !options.force)))(env, platform);
     if (!py) {
       return notify(
         makeBootstrapState({
@@ -1807,9 +2043,10 @@ export async function ensureRigLockReady(options: BootstrapOptions = {}): Promis
     );
   }
 
-  // Priority 2: Managed ~/.riglock/app (fast-path!)
+  // Priority 2: Managed ~/.riglock/app (fast-path when no pending .app.prev.tmp recovery exists)
+  const pendingTmpBackup = join(riglockHome, ".app.prev.tmp");
   if (isValidRigLockAppDir(managedDir)) {
-    const py = await (options.pythonProbe ?? ((e, p) => probePython(e, p, true)))(env, platform);
+    const py = await (options.pythonProbe ?? ((e, p) => probePython(e, p, !options.force)))(env, platform);
     if (!py) {
       return notify(
         makeBootstrapState({
@@ -1819,6 +2056,44 @@ export async function ensureRigLockReady(options: BootstrapOptions = {}): Promis
           message: "Python 3.10+ is required to run RigLock.",
         }),
       );
+    }
+    if (existsSync(pendingTmpBackup) && !findEnclosingGitRoot(riglockHome)) {
+      const lock = await acquireUpdaterLock(join(riglockHome, "updater.lock"), py, env);
+      if (!lock) {
+        return notify(
+          makeBootstrapState({
+            phase: "error",
+            installSource: "managed",
+            errorCode: "io_error",
+            errorDetail: "Another RigLock update is already in progress while recovering .app.prev.tmp.",
+            message: "Recovery pending (lock busy).",
+          }),
+        );
+      }
+      let recoverErr: string | null = null;
+      try {
+        recoverErr = await recoverPendingTempBackup(
+          riglockHome,
+          managedDir,
+          pendingTmpBackup,
+          py,
+          options.healthCheck ?? defaultHealthCheck,
+          env,
+        );
+      } finally {
+        await lock.release();
+      }
+      if (recoverErr) {
+        return notify(
+          makeBootstrapState({
+            phase: "error",
+            installSource: "managed",
+            errorCode: "io_error",
+            errorDetail: recoverErr,
+            message: "Pending recovery failed.",
+          }),
+        );
+      }
     }
     return notify(
       makeBootstrapState({
@@ -1841,13 +2116,15 @@ export async function ensureRigLockReady(options: BootstrapOptions = {}): Promis
     );
   }
 
-  // Priority 4: Auto-bootstrap (unless opted out or target inside a Git working tree)
-  if (!options.force && isAutoBootstrapBlocked(env)) {
+  // Priority 4: Auto-bootstrap (unless opted out, CI/no-update-check, or target inside a Git working tree)
+  if (!options.force && (isAutoBootstrapBlocked(env) || isAutoUpdateBlocked(env))) {
     return notify(
       makeBootstrapState({
         phase: "disabled",
         installSource: "none",
-        message: "Auto-bootstrap disabled by RIGLOCK_NO_AUTO_BOOTSTRAP=1.",
+        message: isAutoBootstrapBlocked(env)
+          ? "Auto-bootstrap disabled by RIGLOCK_NO_AUTO_BOOTSTRAP=1."
+          : "Auto-bootstrap disabled by CI / RIGLOCK_NO_UPDATE_CHECK / RIGLOCK_NO_AUTO_UPDATE.",
       }),
     );
   }
@@ -1889,10 +2166,45 @@ export async function ensureRigLockReady(options: BootstrapOptions = {}): Promis
     );
   }
 
+  const bootState = readJsonSafe(join(riglockHome, "update_state.json"));
+  const pinnedVersion = bootState.pinned_version;
   let targetVersion = options.targetVersion ?? null;
+  let discoveryError: { code: BootstrapErrorCode; detail: string } | null = null;
   if (!targetVersion) {
-    const selection = await fetchRemoteReleaseSelection("0.0.0", { env, fetcher: options.fetcher });
-    targetVersion = selection?.latestStable ?? RELEASE_VERSION;
+    const discovered = await fetchRemoteReleaseSelectionDetailed("0.0.0", { env, fetcher: options.fetcher });
+    if (discovered.selection?.latestStable) {
+      targetVersion = discovered.selection.latestStable;
+    } else {
+      if (discovered.errorCode && discovered.errorCode === "proxy_error") {
+        return notify(
+          makeBootstrapState({
+            phase: "error",
+            installSource: "none",
+            errorCode: discovered.errorCode,
+            errorDetail: discovered.errorDetail,
+            message: `Bootstrap failed (${discovered.errorCode}).`,
+          }),
+        );
+      }
+      if (discovered.errorCode && discovered.errorDetail) {
+        discoveryError = { code: discovered.errorCode, detail: discovered.errorDetail };
+      }
+      targetVersion = RELEASE_VERSION;
+    }
+  }
+
+  if (isPinnedBlocking(targetVersion, pinnedVersion)) {
+    return notify(
+      makeBootstrapState({
+        phase: "disabled",
+        version: targetVersion,
+        installSource: "none",
+        errorDetail: discoveryError
+          ? `Blocked by pinned_version (${String(pinnedVersion)}); discovery note: ${discoveryError.detail}`
+          : `Blocked by pinned_version (${String(pinnedVersion)}).`,
+        message: `Install blocked by pinned_version (${String(pinnedVersion)}).`,
+      }),
+    );
   }
 
   notify(
@@ -2010,25 +2322,29 @@ export async function runCoreAutoSync(options: BootstrapOptions = {}): Promise<C
     (nowSec - lastCheckedSec) * 1000 < CACHE_TTL_MS;
 
   let selection: ReleaseSelection | null;
+  let effectiveState = state;
   if (cacheFresh && (cachedLatest || cachedPatch)) {
     selection = {
       latestStable: cachedLatest,
       latestPatch: cachedPatch && isSameMinorPatchBump(currentVersion, cachedPatch) ? cachedPatch : null,
     };
   } else {
-    selection = await fetchRemoteReleaseSelection(currentVersion, { env, fetcher: options.fetcher });
+    const discovered = await fetchRemoteReleaseSelectionDetailed(currentVersion, { env, fetcher: options.fetcher });
+    selection = discovered.selection;
     if (!selection) {
       return {
         action: "error",
         currentVersion,
         targetVersion: null,
         upgradeOffer: null,
-        errorCode: "offline",
-        errorDetail: "Failed to check GitHub Releases.",
+        errorCode: discovered.errorCode ?? "offline",
+        errorDetail: discovered.errorDetail ?? "Failed to check GitHub Releases.",
       };
     }
+    // Re-read fresh update_state.json AFTER network I/O so concurrent edits (e.g. pinned_version) are preserved.
+    effectiveState = readJsonSafe(statePath);
     const nextState: Record<string, unknown> = {
-      ...state,
+      ...effectiveState,
       last_checked_at: nowSec,
       latest_version: selection.latestStable ?? selection.latestPatch ?? currentVersion,
       latest_patch_version: selection.latestPatch,
@@ -2041,17 +2357,41 @@ export async function runCoreAutoSync(options: BootstrapOptions = {}): Promise<C
     }
   }
 
-  const curParsed = parseStableSemver(currentVersion);
+  if (effectiveState.update_check === false) {
+    return {
+      action: "skipped",
+      currentVersion,
+      targetVersion: null,
+      upgradeOffer: null,
+      errorCode: null,
+      errorDetail: null,
+    };
+  }
+
+  const freshInstalled = readInstalledVersion(managedDir);
+  if (!freshInstalled || freshInstalled !== currentVersion) {
+    return {
+      action: "skipped",
+      currentVersion: freshInstalled ?? currentVersion,
+      targetVersion: null,
+      upgradeOffer: null,
+      errorCode: null,
+      errorDetail: null,
+    };
+  }
+  const freshPinned = effectiveState.pinned_version ?? pinnedVersion;
+
+  const curParsed = parseStableSemver(freshInstalled);
   const stableParsed = selection.latestStable ? parseStableSemver(selection.latestStable) : null;
   const patchParsed = selection.latestPatch ? parseStableSemver(selection.latestPatch) : null;
 
   const hasNewerStable = Boolean(curParsed && stableParsed && compareSemver(stableParsed, curParsed) > 0);
-  const hasNewerPatch = Boolean(curParsed && patchParsed && isSameMinorPatchBump(currentVersion, patchParsed.raw));
+  const hasNewerPatch = Boolean(curParsed && patchParsed && isSameMinorPatchBump(freshInstalled, patchParsed.raw));
 
   if (!hasNewerStable && !hasNewerPatch) {
     return {
       action: "up_to_date",
-      currentVersion,
+      currentVersion: freshInstalled,
       targetVersion: null,
       upgradeOffer: null,
       errorCode: null,
@@ -2061,21 +2401,36 @@ export async function runCoreAutoSync(options: BootstrapOptions = {}): Promise<C
 
   if (mode === "all") {
     const target = selection.latestStable;
-    if (!target || !hasNewerStable || isPinnedBlocking(target, pinnedVersion)) {
+    if (!target || !hasNewerStable || isPinnedBlocking(target, freshPinned)) {
       return {
         action: "skipped",
-        currentVersion,
+        currentVersion: freshInstalled,
         targetVersion: target,
         upgradeOffer: null,
         errorCode: null,
         errorDetail: null,
       };
     }
-    const res = await installCoreArchive(target, { ...options, env, riglockHome });
+    const res = await installCoreArchive(target, {
+      ...options,
+      env,
+      riglockHome,
+      expectedInstalledVersion: freshInstalled,
+    });
     if (!res.ok) {
+      if (res.skipped) {
+        return {
+          action: "skipped",
+          currentVersion: readInstalledVersion(managedDir) ?? freshInstalled,
+          targetVersion: target,
+          upgradeOffer: null,
+          errorCode: null,
+          errorDetail: null,
+        };
+      }
       return {
         action: "error",
-        currentVersion,
+        currentVersion: freshInstalled,
         targetVersion: target,
         upgradeOffer: null,
         errorCode: res.errorCode,
@@ -2084,7 +2439,7 @@ export async function runCoreAutoSync(options: BootstrapOptions = {}): Promise<C
     }
     return {
       action: "upgraded",
-      currentVersion,
+      currentVersion: freshInstalled,
       targetVersion: res.version,
       upgradeOffer: null,
       errorCode: null,
@@ -2096,28 +2451,46 @@ export async function runCoreAutoSync(options: BootstrapOptions = {}): Promise<C
   const offer: CoreUpgradeOffer | null =
     hasNewerStable &&
     selection.latestStable &&
-    !isSameMinorPatchBump(currentVersion, selection.latestStable) &&
-    !isPinnedBlocking(selection.latestStable, pinnedVersion)
-      ? { currentVersion, targetVersion: selection.latestStable }
+    !isSameMinorPatchBump(freshInstalled, selection.latestStable) &&
+    !isPinnedBlocking(selection.latestStable, freshPinned)
+      ? { currentVersion: freshInstalled, targetVersion: selection.latestStable }
       : null;
 
-  if (hasNewerPatch && selection.latestPatch && !isPinnedBlocking(selection.latestPatch, pinnedVersion)) {
-    const res = await installCoreArchive(selection.latestPatch, { ...options, env, riglockHome });
+  if (hasNewerPatch && selection.latestPatch && !isPinnedBlocking(selection.latestPatch, freshPinned)) {
+    const res = await installCoreArchive(selection.latestPatch, {
+      ...options,
+      env,
+      riglockHome,
+      expectedInstalledVersion: freshInstalled,
+    });
     if (!res.ok) {
+      if (res.skipped) {
+        return {
+          action: "skipped",
+          currentVersion: readInstalledVersion(managedDir) ?? freshInstalled,
+          targetVersion: selection.latestPatch,
+          upgradeOffer: null,
+          errorCode: null,
+          errorDetail: null,
+        };
+      }
       return {
         action: "error",
-        currentVersion,
+        currentVersion: freshInstalled,
         targetVersion: selection.latestPatch,
         upgradeOffer: offer,
         errorCode: res.errorCode,
         errorDetail: res.errorDetail,
       };
     }
+    const updatedOffer: CoreUpgradeOffer | null = offer
+      ? { currentVersion: res.version, targetVersion: offer.targetVersion }
+      : null;
     return {
       action: "upgraded",
-      currentVersion,
+      currentVersion: freshInstalled,
       targetVersion: res.version,
-      upgradeOffer: offer,
+      upgradeOffer: updatedOffer,
       errorCode: null,
       errorDetail: null,
     };
@@ -2126,7 +2499,7 @@ export async function runCoreAutoSync(options: BootstrapOptions = {}): Promise<C
   if (offer) {
     return {
       action: "offer",
-      currentVersion,
+      currentVersion: freshInstalled,
       targetVersion: offer.targetVersion,
       upgradeOffer: offer,
       errorCode: null,
@@ -2136,7 +2509,7 @@ export async function runCoreAutoSync(options: BootstrapOptions = {}): Promise<C
 
   return {
     action: "up_to_date",
-    currentVersion,
+    currentVersion: freshInstalled,
     targetVersion: null,
     upgradeOffer: null,
     errorCode: null,
