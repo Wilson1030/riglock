@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, readFileSync, realpathSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { mkdir, mkdtemp, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, it } from "node:test";
@@ -2729,12 +2729,25 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
 
       // Attempt broken upgrade; block removal of NEW app deterministically per OS.
       const brokenFetcher = async (u: string) => (u.endsWith("SHA256SUMS.txt") ? brokenSums : brokenBytes);
+      let posixDiscardBlocked = false;
       const attempt1Promise = installCoreArchive(version, {
         env: { RIGLOCK_HOME: home },
         platform: "win32",
         riglockHome: home,
         pythonProbe: async () => realPy,
         fetcher: brokenFetcher,
+        renameDir:
+          process.platform !== "win32"
+            ? async (from, to) => {
+                if (!posixDiscardBlocked && from === appDir && to.includes(".app.discard.")) {
+                  posixDiscardBlocked = true;
+                  const err = new Error("EACCES simulated quarantine rename blocked") as NodeJS.ErrnoException;
+                  err.code = "EACCES";
+                  throw err;
+                }
+                await rename(from, to);
+              }
+            : undefined,
       });
 
       // Wait until the broken candidate actually starts its health check (checking.flag exists).
@@ -2745,7 +2758,6 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
       assert.equal(existsSync(checkingFlag), true, "broken candidate health check must have started");
       assert.equal(existsSync(join(tmpPrevDir, "current.txt")), true, "displaced good app should be in .app.prev.tmp");
 
-      const canEnforcePosixChmod = process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0;
       if (process.platform === "win32") {
         const h = spawn(
           realPy.command,
@@ -2791,11 +2803,6 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
             }
           });
         });
-      } else if (canEnforcePosixChmod) {
-        chmodSync(appDir, 0o555);
-        releaseBlocker = async () => {
-          chmodSync(appDir, 0o755);
-        };
       }
 
       // Release broken __main__.py so health check exits 1 while app removal is blocked.
@@ -2805,11 +2812,12 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
       assert.equal(attempt1.ok, false);
       if (!attempt1.ok) {
         assert.equal(attempt1.errorCode, "health_check_failed");
-        if (process.platform === "win32" || canEnforcePosixChmod) {
-          assert.match(attempt1.errorDetail, /rollback incomplete/);
-          assert.equal(existsSync(join(tmpPrevDir, "current.txt")), true);
-          assert.equal(existsSync(prevDir), true);
-        }
+        assert.match(attempt1.errorDetail, /rollback incomplete/);
+        assert.equal(existsSync(join(tmpPrevDir, "current.txt")), true);
+        assert.equal(existsSync(prevDir), true);
+      }
+      if (process.platform !== "win32") {
+        assert.equal(posixDiscardBlocked, true, "POSIX renameDir hook must have blocked appDir quarantine");
       }
 
       if (releaseBlocker) {
@@ -4466,6 +4474,192 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
       releaseUpgrade();
       await pendingUpgrade;
       deactivate();
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it("PR43 R4 CR #1 & CR #2: keeps initially unmarked runnable app ready and reconciles up_to_date/offer without clobbering installing", async () => {
+    const realPy = await getRealPythonForTests();
+    const home = await mkCanonicalTemp("riglock-r4-cr12-");
+    try {
+      const appDir = join(home, "app");
+      await mkdir(join(appDir, "riglock"), { recursive: true });
+      await writeFile(join(appDir, "riglock", "__init__.py"), '__version__ = "0.6.0"\n', "utf8");
+      await writeFile(join(appDir, "riglock", "__main__.py"), "print('riglock 0.6.0')\n", "utf8");
+
+      // CR #1: Initially unmarked runnable ~/.riglock/app stays ready across initial and subsequent sync ticks with 0 writes.
+      let unmarkedFetches = 0;
+      const fakeUnmarked = createFakeOrca([], null);
+      configureWorkerForTests({
+        env: { RIGLOCK_HOME: home, PATH: "", CI: "", GITHUB_ACTIONS: "", PYTEST_CURRENT_TEST: "" },
+        coreSyncDelayMs: 15,
+        coreSyncIntervalMs: 30,
+        bootstrap: {
+          riglockHome: home,
+          pythonProbe: async () => realPy,
+          fetcher: async () => {
+            unmarkedFetches += 1;
+            throw new Error("unmarked install must not fetch or write");
+          },
+        },
+      });
+      activate(fakeUnmarked.orca);
+      await new Promise((r) => setTimeout(r, 110));
+      const unmarkedState = (await fakeUnmarked.request("riglock.getState")) as {
+        bootstrap?: { phase: string; installSource: string; version: string | null; upgradeOffer: unknown };
+        cliMissing?: boolean;
+      };
+      assert.equal(unmarkedState.bootstrap?.phase, "ready");
+      assert.equal(unmarkedState.bootstrap?.installSource, "managed");
+      assert.equal(unmarkedState.bootstrap?.version, "0.6.0");
+      assert.equal(unmarkedState.bootstrap?.upgradeOffer, null);
+      assert.equal(unmarkedState.cliMissing, false);
+      assert.equal(unmarkedFetches, 0);
+      assert.equal(existsSync(join(appDir, MANAGED_MARKER)), false);
+      deactivate();
+
+      // CR #2a: 0.6.0 -> offer 0.7.0 -> external upgrade to 0.8.0 -> up_to_date updates version to 0.8.0 & clears offer.
+      await writeFile(join(appDir, MANAGED_MARKER), MANAGED_MARKER_VALUE, "utf8");
+      await rm(join(home, "update_state.json"), { force: true });
+      const fakeUpToDate = createFakeOrca([], null);
+      configureWorkerForTests({
+        env: { RIGLOCK_HOME: home, PATH: "", CI: "", GITHUB_ACTIONS: "", PYTEST_CURRENT_TEST: "" },
+        coreSyncDelayMs: 15,
+        coreSyncIntervalMs: 35,
+        bootstrap: {
+          riglockHome: home,
+          pythonProbe: async () => realPy,
+          fetcher: async () => Buffer.from(JSON.stringify([{ tag_name: "v0.7.0", draft: false, prerelease: false }]), "utf8"),
+        },
+      });
+      activate(fakeUpToDate.orca);
+      for (let i = 0; i < 40; i += 1) {
+        const s = (await fakeUpToDate.request("riglock.getState")) as {
+          bootstrap?: { upgradeOffer?: { targetVersion: string } | null };
+        };
+        if (s.bootstrap?.upgradeOffer?.targetVersion === "0.7.0") break;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await writeFile(join(appDir, "riglock", "__init__.py"), '__version__ = "0.8.0"\n', "utf8");
+      for (let i = 0; i < 60; i += 1) {
+        const s = (await fakeUpToDate.request("riglock.getState")) as {
+          bootstrap?: { version: string | null; upgradeOffer: unknown };
+        };
+        if (s.bootstrap?.version === "0.8.0" && s.bootstrap?.upgradeOffer === null) break;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const upState = (await fakeUpToDate.request("riglock.getState")) as {
+        bootstrap?: { phase: string; version: string | null; upgradeOffer: unknown };
+      };
+      assert.equal(upState.bootstrap?.phase, "ready");
+      assert.equal(upState.bootstrap?.version, "0.8.0");
+      assert.equal(upState.bootstrap?.upgradeOffer, null);
+      deactivate();
+
+      // CR #2b: External upgrade 0.6.0 -> 0.6.1 before cached offer tick updates version and offer.currentVersion to 0.6.1.
+      await rm(join(home, "update_state.json"), { force: true });
+      await writeFile(join(appDir, "riglock", "__init__.py"), '__version__ = "0.6.0"\n', "utf8");
+      const fakeOffer = createFakeOrca([], null);
+      configureWorkerForTests({
+        env: { RIGLOCK_HOME: home, PATH: "", CI: "", GITHUB_ACTIONS: "", PYTEST_CURRENT_TEST: "" },
+        coreSyncDelayMs: 15,
+        coreSyncIntervalMs: 35,
+        bootstrap: {
+          riglockHome: home,
+          pythonProbe: async () => realPy,
+          fetcher: async () => Buffer.from(JSON.stringify([{ tag_name: "v0.7.0", draft: false, prerelease: false }]), "utf8"),
+        },
+      });
+      activate(fakeOffer.orca);
+      for (let i = 0; i < 40; i += 1) {
+        const s = (await fakeOffer.request("riglock.getState")) as {
+          bootstrap?: { upgradeOffer?: { currentVersion: string; targetVersion: string } | null };
+        };
+        if (s.bootstrap?.upgradeOffer?.currentVersion === "0.6.0" && s.bootstrap?.upgradeOffer?.targetVersion === "0.7.0") {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await writeFile(join(appDir, "riglock", "__init__.py"), '__version__ = "0.6.1"\n', "utf8");
+      for (let i = 0; i < 60; i += 1) {
+        const s = (await fakeOffer.request("riglock.getState")) as {
+          bootstrap?: { version: string | null; upgradeOffer?: { currentVersion: string; targetVersion: string } | null };
+        };
+        if (s.bootstrap?.version === "0.6.1" && s.bootstrap?.upgradeOffer?.currentVersion === "0.6.1") break;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const offerState = (await fakeOffer.request("riglock.getState")) as {
+        bootstrap?: { phase: string; version: string | null; upgradeOffer?: { currentVersion: string; targetVersion: string } | null };
+      };
+      assert.equal(offerState.bootstrap?.phase, "ready");
+      assert.equal(offerState.bootstrap?.version, "0.6.1");
+      assert.deepEqual(offerState.bootstrap?.upgradeOffer, { currentVersion: "0.6.1", targetVersion: "0.7.0" });
+      deactivate();
+
+      // CR #2c: Concurrent manual upgrade in "installing" is NOT clobbered by up_to_date or offer.
+      for (const relTag of ["v0.6.0", "v0.7.0"] as const) {
+        await rm(join(home, "update_state.json"), { force: true });
+        await writeFile(join(appDir, "riglock", "__init__.py"), '__version__ = "0.6.0"\n', "utf8");
+        let syncStarted!: () => void;
+        const syncStartedPromise = new Promise<void>((resolve) => {
+          syncStarted = resolve;
+        });
+        let releaseSync!: () => void;
+        const syncGate = new Promise<void>((resolve) => {
+          releaseSync = resolve;
+        });
+        let upgradeStarted!: () => void;
+        const upgradeStartedPromise = new Promise<void>((resolve) => {
+          upgradeStarted = resolve;
+        });
+        let releaseUpgrade!: () => void;
+        let syncHits = 0;
+        const fakeRace = createFakeOrca([], null);
+        configureWorkerForTests({
+          env: { RIGLOCK_HOME: home, PATH: "", CI: "", GITHUB_ACTIONS: "", PYTEST_CURRENT_TEST: "" },
+          coreSyncDelayMs: 10,
+          coreSyncIntervalMs: 60_000,
+          bootstrap: {
+            riglockHome: home,
+            pythonProbe: async () => realPy,
+            fetcher: async (url) => {
+              if (url === GITHUB_RELEASES_API) {
+                syncHits += 1;
+                syncStarted();
+                await syncGate;
+                return Buffer.from(JSON.stringify([{ tag_name: relTag, draft: false, prerelease: false }]), "utf8");
+              }
+              upgradeStarted();
+              await new Promise<void>((resolve) => {
+                releaseUpgrade = resolve;
+              });
+              throw new Error("simulated cancel");
+            },
+          },
+        });
+        activate(fakeRace.orca);
+        for (let i = 0; i < 40; i += 1) {
+          const s = (await fakeRace.request("riglock.getState")) as { bootstrap?: { phase: string } };
+          if (s.bootstrap?.phase === "ready") break;
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        await syncStartedPromise;
+        const pending = fakeRace.request("riglock.upgradeCore", { targetVersion: "0.7.0" }) as Promise<unknown>;
+        await upgradeStartedPromise;
+        releaseSync();
+        await new Promise((r) => setTimeout(r, 60));
+        assert.equal(syncHits, 1);
+        const mid = (await fakeRace.request("riglock.getState")) as {
+          bootstrap?: { phase: string; version: string | null; upgradeOffer: unknown };
+        };
+        assert.equal(mid.bootstrap?.phase, "installing", `${relTag} must not clobber installing`);
+        assert.equal(mid.bootstrap?.version, "0.6.0");
+        assert.equal(mid.bootstrap?.upgradeOffer, null);
+        releaseUpgrade();
+        await pending;
+        deactivate();
+      }
     } finally {
       await rm(home, { recursive: true, force: true });
     }

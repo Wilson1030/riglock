@@ -89,6 +89,8 @@ let sessionToken = 0;
 let coreSyncTimer: ReturnType<typeof setTimeout> | null = null;
 let bootstrapInFlight: Promise<BootstrapState> | null = null;
 let upgradeInFlight: Promise<BootstrapState> | null = null;
+let activeManagedOwned = false;
+let activeManagedAppDir: string | null = null;
 let activeBootstrap: BootstrapState = makeBootstrapState({ phase: "idle" });
 let generation = 0;
 let focusGeneration = 0;
@@ -661,6 +663,13 @@ function runBootstrapSequence(orca: OrcaWorkerLike, force = false): Promise<Boot
       };
       if (finalState.phase === "ready") {
         activeCliMissing = false;
+        if (finalState.installSource === "managed") {
+          const dir = syncManagedOwnershipPath();
+          activeManagedOwned = isManagedInstall(dir);
+        } else {
+          activeManagedAppDir = null;
+          activeManagedOwned = false;
+        }
       }
       syncUi(orca);
       return activeBootstrap;
@@ -693,19 +702,30 @@ function getManagedAppDirForWorker(): string {
   return getManagedAppDir(riglockHome);
 }
 
+function syncManagedOwnershipPath(): string {
+  const dir = getManagedAppDirForWorker();
+  if (activeManagedAppDir !== dir) {
+    activeManagedAppDir = dir;
+    activeManagedOwned = false;
+  }
+  return dir;
+}
+
 interface ManagedDiskStatus {
   readonly version: string | null;
   readonly valid: boolean;
   readonly managed: boolean;
+  readonly runnable: boolean;
   readonly healthy: boolean;
 }
 
 function inspectManagedAppOnDisk(): ManagedDiskStatus {
-  const dir = getManagedAppDirForWorker();
+  const dir = syncManagedOwnershipPath();
   const version = readInstalledVersion(dir);
   const valid = isValidRigLockAppDir(dir);
   const managed = isManagedInstall(dir);
-  return { version, valid, managed, healthy: version !== null && valid && managed };
+  const runnable = version !== null && valid;
+  return { version, valid, managed, runnable, healthy: runnable && managed };
 }
 
 function markManagedInvalidError(
@@ -763,6 +783,8 @@ function scheduleCoreSync(
         // CR #8: Do not overwrite active version / upgradeOffer when running a non-managed source (e.g. RIGLOCK_APP_DIR / PATH).
         if (activeBootstrap.installSource !== "managed") return;
         if (syncRes.action === "upgraded" && syncRes.targetVersion) {
+          activeManagedAppDir = getManagedAppDirForWorker();
+          activeManagedOwned = true;
           activeBootstrap = {
             ...activeBootstrap,
             phase: "ready",
@@ -771,12 +793,31 @@ function scheduleCoreSync(
             message: "Ready",
           };
           syncUi(orca);
-        } else if (syncRes.action === "skipped") {
-          // CR #3: Re-check managed app health & version on disk without clobbering in-flight manual upgrades.
-          if (activeBootstrap.phase === "ready") {
-            const disk = inspectManagedAppOnDisk();
-            if (!disk.healthy) {
-              markManagedInvalidError(orca, disk.version, activeBootstrap.upgradeOffer);
+        } else if (activeBootstrap.phase === "ready") {
+          const disk = inspectManagedAppOnDisk();
+          if (disk.managed) {
+            activeManagedOwned = true;
+          }
+          if (!disk.runnable || (!disk.managed && activeManagedOwned)) {
+            markManagedInvalidError(orca, disk.version, activeBootstrap.upgradeOffer);
+          } else if (syncRes.action === "skipped") {
+            // CR #1 (R4) + CR #3 (R3): Keep initially unmarked runnable installs ready while catching marker loss on managed installs.
+            if (!disk.managed) {
+              if (
+                disk.version !== activeBootstrap.version ||
+                activeBootstrap.upgradeOffer !== null ||
+                activeCliMissing
+              ) {
+                activeCliMissing = false;
+                activeBootstrap = {
+                  ...activeBootstrap,
+                  phase: "ready",
+                  version: disk.version,
+                  upgradeOffer: null,
+                  message: "Ready",
+                };
+                syncUi(orca);
+              }
             } else if (disk.version && disk.version !== activeBootstrap.version) {
               const curOffer = activeBootstrap.upgradeOffer;
               const diskParsed = parseStableSemver(disk.version);
@@ -793,13 +834,42 @@ function scheduleCoreSync(
               };
               syncUi(orca);
             }
+          } else if (syncRes.action === "up_to_date") {
+            // CR #2 (R4): Always reconcile disk version and clear obsolete offers on up_to_date.
+            if (disk.version !== activeBootstrap.version || activeBootstrap.upgradeOffer !== null) {
+              activeBootstrap = {
+                ...activeBootstrap,
+                version: disk.version,
+                upgradeOffer: null,
+                message: "Ready",
+              };
+              syncUi(orca);
+            }
+          } else if (syncRes.action === "offer" && syncRes.upgradeOffer) {
+            // CR #2 (R4): Reconcile disk version and only keep strictly newer offers against disk version.
+            const diskParsed = disk.version ? parseStableSemver(disk.version) : null;
+            const tgtParsed = parseStableSemver(syncRes.upgradeOffer.targetVersion);
+            const nextOffer =
+              disk.managed &&
+              disk.version &&
+              diskParsed &&
+              tgtParsed &&
+              compareSemver(tgtParsed, diskParsed) > 0
+                ? { currentVersion: disk.version, targetVersion: syncRes.upgradeOffer.targetVersion }
+                : null;
+            const offerChanged =
+              activeBootstrap.upgradeOffer?.currentVersion !== nextOffer?.currentVersion ||
+              activeBootstrap.upgradeOffer?.targetVersion !== nextOffer?.targetVersion;
+            if (disk.version !== activeBootstrap.version || offerChanged) {
+              activeBootstrap = {
+                ...activeBootstrap,
+                version: disk.version,
+                upgradeOffer: nextOffer,
+                message: "Ready",
+              };
+              syncUi(orca);
+            }
           }
-        } else if (syncRes.upgradeOffer) {
-          activeBootstrap = {
-            ...activeBootstrap,
-            upgradeOffer: syncRes.upgradeOffer,
-          };
-          syncUi(orca);
         }
       } catch (err: unknown) {
         orca.log(`core sync failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -948,6 +1018,8 @@ async function handleUpgradeCore(orca: OrcaWorkerLike, input: unknown): Promise<
         syncUi(orca);
         return activeBootstrap;
       }
+      activeManagedAppDir = getManagedAppDirForWorker();
+      activeManagedOwned = true;
       activeBootstrap = makeBootstrapState({
         phase: "ready",
         version: res.version,
@@ -1101,6 +1173,8 @@ export function deactivate(): void {
   }
   bootstrapInFlight = null;
   upgradeInFlight = null;
+  activeManagedOwned = false;
+  activeManagedAppDir = null;
   activeBootstrap = makeBootstrapState({ phase: "idle" });
   cancelInFlight();
   focusGeneration += 1;

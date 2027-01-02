@@ -194,6 +194,7 @@ export interface BootstrapOptions {
   readonly fetcher?: HttpFetcher;
   readonly pythonProbe?: (env: NodeJS.ProcessEnv, platform: NodeJS.Platform) => Promise<PythonInvocation | null>;
   readonly healthCheck?: HealthChecker;
+  readonly renameDir?: (from: string, to: string) => Promise<void>;
   readonly removeDir?: (target: string) => Promise<void>;
   readonly targetVersion?: string;
   readonly expectedInstalledVersion?: string;
@@ -1641,6 +1642,7 @@ export async function installCoreArchive(
   const fetcher = options.fetcher ?? createDefaultFetcher(env);
   const pythonProbeFn = options.pythonProbe ?? ((e, p) => probePython(e, p, true));
   const healthCheckFn = options.healthCheck ?? defaultHealthCheck;
+  const renameDirFn = options.renameDir ?? renameWithRetry;
   const removeDirFn = options.removeDir ?? rmDirWithRetry;
 
   const gitRoot = findEnclosingGitRoot(riglockHome);
@@ -1888,7 +1890,7 @@ export async function installCoreArchive(
         } else {
           const candidateDiscard = join(riglockHome, `.app.discard.${randomUUID()}`);
           try {
-            await renameWithRetry(appDir, candidateDiscard);
+            await renameDirFn(appDir, candidateDiscard);
             if (!isManagedInstall(candidateDiscard)) {
               try {
                 if (!existsSync(appDir)) {
