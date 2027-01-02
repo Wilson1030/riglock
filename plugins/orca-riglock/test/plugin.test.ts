@@ -7066,4 +7066,119 @@ describe("pluginSync detached trampoline & renamed ID", () => {
       await rm(home, { recursive: true, force: true });
     }
   });
+
+  it("PR44 R2 b97834e: mixed auto+manual up_to_date keeps timer armed, and manual sync spawn throw re-arms from 1h backoffUntil", async () => {
+    const tmp = await mkCanonicalTemp("riglock-pr44-r2-timer-");
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    try {
+      // (a) Mixed automatic + manual up_to_date overlap must keep recurring timer armed
+      const homeA = join(tmp, "mixed");
+      await mkdir(homeA, { recursive: true });
+      const mixedDelays: number[] = [];
+      globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+        if (ms === 15 || ms === 40) {
+          mixedDelays.push(ms);
+        }
+        return origSetTimeout(fn, ms, ...args);
+      }) as typeof setTimeout;
+      let autoChecks = 0;
+      let releaseFirst!: () => void;
+      let firstEntered!: () => void;
+      const firstEnteredP = new Promise<void>((r) => { firstEntered = r; });
+
+      const fakeA = createFakeOrca([], null);
+      configureWorkerForTests({
+        disableAutoBootstrap: false,
+        env: makeCleanEnv(homeA),
+        bootstrap: { riglockHome: homeA, pythonProbe: async () => null },
+        pluginSyncDelayMs: 15,
+        pluginSyncIntervalMs: 40,
+        pluginSync: {
+          riglockHome: homeA,
+          env: makeCleanEnv(homeA),
+          orcaCommand: process.execPath,
+          discoverPlugin: async () => {
+            autoChecks += 1;
+            if (autoChecks === 1) {
+              firstEntered();
+              await new Promise<void>((r) => { releaseFirst = r; });
+              return null;
+            }
+            return { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.3.0", sourceKind: "marketplace" };
+          },
+          upstreamVersionCheck: async () => "0.3.0",
+        },
+      });
+      activate(fakeA.orca);
+      const keepAliveA = setInterval(() => {}, 25);
+      try {
+        await firstEnteredP;
+        const manualRes = (await fakeA.request("riglock.retryPluginSync")) as { status: string };
+        assert.equal(manualRes.status, "up_to_date");
+        releaseFirst();
+        await new Promise((r) => origSetTimeout(r, 180));
+        const viewA = (await fakeA.request("riglock.getState")) as { pluginSync?: { status: string } };
+        assert.equal(viewA.pluginSync?.status, "up_to_date");
+        assert.equal(mixedDelays[0], 15);
+        assert.ok(
+          mixedDelays.filter((d) => d === 40).length >= 2,
+          `expected recurring 40ms timer to stay armed, got delays=${JSON.stringify(mixedDelays)}`,
+        );
+      } finally {
+        clearInterval(keepAliveA);
+        globalThis.setTimeout = origSetTimeout;
+        deactivate();
+      }
+
+      // (b) Manual synchronous spawn throw replaces existing 24h timer with ~1h backoffUntil timer
+      const homeB = join(tmp, "sync-backoff-timer");
+      await mkdir(homeB, { recursive: true });
+      const recordedDelays: number[] = [];
+      globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+        if (typeof ms === "number" && ms >= 100_000) {
+          recordedDelays.push(ms);
+        }
+        return origSetTimeout(fn, ms, ...args);
+      }) as typeof setTimeout;
+      globalThis.clearTimeout = ((id: ReturnType<typeof setTimeout>) => origClearTimeout(id)) as typeof clearTimeout;
+
+      const fakeB = createFakeOrca([], null);
+      configureWorkerForTests({
+        disableAutoBootstrap: false,
+        env: makeCleanEnv(homeB),
+        bootstrap: { riglockHome: homeB, pythonProbe: async () => null },
+        pluginSyncDelayMs: PLUGIN_SYNC_COOLDOWN_MS,
+        pluginSync: {
+          riglockHome: homeB,
+          env: makeCleanEnv(homeB),
+          orcaCommand: process.execPath,
+          installedPlugin: { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.2.0", sourceKind: "marketplace" },
+          upstreamVersionCheck: async () => "0.3.0",
+          spawner: () => {
+            throw new Error("sync launch boom");
+          },
+        },
+      });
+      activate(fakeB.orca);
+      const retryErr = (await fakeB.request("riglock.retryPluginSync")) as {
+        status: string;
+        backoffUntil: number | null;
+      };
+      assert.equal(retryErr.status, "error");
+      assert.ok(retryErr.backoffUntil !== null);
+      assert.equal(recordedDelays[0], PLUGIN_SYNC_COOLDOWN_MS);
+      const rescheduled = recordedDelays[recordedDelays.length - 1]!;
+      assert.ok(
+        rescheduled >= PLUGIN_BACKOFF_SCHEDULE_MS[0] - 5_000 &&
+          rescheduled <= PLUGIN_BACKOFF_SCHEDULE_MS[0] + 15_000,
+        `expected ~1h timer after sync spawn error, got ${rescheduled}ms (all=${JSON.stringify(recordedDelays)})`,
+      );
+      deactivate();
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
 });

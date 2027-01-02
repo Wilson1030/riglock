@@ -805,7 +805,10 @@ function schedulePluginSync(
       } catch (err: unknown) {
         orca.log(`plugin sync failed: ${err instanceof Error ? err.message : String(err)}`);
       } finally {
-        if (capturedSession === sessionToken && reqSeq === pluginSyncRequestSeq) {
+        if (
+          capturedSession === sessionToken &&
+          (reqSeq === pluginSyncRequestSeq || (!pluginSyncTimer && !pluginSyncPollTimer))
+        ) {
           const nextDelay = computeNextPluginSyncDelayMs(
             activePluginSync,
             Date.now(),
@@ -841,7 +844,21 @@ async function handleRetryPluginSync(orca: OrcaWorkerLike): Promise<PluginSyncSt
       syncUi(orca);
       if (res.action === "scheduled" || res.state.status === "scheduled") {
         startPluginSyncWatch(orca, capturedSession);
+      } else {
+        const nextDelay = computeNextPluginSyncDelayMs(
+          res.state,
+          Date.now(),
+          runtimeOpts.pluginSyncIntervalMs,
+        );
+        schedulePluginSync(orca, nextDelay);
       }
+    } else if (!pluginSyncTimer && !pluginSyncPollTimer) {
+      const nextDelay = computeNextPluginSyncDelayMs(
+        activePluginSync,
+        Date.now(),
+        runtimeOpts.pluginSyncIntervalMs,
+      );
+      schedulePluginSync(orca, nextDelay);
     }
     return activePluginSync;
   }
