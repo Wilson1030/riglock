@@ -1,9 +1,9 @@
 {
   "manifestVersion": 2,
-  "id": "orca-riglock",
+  "id": "riglock",
   "name": "RigLock",
   "version": "0.2.0",
-  "description": "Slim Orca plugin surfacing RigLock staged-gate snapshots, safe editor navigation, on-demand collaboration/ledger details, explicit HTML report export, and opt-in same-worktree done-recheck. On first enable, downloads a SHA-256 verified RigLock release archive into ~/.riglock/app and keeps core updated per settings. Never mutates Git repos or PATH silently; honors RIGLOCK_NO_AUTO_UPDATE=1 and RIGLOCK_NO_AUTO_BOOTSTRAP=1.",
+  "description": "Slim Orca plugin surfacing RigLock staged-gate snapshots, safe editor navigation, on-demand collaboration/ledger details, explicit HTML report export, and opt-in same-worktree done-recheck. On first enable, downloads a SHA-256 verified RigLock release archive into ~/.riglock/app and keeps core and plugin updated per settings via detached sync. Never mutates Git repos or PATH silently; honors RIGLOCK_NO_AUTO_UPDATE=1 and RIGLOCK_NO_AUTO_BOOTSTRAP=1.",
   "engines": {
     "orca": ">=1.4.248"
   },
@@ -52,7 +52,7 @@
       {
         "key": "autoSyncPlugin",
         "title": "Auto-Sync Plugin",
-        "description": "Stored preference for automatic plugin updates (enabled in Phase 2).",
+        "description": "Automatically update this RigLock plugin (install key wilson1030.riglock) via detached Orca CLI sync.",
         "type": "boolean",
         "default": true
       }

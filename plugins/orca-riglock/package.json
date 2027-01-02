@@ -1,5 +1,5 @@
 {
-  "name": "orca-riglock",
+  "name": "riglock",
   "version": "0.2.0",
   "description": "Slim read-only Orca plugin for RigLock v2. Zero runtime dependencies; consumes riglock-snapshot-v1.",
   "license": "MIT OR Apache-2.0",

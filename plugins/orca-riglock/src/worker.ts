@@ -23,10 +23,18 @@ import {
   type RunnerOptions,
 } from "./cliRunner.js";
 import {
+  PLUGIN_SYNC_COOLDOWN_MS,
+  makeDefaultPluginSyncState,
+  readPluginSyncState,
+  runPluginAutoSync,
+  type PluginSyncOptions,
+} from "./pluginSync.js";
+import {
   isSafeRepoRelativePath,
   type AutoUpdateMode,
   type BootstrapState,
   type OpenViolationResult,
+  type PluginSyncState,
   type ReportResult,
   type RigLockSnapshot,
   type SetRecheckResult,
@@ -72,12 +80,51 @@ interface CacheEntry {
 export interface WorkerRuntimeOptions extends RunnerOptions {
   readonly canonicalize?: (path: string) => string | null;
   readonly bootstrap?: BootstrapOptions;
+  readonly pluginSync?: PluginSyncOptions;
   readonly coreSyncDelayMs?: number;
   readonly coreSyncIntervalMs?: number;
+  readonly pluginSyncDelayMs?: number;
+  readonly pluginSyncIntervalMs?: number;
+  readonly pluginSyncPollIntervalMs?: number;
+  readonly pluginSyncPollSlowIntervalMs?: number;
+  readonly pluginSyncPollFastPhaseMs?: number;
+  readonly pluginSyncPollTimeoutMs?: number;
   readonly disableAutoBootstrap?: boolean;
 }
 
 const CORE_SYNC_DELAY_MS = 5_000;
+const PLUGIN_SYNC_DELAY_MS = 10_000;
+const PLUGIN_SYNC_WAKE_BUFFER_MS = 2_000;
+const PLUGIN_SYNC_POLL_FAST_INTERVAL_MS = 200;
+const PLUGIN_SYNC_POLL_FAST_PHASE_MS = 5_000;
+const PLUGIN_SYNC_POLL_SLOW_INTERVAL_MS = 1_000;
+const PLUGIN_SYNC_POLL_TIMEOUT_MS = 135_000;
+
+export function computeNextPluginSyncDelayMs(
+  state: PluginSyncState,
+  nowMs: number = Date.now(),
+  overrideIntervalMs?: number,
+): number {
+  if (overrideIntervalMs !== undefined) {
+    return Math.max(10, overrideIntervalMs);
+  }
+  if (state.backoffUntil !== null && state.backoffUntil > nowMs) {
+    return Math.min(
+      PLUGIN_SYNC_COOLDOWN_MS + PLUGIN_SYNC_WAKE_BUFFER_MS,
+      Math.max(1_000, state.backoffUntil - nowMs + PLUGIN_SYNC_WAKE_BUFFER_MS),
+    );
+  }
+  if (state.lastCheckedAt !== null) {
+    const dueAt = state.lastCheckedAt + PLUGIN_SYNC_COOLDOWN_MS + PLUGIN_SYNC_WAKE_BUFFER_MS;
+    if (dueAt > nowMs) {
+      return Math.min(
+        PLUGIN_SYNC_COOLDOWN_MS + PLUGIN_SYNC_WAKE_BUFFER_MS,
+        Math.max(1_000, dueAt - nowMs),
+      );
+    }
+  }
+  return PLUGIN_SYNC_COOLDOWN_MS;
+}
 
 let runtimeOpts: WorkerRuntimeOptions = {};
 
@@ -87,11 +134,15 @@ export function configureWorkerForTests(opts: WorkerRuntimeOptions): void {
 
 let sessionToken = 0;
 let coreSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let pluginSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let pluginSyncPollTimer: ReturnType<typeof setTimeout> | null = null;
+let pluginSyncRequestSeq = 0;
 let bootstrapInFlight: Promise<BootstrapState> | null = null;
 let upgradeInFlight: Promise<BootstrapState> | null = null;
 let activeManagedOwned = false;
 let activeManagedAppDir: string | null = null;
 let activeBootstrap: BootstrapState = makeBootstrapState({ phase: "idle" });
+let activePluginSync: PluginSyncState = makeDefaultPluginSyncState();
 let generation = 0;
 let focusGeneration = 0;
 let lookupSeq = 0;
@@ -166,6 +217,7 @@ function buildViewStateWithChip(): { view: WorkerViewState; chip: StatusChipUpda
     snapshot: activeSnapshot,
     error: activeError,
     bootstrap: activeBootstrap,
+    pluginSync: activePluginSync,
   };
   return { view, chip };
 }
@@ -626,6 +678,217 @@ async function readAutoUpdateMode(orca: OrcaWorkerLike): Promise<AutoUpdateMode>
     // default to patch
   }
   return "patch";
+}
+
+async function readAutoSyncPlugin(orca: OrcaWorkerLike): Promise<boolean> {
+  if (!orca.host.has("settings.get")) return true;
+  try {
+    const res = (await orca.host.call("settings.get")) as { settings?: Record<string, unknown> } | null;
+    if (res?.settings?.autoSyncPlugin === false) return false;
+  } catch {
+    // default to true
+  }
+  return true;
+}
+
+function shouldRunLifecyclePluginSync(): boolean {
+  if (runtimeOpts.disableAutoBootstrap) return false;
+  if (runtimeOpts.pluginSync) return true;
+  if (runtimeOpts.cliCommand && runtimeOpts.cliCommand !== "riglock") return false;
+  return true;
+}
+
+function getRigLockHomeForPluginSync(): string {
+  const env = runtimeOpts.pluginSync?.env ?? runtimeOpts.env ?? process.env;
+  return runtimeOpts.pluginSync?.riglockHome ?? runtimeOpts.bootstrap?.riglockHome ?? getRigLockHome(env);
+}
+
+function stopPluginSyncWatch(): void {
+  if (pluginSyncPollTimer) {
+    clearTimeout(pluginSyncPollTimer);
+    pluginSyncPollTimer = null;
+  }
+}
+
+function pluginSyncStateEquals(a: PluginSyncState, b: PluginSyncState): boolean {
+  return (
+    a.status === b.status &&
+    a.pluginKey === b.pluginKey &&
+    a.currentVersion === b.currentVersion &&
+    a.targetVersion === b.targetVersion &&
+    a.approvalRequired === b.approvalRequired &&
+    (a.approvalVersion ?? null) === (b.approvalVersion ?? null) &&
+    a.approvalCommand === b.approvalCommand &&
+    a.consecutiveFailures === b.consecutiveFailures &&
+    a.lastFailedTargetVersion === b.lastFailedTargetVersion &&
+    a.lastCheckedAt === b.lastCheckedAt &&
+    a.lastUpdatedAt === b.lastUpdatedAt &&
+    a.lastAttemptAt === b.lastAttemptAt &&
+    a.backoffUntil === b.backoffUntil &&
+    a.lastError === b.lastError &&
+    (a.manualHint ?? null) === (b.manualHint ?? null) &&
+    a.approvalGrants.length === b.approvalGrants.length &&
+    a.approvalGrants.every((g, i) => g === b.approvalGrants[i])
+  );
+}
+
+function startPluginSyncWatch(orca: OrcaWorkerLike, capturedSession: number): void {
+  stopPluginSyncWatch();
+  const fastIntervalMs = runtimeOpts.pluginSyncPollIntervalMs ?? PLUGIN_SYNC_POLL_FAST_INTERVAL_MS;
+  const slowIntervalMs = runtimeOpts.pluginSyncPollSlowIntervalMs ?? PLUGIN_SYNC_POLL_SLOW_INTERVAL_MS;
+  const fastPhaseMs = runtimeOpts.pluginSyncPollFastPhaseMs ?? PLUGIN_SYNC_POLL_FAST_PHASE_MS;
+  const timeoutMs = runtimeOpts.pluginSyncPollTimeoutMs ?? PLUGIN_SYNC_POLL_TIMEOUT_MS;
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
+
+  const tick = (): void => {
+    pluginSyncPollTimer = null;
+    if (capturedSession !== sessionToken) return;
+    const diskState = readPluginSyncState(getRigLockHomeForPluginSync());
+    if (!pluginSyncStateEquals(activePluginSync, diskState)) {
+      pluginSyncRequestSeq += 1;
+      activePluginSync = diskState;
+      syncUi(orca);
+    }
+    const now = Date.now();
+    if (diskState.status !== "scheduled" || now >= deadline) {
+      if (diskState.status !== "scheduled" || !pluginSyncTimer) {
+        schedulePluginSync(
+          orca,
+          computeNextPluginSyncDelayMs(diskState, now, runtimeOpts.pluginSyncIntervalMs),
+        );
+      }
+      return;
+    }
+    const nextInterval = now - startedAt < fastPhaseMs ? fastIntervalMs : slowIntervalMs;
+    pluginSyncPollTimer = setTimeout(tick, nextInterval);
+    pluginSyncPollTimer.unref();
+  };
+
+  pluginSyncPollTimer = setTimeout(tick, fastIntervalMs);
+  pluginSyncPollTimer.unref();
+}
+
+function reconcileSupersededScheduled(
+  orca: OrcaWorkerLike,
+  capturedSession: number,
+): void {
+  if (capturedSession !== sessionToken) return;
+  const diskState = readPluginSyncState(getRigLockHomeForPluginSync());
+  if (!pluginSyncStateEquals(activePluginSync, diskState)) {
+    activePluginSync = diskState;
+    syncUi(orca);
+  }
+  if (diskState.status === "scheduled") {
+    startPluginSyncWatch(orca, capturedSession);
+  } else if (!pluginSyncTimer && !pluginSyncPollTimer) {
+    const nextDelay = computeNextPluginSyncDelayMs(
+      activePluginSync,
+      Date.now(),
+      runtimeOpts.pluginSyncIntervalMs,
+    );
+    schedulePluginSync(orca, nextDelay);
+  }
+}
+
+function schedulePluginSync(
+  orca: OrcaWorkerLike,
+  delayMs: number = runtimeOpts.pluginSyncDelayMs ?? PLUGIN_SYNC_DELAY_MS,
+): void {
+  if (pluginSyncTimer) {
+    clearTimeout(pluginSyncTimer);
+    pluginSyncTimer = null;
+  }
+  const capturedSession = sessionToken;
+  pluginSyncTimer = setTimeout(() => {
+    pluginSyncTimer = null;
+    if (capturedSession !== sessionToken) return;
+    const reqSeq = ++pluginSyncRequestSeq;
+    void (async () => {
+      try {
+        const autoSyncPlugin = await readAutoSyncPlugin(orca);
+        if (capturedSession !== sessionToken) return;
+        const env = runtimeOpts.pluginSync?.env ?? runtimeOpts.env ?? process.env;
+        const res = await runPluginAutoSync({
+          env,
+          riglockHome: getRigLockHomeForPluginSync(),
+          autoSyncPlugin,
+          ...runtimeOpts.pluginSync,
+          isCancelled: () => capturedSession !== sessionToken,
+        });
+        if (capturedSession !== sessionToken) return;
+        if (reqSeq === pluginSyncRequestSeq) {
+          activePluginSync = res.state;
+          syncUi(orca);
+          if (res.action === "scheduled" || res.state.status === "scheduled") {
+            startPluginSyncWatch(orca, capturedSession);
+          }
+        } else if (res.action === "scheduled" || res.state.status === "scheduled") {
+          reconcileSupersededScheduled(orca, capturedSession);
+        }
+      } catch (err: unknown) {
+        orca.log(`plugin sync failed: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        if (
+          capturedSession === sessionToken &&
+          (reqSeq === pluginSyncRequestSeq || (!pluginSyncTimer && !pluginSyncPollTimer))
+        ) {
+          const nextDelay = computeNextPluginSyncDelayMs(
+            activePluginSync,
+            Date.now(),
+            runtimeOpts.pluginSyncIntervalMs,
+          );
+          schedulePluginSync(orca, nextDelay);
+        }
+      }
+    })();
+  }, delayMs);
+  pluginSyncTimer.unref();
+}
+
+async function handleRetryPluginSync(orca: OrcaWorkerLike): Promise<PluginSyncState> {
+  const capturedSession = sessionToken;
+  const reqSeq = ++pluginSyncRequestSeq;
+  const autoSyncPlugin = await readAutoSyncPlugin(orca);
+  if (capturedSession !== sessionToken) {
+    return makeDefaultPluginSyncState({ status: "skipped" });
+  }
+  const env = runtimeOpts.pluginSync?.env ?? runtimeOpts.env ?? process.env;
+  const res = await runPluginAutoSync({
+    env,
+    riglockHome: getRigLockHomeForPluginSync(),
+    autoSyncPlugin,
+    ...runtimeOpts.pluginSync,
+    manualRetry: true,
+    isCancelled: () => capturedSession !== sessionToken,
+  });
+  if (capturedSession === sessionToken) {
+    if (reqSeq === pluginSyncRequestSeq) {
+      activePluginSync = res.state;
+      syncUi(orca);
+      if (res.action === "scheduled" || res.state.status === "scheduled") {
+        startPluginSyncWatch(orca, capturedSession);
+      } else {
+        const nextDelay = computeNextPluginSyncDelayMs(
+          res.state,
+          Date.now(),
+          runtimeOpts.pluginSyncIntervalMs,
+        );
+        schedulePluginSync(orca, nextDelay);
+      }
+    } else if (res.action === "scheduled" || res.state.status === "scheduled") {
+      reconcileSupersededScheduled(orca, capturedSession);
+    } else if (!pluginSyncTimer && !pluginSyncPollTimer) {
+      const nextDelay = computeNextPluginSyncDelayMs(
+        activePluginSync,
+        Date.now(),
+        runtimeOpts.pluginSyncIntervalMs,
+      );
+      schedulePluginSync(orca, nextDelay);
+    }
+    return activePluginSync;
+  }
+  return res.state;
 }
 
 function shouldRunLifecycleBootstrap(): boolean {
@@ -1117,11 +1380,19 @@ export default function activate(orca: OrcaWorkerLike): void {
   orca.panels.handle("riglock.setRecheck", (input: unknown) => handleSetRecheck(orca, input));
   orca.panels.handle("riglock.retryBootstrap", () => runBootstrapSequence(orca, true));
   orca.panels.handle("riglock.upgradeCore", (input: unknown) => handleUpgradeCore(orca, input));
+  orca.panels.handle("riglock.retryPluginSync", () => handleRetryPluginSync(orca));
 
   // Fire-and-forget bootstrap + delayed 24h core auto-sync (never blocks activate or getState).
   if (shouldRunLifecycleBootstrap()) {
     void runBootstrapSequence(orca, false);
     scheduleCoreSync(orca);
+  }
+  if (shouldRunLifecyclePluginSync()) {
+    activePluginSync = readPluginSyncState(getRigLockHomeForPluginSync());
+    if (activePluginSync.status === "scheduled") {
+      startPluginSyncWatch(orca, sessionToken);
+    }
+    schedulePluginSync(orca);
   }
 
   orca.commands.register("refresh", async () => {
@@ -1211,11 +1482,18 @@ export function deactivate(): void {
     clearTimeout(coreSyncTimer);
     coreSyncTimer = null;
   }
+  if (pluginSyncTimer) {
+    clearTimeout(pluginSyncTimer);
+    pluginSyncTimer = null;
+  }
+  stopPluginSyncWatch();
+  pluginSyncRequestSeq += 1;
   bootstrapInFlight = null;
   upgradeInFlight = null;
   activeManagedOwned = false;
   activeManagedAppDir = null;
   activeBootstrap = makeBootstrapState({ phase: "idle" });
+  activePluginSync = makeDefaultPluginSyncState();
   cancelInFlight();
   focusGeneration += 1;
   generation += 1;

@@ -60,7 +60,9 @@ class OrcaRigLockPluginTests(unittest.TestCase):
         pkg_json = _load_json(PLUGIN_DIR / "package.json")
 
         self.assertEqual(manifest["manifestVersion"], 2)
-        self.assertEqual(manifest["id"], "orca-riglock")
+        self.assertEqual(manifest["id"], "riglock")
+        self.assertEqual(pkg_json["name"], "riglock")
+        self.assertTrue((PLUGIN_DIR / "src" / "pluginSync.ts").is_file(), "pluginSync.ts must exist")
         self.assertEqual(manifest["execution"], "trusted-worker")
         self.assertEqual(manifest["main"], "src/worker.ts")
         self.assertEqual(manifest["engines"]["orca"], ">=1.4.248")

@@ -854,7 +854,7 @@ function requestViaHttps(
   const proxy = pickProxyUrl(url, env);
   const targetPort = url.port ? Number(url.port) : 443;
   const headers: Record<string, string> = {
-    "User-Agent": `orca-riglock/${RELEASE_VERSION}`,
+    "User-Agent": `riglock-plugin/${RELEASE_VERSION}`,
     Accept: url.hostname === "api.github.com" ? "application/vnd.github+json" : "*/*",
   };
 
@@ -1332,7 +1332,7 @@ export function extractArchiveSafe(archiveBytes: Buffer, archiveName: string, de
   return destDir;
 }
 
-async function renameWithRetry(src: string, dst: string): Promise<void> {
+export async function renameWithRetry(src: string, dst: string): Promise<void> {
   for (let i = 0; i < RETRY_DELAYS_MS.length; i += 1) {
     try {
       renameSync(src, dst);
@@ -1400,7 +1400,7 @@ async function defaultHealthCheck(
   return { ok: true, output: combined };
 }
 
-function readJsonSafe(path: string): Record<string, unknown> {
+export function readJsonSafe(path: string): Record<string, unknown> {
   if (!isFile(path)) return {};
   try {
     const raw = JSON.parse(readFileSync(path, "utf8")) as unknown;
@@ -1412,7 +1412,7 @@ function readJsonSafe(path: string): Record<string, unknown> {
   }
 }
 
-async function writeJsonAtomic(path: string, data: Record<string, unknown>): Promise<void> {
+export async function writeJsonAtomic(path: string, data: Record<string, unknown>): Promise<void> {
   mkdirSync(dirname(path), { recursive: true });
   const tmpPath = `${path}.${randomUUID()}.tmp`;
   writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
