@@ -1174,9 +1174,14 @@ async function main() {
       const errData = parsed && parsed.error && typeof parsed.error === "object" ? parsed.error.data : null;
       const cmd = errData && typeof errData.command === "string" ? sanitize(errData.command, 600) : null;
       const grants = extractGrants(errData);
+      const cliVersionRaw =
+        (errData && typeof errData.version === "string" && errData.version.trim()) ||
+        (errData && typeof errData.targetVersion === "string" && errData.targetVersion.trim()) ||
+        null;
+      const cliVersionParsed = cliVersionRaw ? parseSemver(cliVersionRaw) : null;
       const pendingVersion =
+        (cliVersionParsed ? cliVersionParsed.join(".") : null) ||
         targetVersion ||
-        (errData && typeof errData.version === "string" ? errData.version : null) ||
         prev.targetVersion ||
         null;
       await writeStateAtomic(statePath, {
@@ -1764,7 +1769,11 @@ export async function runPluginAutoSync(
       runnerPath,
     };
   } catch (err) {
-    const baseOnErr = wroteScheduledState ? stateBeforeSchedule : readPluginSyncState(safePaths.riglockHome);
+    const rawBaseOnErr = wroteScheduledState ? stateBeforeSchedule : readPluginSyncState(safePaths.riglockHome);
+    const baseOnErr: PluginSyncState =
+      manualRetry && rawBaseOnErr.consecutiveFailures >= PLUGIN_MAX_CONSECUTIVE_FAILURES
+        ? { ...rawBaseOnErr, consecutiveFailures: 0, lastFailedTargetVersion: null }
+        : rawBaseOnErr;
     const failedState = buildSpawnErrorState(
       baseOnErr,
       installed.pluginKey,

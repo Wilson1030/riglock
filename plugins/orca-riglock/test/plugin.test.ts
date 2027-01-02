@@ -6647,4 +6647,85 @@ describe("pluginSync detached trampoline & renamed ID", () => {
       await rm(home, { recursive: true, force: true });
     }
   });
+
+  it("PR44 R1: runner prefers CLI exit-3 version over preflight target, and manualRetry sync spawn throw resets circuit_open", async () => {
+    const tmp = await mkCanonicalTemp("riglock-pr44-r1-");
+    try {
+      // (1) P1: preflight 0.4.0, CLI exit 3 reports 0.5.0 -> persist approvalVersion=0.5.0 & targetVersion=0.5.0
+      const driftHome = join(tmp, "drift");
+      await mkdir(driftHome, { recursive: true });
+      const mockDrift = join(driftHome, "mock-drift.mjs");
+      await writeFile(
+        mockDrift,
+        [
+          "console.log(JSON.stringify({ ok: false, error: { code: 'approval_required', data: { version: '0.5.0', command: 'orca plugin update wilson1030.riglock --approve ap1-v050', grants: { capabilities: [{ kind: 'storage:own' }] } } } }));",
+          "process.exit(3);",
+        ].join("\n"),
+        "utf8",
+      );
+      const driftRes = await runPluginAutoSync({
+        env: makeCleanEnv(driftHome),
+        riglockHome: driftHome,
+        orcaCommand: process.execPath,
+        orcaPrefixArgs: [mockDrift],
+        installedPlugin: { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.2.0", sourceKind: "marketplace" },
+        upstreamVersionCheck: async () => "0.4.0",
+        trampolineDelayMs: 0,
+      });
+      assert.equal(driftRes.action, "scheduled");
+      const driftState = await waitForRunnerState(driftHome, (s) => s.approvalRequired === true);
+      assert.equal(driftState.targetVersion, "0.5.0");
+      assert.equal(driftState.approvalVersion, "0.5.0");
+      assert.equal(driftState.approvalCommand, "orca plugin update wilson1030.riglock --approve ap1-v050");
+      assert.deepEqual(driftState.approvalGrants, ["storage:own"]);
+
+      // (2) P2: manualRetry after circuit_open (3 prior failures) + sync spawn throw -> error / 1 / 1h backoff
+      const retryHome = join(tmp, "retry-sync-err");
+      await mkdir(retryHome, { recursive: true });
+      const nowMs = 1_800_000_000_000;
+      await writeFile(
+        getPluginSyncStatePath(retryHome),
+        JSON.stringify({
+          status: "circuit_open",
+          pluginKey: PLUGIN_KEY_DEFAULT,
+          currentVersion: "0.2.0",
+          targetVersion: "0.4.0",
+          approvalRequired: false,
+          approvalVersion: null,
+          approvalCommand: null,
+          approvalGrants: [],
+          consecutiveFailures: PLUGIN_MAX_CONSECUTIVE_FAILURES,
+          lastFailedTargetVersion: "0.4.0",
+          lastCheckedAt: nowMs - 10_000,
+          lastUpdatedAt: null,
+          lastAttemptAt: nowMs - 10_000,
+          backoffUntil: null,
+          lastError: "prior failure",
+          manualHint: null,
+        }),
+        "utf8",
+      );
+      const retryRes = await runPluginAutoSync({
+        env: makeCleanEnv(retryHome),
+        riglockHome: retryHome,
+        nowMs,
+        manualRetry: true,
+        orcaCommand: process.execPath,
+        installedPlugin: { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.2.0", sourceKind: "marketplace" },
+        upstreamVersionCheck: async () => "0.4.0",
+        spawner: () => {
+          throw new Error("sync launch boom");
+        },
+      });
+      assert.equal(retryRes.action, "skipped");
+      assert.equal(existsSync(join(retryHome, PLUGIN_UPDATER_LOCK_FILE)), false);
+      const afterRetry = readPluginSyncState(retryHome);
+      assert.equal(afterRetry.status, "error");
+      assert.equal(afterRetry.consecutiveFailures, 1);
+      assert.equal(afterRetry.backoffUntil, nowMs + PLUGIN_BACKOFF_SCHEDULE_MS[0]);
+      assert.ok(afterRetry.lastError?.startsWith("[spawn_error]"));
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
 });
