@@ -636,15 +636,21 @@ function shouldRunLifecycleBootstrap(): boolean {
 }
 
 function runBootstrapSequence(orca: OrcaWorkerLike, force = false): Promise<BootstrapState> {
+  if (upgradeInFlight) return upgradeInFlight;
   if (bootstrapInFlight) return bootstrapInFlight;
   const capturedSession = sessionToken;
   if (force) {
     clearPythonProbeCache();
   }
   const applyBootstrapState = (nextState: BootstrapState, preserveOffer: boolean): BootstrapState => {
-    const nextOffer = preserveOffer
+    // CR #2 (R5): Never let retryBootstrap progress or completion clobber an active upgradeInFlight.
+    if (upgradeInFlight) {
+      return activeBootstrap;
+    }
+    const candidateOffer = preserveOffer
       ? activeBootstrap.upgradeOffer
       : (nextState.upgradeOffer ?? activeBootstrap.upgradeOffer);
+    let nextOffer = candidateOffer;
     if (nextState.phase === "ready") {
       if (nextState.installSource === "managed") {
         const managedDir = getManagedAppDirForWorker();
@@ -655,14 +661,22 @@ function runBootstrapSequence(orca: OrcaWorkerLike, force = false): Promise<Boot
           return markManagedInvalidError(
             orca,
             nextState.version ?? readInstalledVersion(managedDir),
-            nextOffer,
+            candidateOffer,
           );
         }
         activeManagedAppDir = managedDir;
         activeManagedOwned = (samePath && activeManagedOwned) || marked;
+        // CR #1 (R5): Revalidate/rebase candidate offer against ready version and marker status.
+        const curParsed = nextState.version ? parseStableSemver(nextState.version) : null;
+        const tgtParsed = candidateOffer ? parseStableSemver(candidateOffer.targetVersion) : null;
+        nextOffer =
+          marked && nextState.version && curParsed && tgtParsed && compareSemver(tgtParsed, curParsed) > 0
+            ? { currentVersion: nextState.version, targetVersion: candidateOffer!.targetVersion }
+            : null;
       } else {
         activeManagedAppDir = null;
         activeManagedOwned = false;
+        nextOffer = null;
       }
       activeCliMissing = false;
     }
@@ -688,6 +702,9 @@ function runBootstrapSequence(orca: OrcaWorkerLike, force = false): Promise<Boot
       return applyBootstrapState(finalState, true);
     })
     .catch((err: unknown) => {
+      if (capturedSession === sessionToken && upgradeInFlight) {
+        return activeBootstrap;
+      }
       const errState = makeBootstrapState({
         phase: "error",
         errorCode: "io_error",
@@ -858,7 +875,7 @@ function scheduleCoreSync(
               };
               syncUi(orca);
             }
-          } else if (syncRes.action === "offer" && syncRes.upgradeOffer) {
+          } else if ((syncRes.action === "offer" || syncRes.action === "error") && syncRes.upgradeOffer) {
             // CR #2 (R4): Reconcile disk version and only keep strictly newer offers against disk version.
             const diskParsed = disk.version ? parseStableSemver(disk.version) : null;
             const tgtParsed = parseStableSemver(syncRes.upgradeOffer.targetVersion);

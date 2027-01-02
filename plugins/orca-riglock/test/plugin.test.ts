@@ -4688,4 +4688,291 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
       await rm(home, { recursive: true, force: true });
     }
   });
+
+  it("PR43 R5 CR #1, #2 & #3: preserves offer on patch error, revalidates offer on retryBootstrap, and coordinates upgradeInFlight", async () => {
+    const realPy = await getRealPythonForTests();
+    const home = await mkCanonicalTemp("riglock-r5-cr123-");
+    const waitOffer = async (fake: ReturnType<typeof createFakeOrca>, target: string): Promise<void> => {
+      for (let i = 0; i < 50; i += 1) {
+        const s = (await fake.request("riglock.getState")) as {
+          bootstrap?: { upgradeOffer?: { targetVersion: string } | null };
+        };
+        if (s.bootstrap?.upgradeOffer?.targetVersion === target) return;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      throw new Error(`Timed out waiting for offer v${target}`);
+    };
+    const appDir = join(home, "app");
+    const resetApp = async (ver: string, marked = true): Promise<void> => {
+      await rm(appDir, { recursive: true, force: true });
+      await rm(join(home, "update_state.json"), { force: true });
+      await mkdir(join(appDir, "riglock"), { recursive: true });
+      await writeFile(join(appDir, "riglock", "__init__.py"), `__version__ = "${ver}"\n`, "utf8");
+      await writeFile(join(appDir, "riglock", "__main__.py"), `print('riglock ${ver}')\n`, "utf8");
+      if (marked) {
+        await writeFile(join(appDir, MANAGED_MARKER), MANAGED_MARKER_VALUE, "utf8");
+      }
+    };
+    try {
+      const arch070 = makeFakeReleaseArchive("0.7.0", process.platform);
+
+      // CR #3a: Failed same-minor patch (0.6.2) with valid 0.7.0 cross-minor release still publishes 0.7.0 offer.
+      await resetApp("0.6.0");
+      const fakeErrOffer = createFakeOrca([], null);
+      configureWorkerForTests({
+        env: { RIGLOCK_HOME: home, PATH: "", CI: "", GITHUB_ACTIONS: "", PYTEST_CURRENT_TEST: "" },
+        coreSyncDelayMs: 15,
+        coreSyncIntervalMs: 60_000,
+        bootstrap: {
+          riglockHome: home,
+          pythonProbe: async () => realPy,
+          fetcher: async (url) => {
+            if (url === GITHUB_RELEASES_API) {
+              return Buffer.from(
+                JSON.stringify([
+                  { tag_name: "v0.6.2", draft: false, prerelease: false },
+                  { tag_name: "v0.7.0", draft: false, prerelease: false },
+                ]),
+                "utf8",
+              );
+            }
+            throw new Error("ENOTFOUND simulated patch download failure");
+          },
+        },
+      });
+      activate(fakeErrOffer.orca);
+      await waitOffer(fakeErrOffer, "0.7.0");
+      const errOfferState = (await fakeErrOffer.request("riglock.getState")) as {
+        bootstrap?: { phase: string; version: string | null; upgradeOffer?: { currentVersion: string; targetVersion: string } | null };
+      };
+      assert.equal(errOfferState.bootstrap?.phase, "ready");
+      assert.equal(errOfferState.bootstrap?.version, "0.6.0");
+      assert.deepEqual(errOfferState.bootstrap?.upgradeOffer, { currentVersion: "0.6.0", targetVersion: "0.7.0" });
+      deactivate();
+
+      // CR #3b: Does NOT publish 0.7.0 offer on patch error if 0.7.0 is already installed or marker is lost.
+      await resetApp("0.6.0");
+      const fakeAlready = createFakeOrca([], null);
+      configureWorkerForTests({
+        env: { RIGLOCK_HOME: home, PATH: "", CI: "", GITHUB_ACTIONS: "", PYTEST_CURRENT_TEST: "" },
+        coreSyncDelayMs: 15,
+        coreSyncIntervalMs: 60_000,
+        bootstrap: {
+          riglockHome: home,
+          pythonProbe: async () => realPy,
+          fetcher: async (url) => {
+            if (url === GITHUB_RELEASES_API) {
+              return Buffer.from(
+                JSON.stringify([
+                  { tag_name: "v0.6.2", draft: false, prerelease: false },
+                  { tag_name: "v0.7.0", draft: false, prerelease: false },
+                ]),
+                "utf8",
+              );
+            }
+            await writeFile(join(appDir, "riglock", "__init__.py"), '__version__ = "0.7.0"\n', "utf8");
+            throw new Error("ENOTFOUND simulated patch fail after external upgrade");
+          },
+        },
+      });
+      activate(fakeAlready.orca);
+      await new Promise((r) => setTimeout(r, 120));
+      const alreadyState = (await fakeAlready.request("riglock.getState")) as {
+        bootstrap?: { version: string | null; upgradeOffer: unknown };
+      };
+      assert.equal(alreadyState.bootstrap?.upgradeOffer, null);
+      deactivate();
+
+      await resetApp("0.6.0");
+      const fakeLost = createFakeOrca([], null);
+      configureWorkerForTests({
+        env: { RIGLOCK_HOME: home, PATH: "", CI: "", GITHUB_ACTIONS: "", PYTEST_CURRENT_TEST: "" },
+        coreSyncDelayMs: 15,
+        coreSyncIntervalMs: 60_000,
+        bootstrap: {
+          riglockHome: home,
+          pythonProbe: async () => realPy,
+          fetcher: async (url) => {
+            if (url === GITHUB_RELEASES_API) {
+              return Buffer.from(
+                JSON.stringify([
+                  { tag_name: "v0.6.2", draft: false, prerelease: false },
+                  { tag_name: "v0.7.0", draft: false, prerelease: false },
+                ]),
+                "utf8",
+              );
+            }
+            await rm(join(appDir, MANAGED_MARKER), { force: true });
+            throw new Error("ENOTFOUND simulated patch fail after marker loss");
+          },
+        },
+      });
+      activate(fakeLost.orca);
+      for (let i = 0; i < 40; i += 1) {
+        const s = (await fakeLost.request("riglock.getState")) as { bootstrap?: { phase: string } };
+        if (s.bootstrap?.phase === "error") break;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const lostState = (await fakeLost.request("riglock.getState")) as {
+        bootstrap?: { phase: string; upgradeOffer: unknown };
+      };
+      assert.equal(lostState.bootstrap?.phase, "error");
+      assert.equal(lostState.bootstrap?.upgradeOffer, null);
+      deactivate();
+
+      // CR #1: Revalidate/rebase upgradeOffer on ready in applyBootstrapState after failed 0.6.0 -> 0.7.0 + retryBootstrap.
+      for (const extVer of ["0.7.0", "0.8.0", "0.6.2"] as const) {
+        await resetApp("0.6.0");
+        let failDownload = true;
+        let seenExpected: string | undefined;
+        const fakeReval = createFakeOrca([], null);
+        configureWorkerForTests({
+          env: { RIGLOCK_HOME: home, PATH: "", CI: "", GITHUB_ACTIONS: "", PYTEST_CURRENT_TEST: "" },
+          coreSyncDelayMs: 15,
+          coreSyncIntervalMs: 60_000,
+          bootstrap: {
+            riglockHome: home,
+            pythonProbe: async () => realPy,
+            healthCheck: async (_py, _dir, exp) => ({ ok: true, output: `riglock ${exp}` }),
+            fetcher: async (url) => {
+              if (url === GITHUB_RELEASES_API) {
+                return Buffer.from(JSON.stringify([{ tag_name: "v0.7.0", draft: false, prerelease: false }]), "utf8");
+              }
+              if (failDownload) {
+                throw new Error("ENOTFOUND transient upgrade fail");
+              }
+              seenExpected = readFileSync(join(appDir, "riglock", "__init__.py"), "utf8");
+              return url.endsWith("SHA256SUMS.txt") ? arch070.sums : arch070.bytes;
+            },
+          },
+        });
+        activate(fakeReval.orca);
+        await waitOffer(fakeReval, "0.7.0");
+        const failRes = (await fakeReval.request("riglock.upgradeCore", { targetVersion: "0.7.0" })) as {
+          phase: string;
+          upgradeOffer?: { targetVersion: string } | null;
+        };
+        assert.equal(failRes.phase, "error");
+        assert.equal(failRes.upgradeOffer?.targetVersion, "0.7.0");
+
+        await writeFile(join(appDir, "riglock", "__init__.py"), `__version__ = "${extVer}"\n`, "utf8");
+        const retried = (await fakeReval.request("riglock.retryBootstrap")) as {
+          phase: string;
+          version: string | null;
+          upgradeOffer?: { currentVersion: string; targetVersion: string } | null;
+        };
+        assert.equal(retried.phase, "ready");
+        assert.equal(retried.version, extVer);
+        if (extVer === "0.6.2") {
+          assert.deepEqual(retried.upgradeOffer, { currentVersion: "0.6.2", targetVersion: "0.7.0" });
+          failDownload = false;
+          const upRes = (await fakeReval.request("riglock.upgradeCore", { targetVersion: "0.7.0" })) as {
+            phase: string;
+            version: string | null;
+            upgradeOffer: unknown;
+          };
+          assert.equal(upRes.phase, "ready");
+          assert.equal(upRes.version, "0.7.0");
+          assert.equal(upRes.upgradeOffer, null);
+          assert.match(seenExpected ?? "", /0\.6\.2/);
+        } else {
+          assert.equal(retried.upgradeOffer, null, `extVer=${extVer} must clear obsolete 0.7.0 offer`);
+        }
+        deactivate();
+      }
+
+      // CR #2: Coordinate runBootstrapSequence / applyBootstrapState with active upgradeInFlight in BOTH orderings.
+      for (const order of ["retry-first", "upgrade-first"] as const) {
+        await resetApp("0.6.0");
+        let allowFail = true;
+        let releaseProbe!: () => void;
+        let blockNextProbe = false;
+        let probeBlocked!: () => void;
+        const probeBlockedPromise = new Promise<void>((resolve) => {
+          probeBlocked = resolve;
+        });
+        let releaseInstall!: () => void;
+        let blockedInstallOnce = false;
+        let installEntered!: () => void;
+        const installEnteredPromise = new Promise<void>((resolve) => {
+          installEntered = resolve;
+        });
+        const fakeCoord = createFakeOrca([], null);
+        configureWorkerForTests({
+          env: { RIGLOCK_HOME: home, PATH: "", CI: "", GITHUB_ACTIONS: "", PYTEST_CURRENT_TEST: "" },
+          coreSyncDelayMs: 15,
+          coreSyncIntervalMs: 60_000,
+          bootstrap: {
+            riglockHome: home,
+            pythonProbe: async () => {
+              if (blockNextProbe) {
+                blockNextProbe = false;
+                probeBlocked();
+                await new Promise<void>((resolve) => {
+                  releaseProbe = resolve;
+                });
+              }
+              return realPy;
+            },
+            healthCheck: async (_py, _dir, exp) => ({ ok: true, output: `riglock ${exp}` }),
+            fetcher: async (url) => {
+              if (url === GITHUB_RELEASES_API) {
+                return Buffer.from(JSON.stringify([{ tag_name: "v0.7.0", draft: false, prerelease: false }]), "utf8");
+              }
+              if (allowFail) {
+                throw new Error("ENOTFOUND initial fail");
+              }
+              if (!blockedInstallOnce && !url.endsWith("SHA256SUMS.txt")) {
+                blockedInstallOnce = true;
+                installEntered();
+                await new Promise<void>((resolve) => {
+                  releaseInstall = resolve;
+                });
+              }
+              return url.endsWith("SHA256SUMS.txt") ? arch070.sums : arch070.bytes;
+            },
+          },
+        });
+        activate(fakeCoord.orca);
+        await waitOffer(fakeCoord, "0.7.0");
+        await fakeCoord.request("riglock.upgradeCore", { targetVersion: "0.7.0" });
+        allowFail = false;
+
+        if (order === "retry-first") {
+          blockNextProbe = true;
+          const retryP = fakeCoord.request("riglock.retryBootstrap") as Promise<unknown>;
+          await probeBlockedPromise;
+          const upP = fakeCoord.request("riglock.upgradeCore", { targetVersion: "0.7.0" }) as Promise<{ phase: string; version: string | null }>;
+          await installEnteredPromise;
+          releaseProbe();
+          await retryP;
+          const mid = (await fakeCoord.request("riglock.getState")) as { bootstrap?: { phase: string } };
+          assert.equal(mid.bootstrap?.phase, "installing", "retryBootstrap settling must not clobber installing");
+          releaseInstall();
+          const finalUp = await upP;
+          assert.equal(finalUp.phase, "ready");
+          assert.equal(finalUp.version, "0.7.0");
+        } else {
+          const upP = fakeCoord.request("riglock.upgradeCore", { targetVersion: "0.7.0" }) as Promise<{ phase: string; version: string | null }>;
+          await installEnteredPromise;
+          const retryRes = (await new Promise<{ phase: string }>((resolve) => {
+            void (fakeCoord.request("riglock.retryBootstrap") as Promise<{ phase: string }>).then(resolve);
+            setTimeout(() => {
+              void (fakeCoord.request("riglock.getState") as Promise<{ bootstrap?: { phase: string } }>).then((s) => {
+                assert.equal(s.bootstrap?.phase, "installing", "retryBootstrap while upgrading must stay installing");
+                releaseInstall();
+              });
+            }, 30);
+          }));
+          const finalUp = await upP;
+          assert.equal(finalUp.phase, "ready");
+          assert.equal(finalUp.version, "0.7.0");
+          assert.equal(retryRes.phase, "ready");
+        }
+        deactivate();
+      }
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
 });
