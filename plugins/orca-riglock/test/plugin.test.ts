@@ -4971,6 +4971,49 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
         }
         deactivate();
       }
+
+      // Residual: marker loss with a pre-existing upgradeOffer must clear upgradeOffer to null
+      // on BOTH retryBootstrap (applyBootstrapState) and scheduleCoreSync.
+      for (const pathKind of ["retryBootstrap", "scheduleCoreSync"] as const) {
+        await resetApp("0.6.0");
+        const fakeOfferLost = createFakeOrca([], null);
+        configureWorkerForTests({
+          env: { RIGLOCK_HOME: home, PATH: "", CI: "", GITHUB_ACTIONS: "", PYTEST_CURRENT_TEST: "" },
+          coreSyncDelayMs: 15,
+          coreSyncIntervalMs: pathKind === "scheduleCoreSync" ? 30 : 60_000,
+          bootstrap: {
+            riglockHome: home,
+            pythonProbe: async () => realPy,
+            fetcher: async () => Buffer.from(JSON.stringify([{ tag_name: "v0.7.0", draft: false, prerelease: false }]), "utf8"),
+          },
+        });
+        activate(fakeOfferLost.orca);
+        await waitOffer(fakeOfferLost, "0.7.0");
+        await rm(join(appDir, MANAGED_MARKER), { force: true });
+        if (pathKind === "retryBootstrap") {
+          const res = (await fakeOfferLost.request("riglock.retryBootstrap")) as {
+            phase: string;
+            errorCode: string | null;
+            upgradeOffer: unknown;
+          };
+          assert.equal(res.phase, "error");
+          assert.equal(res.errorCode, "io_error");
+          assert.equal(res.upgradeOffer, null);
+        } else {
+          for (let i = 0; i < 60; i += 1) {
+            const s = (await fakeOfferLost.request("riglock.getState")) as { bootstrap?: { phase: string } };
+            if (s.bootstrap?.phase === "error") break;
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          const s = (await fakeOfferLost.request("riglock.getState")) as {
+            bootstrap?: { phase: string; errorCode: string | null; upgradeOffer: unknown };
+          };
+          assert.equal(s.bootstrap?.phase, "error");
+          assert.equal(s.bootstrap?.errorCode, "io_error");
+          assert.equal(s.bootstrap?.upgradeOffer, null);
+        }
+        deactivate();
+      }
     } finally {
       await rm(home, { recursive: true, force: true });
     }

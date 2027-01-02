@@ -661,7 +661,7 @@ function runBootstrapSequence(orca: OrcaWorkerLike, force = false): Promise<Boot
           return markManagedInvalidError(
             orca,
             nextState.version ?? readInstalledVersion(managedDir),
-            candidateOffer,
+            null,
           );
         }
         activeManagedAppDir = managedDir;
@@ -829,7 +829,7 @@ function scheduleCoreSync(
             activeManagedOwned = true;
           }
           if (!disk.runnable || (!disk.managed && activeManagedOwned)) {
-            markManagedInvalidError(orca, disk.version, activeBootstrap.upgradeOffer);
+            markManagedInvalidError(orca, disk.version, null);
           } else if (syncRes.action === "skipped") {
             // CR #1 (R4) + CR #3 (R3): Keep initially unmarked runnable installs ready while catching marker loss on managed installs.
             if (!disk.managed) {
