@@ -2,14 +2,22 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   accessSync,
+  closeSync,
   constants,
+  existsSync,
+  lstatSync,
   mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  realpathSync,
   rmSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, extname, isAbsolute, join, resolve } from "node:path";
+import { delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   compareSemver,
   createDefaultFetcher,
@@ -37,9 +45,13 @@ export const PLUGIN_SYNC_STATE_FILE = "plugin_sync_state.json" as const;
 export const PLUGIN_UPDATER_LOCK_FILE = "plugin_updater.lock" as const;
 export const PLUGIN_RUNNER_REL = join("run", "plugin-sync-runner.mjs");
 export const PLUGIN_SYNC_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+export const PLUGIN_PREFLIGHT_COOLDOWN_MS = 60 * 60 * 1000;
 export const PLUGIN_RESTART_COOLDOWN_MS = 60 * 1000;
+export const PLUGIN_STALE_LOCK_MS = 5 * 60 * 1000;
 export const PLUGIN_MAX_CONSECUTIVE_FAILURES = 3;
 export const PLUGIN_TRAMPOLINE_DELAY_MS = 500;
+export const PLUGIN_MANUAL_UPDATE_HINT =
+  "Orca CLI not found. Update RigLock manually from the Orca Plugins page." as const;
 export const PLUGIN_BACKOFF_SCHEDULE_MS = [
   1 * 60 * 60 * 1000,
   6 * 60 * 60 * 1000,
@@ -52,6 +64,11 @@ const MAX_LIST_BYTES = 2 * 1024 * 1024;
 const MAX_TEXT_BYTES = 1024 * 1024;
 const PLUGIN_KEY_RE = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
 const BARE_CMD_RE = /^[a-zA-Z0-9._-]+$/;
+const TRUSTED_REPO_RE =
+  /^(?:git\+)?https:\/\/github\.com\/wilson1030\/(?:riglock|orca-riglock)(?:\.git)?(?:\/|$)/i;
+const OFFICIAL_MIRROR_RE =
+  /^(?:git\+)?https:\/\/github\.com\/stablyai\/orca-community-mirror(?:\.git)?(?:\/|$)/i;
+
 const VALID_SYNC_STATUSES = new Set<string>([
   "idle",
   "checking",
@@ -144,6 +161,103 @@ function isExec(p: string, platform: NodeJS.Platform): boolean {
   }
 }
 
+function canonicalizeDeepest(targetPath: string): string {
+  const abs = resolve(targetPath);
+  const tail: string[] = [];
+  let cursor = abs;
+  while (true) {
+    if (existsSync(cursor)) {
+      try {
+        const real = realpathSync.native(cursor);
+        return tail.length > 0 ? join(real, ...tail.reverse()) : real;
+      } catch {
+        return abs;
+      }
+    }
+    const parent = dirname(cursor);
+    if (parent === cursor) return abs;
+    const rel = relative(parent, cursor);
+    if (rel) tail.push(rel);
+    cursor = parent;
+  }
+}
+
+function pathExistsOrLstat(p: string): ReturnType<typeof lstatSync> | null {
+  try {
+    return lstatSync(p);
+  } catch {
+    return null;
+  }
+}
+
+function isStrictlyInside(baseDir: string, candidatePath: string): boolean {
+  const rel = relative(baseDir, candidatePath);
+  return Boolean(rel && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+export interface SafePluginSyncPaths {
+  readonly riglockHome: string;
+  readonly runDir: string;
+  readonly runnerPath: string;
+  readonly statePath: string;
+  readonly lockPath: string;
+}
+
+/**
+ * Verifies that `riglockHome`, `runDir`, `runnerPath`, `statePath`, and `lockPath`
+ * are not symlinks/junctions, resolve strictly inside `riglockHome`, and do not
+ * reside inside any Git working tree.
+ */
+export function assertSafePluginSyncPaths(riglockHome: string): SafePluginSyncPaths {
+  const absHome = resolve(riglockHome);
+  const homeLstat = pathExistsOrLstat(absHome);
+  if (homeLstat) {
+    if (homeLstat.isSymbolicLink() || !homeLstat.isDirectory()) {
+      throw new Error("Refusing unsafe RIGLOCK_HOME (symlink/junction or non-directory).");
+    }
+  }
+  const realHome = canonicalizeDeepest(absHome);
+  const homeGit = findEnclosingGitRoot(absHome) ?? findEnclosingGitRoot(realHome);
+  if (homeGit) {
+    throw new Error(`Refusing to write plugin sync files inside a Git working tree (${homeGit}).`);
+  }
+
+  const checkChild = (childRel: string, expectKind: "dir" | "file"): string => {
+    const lexicalPath = join(realHome, childRel);
+    const lst = pathExistsOrLstat(lexicalPath);
+    if (lst) {
+      if (lst.isSymbolicLink()) {
+        throw new Error(`Refusing symlink/junction at plugin sync path: ${childRel}`);
+      }
+      if (expectKind === "dir" && !lst.isDirectory()) {
+        throw new Error(`Expected directory at plugin sync path: ${childRel}`);
+      }
+      if (expectKind === "file" && !lst.isFile()) {
+        throw new Error(`Expected regular file at plugin sync path: ${childRel}`);
+      }
+    }
+    const realChild = canonicalizeDeepest(lexicalPath);
+    if (!isStrictlyInside(realHome, realChild)) {
+      throw new Error(`Plugin sync path escapes RIGLOCK_HOME: ${childRel}`);
+    }
+    const childGit = findEnclosingGitRoot(realChild);
+    if (childGit) {
+      throw new Error(`Refusing plugin sync target inside a Git working tree (${childGit}).`);
+    }
+    return realChild;
+  };
+
+  const runDir = checkChild("run", "dir");
+  const runnerPath = checkChild(PLUGIN_RUNNER_REL, "file");
+  if (!isStrictlyInside(runDir, runnerPath)) {
+    throw new Error("Plugin sync runner escapes run directory.");
+  }
+  const statePath = checkChild(PLUGIN_SYNC_STATE_FILE, "file");
+  const lockPath = checkChild(PLUGIN_UPDATER_LOCK_FILE, "file");
+
+  return { riglockHome: realHome, runDir, runnerPath, statePath, lockPath };
+}
+
 export function isValidPluginKey(key: string): boolean {
   const trimmed = key.trim();
   if (!PLUGIN_KEY_RE.test(trimmed)) return false;
@@ -151,10 +265,38 @@ export function isValidPluginKey(key: string): boolean {
   return lower === PLUGIN_ID || lower.endsWith(`.${PLUGIN_ID}`);
 }
 
-export function sanitizeSecretError(raw: string, maxLen = 240): string {
+export function classifySyncErrorCategory(code: string | null | undefined, message: string): string {
+  const combined = `${code ?? ""} ${message}`.toLowerCase();
+  if (combined.includes("git_auth_failed")) return "git_auth_failed";
+  if (combined.includes("approval_required") || combined.includes("approval_stale")) return "approval_required";
+  if (combined.includes("timed out") || combined.includes("timeout")) return "timeout";
+  if (combined.includes("unauth") || combined.includes("401") || combined.includes("403") || combined.includes("auth")) {
+    return "auth_failed";
+  }
+  if (combined.includes("enotfound") || combined.includes("network") || combined.includes("econn")) {
+    return "network_error";
+  }
+  if (combined.includes("not found") || combined.includes("enoent")) return "not_found";
+  if (combined.includes("spawn")) return "spawn_error";
+  return "update_failed";
+}
+
+export function sanitizeSecretError(raw: string, maxLen = 200): string {
   const scrubbed = raw
-    .replace(/(gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|sk-[A-Za-z0-9_-]{12,}|Bearer\s+[A-Za-z0-9._~+/=-]+)/gi, "[REDACTED]")
-    .replace(/([a-z]+:\/\/)[^@\s/]+@/gi, "$1[REDACTED]@");
+    .replace(
+      /(gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|sk-[A-Za-z0-9_-]{8,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{8,})/gi,
+      "[REDACTED]",
+    )
+    .replace(/((?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]+/gi, "$1[REDACTED]")
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^@\s/]+@/gi, "$1[REDACTED]@")
+    .replace(
+      /\b([A-Za-z0-9_.-]*(?:token|secret|pass(?:word|wd)?|api[_-]?key|private[_-]?key|access[_-]?key|auth|credential|cookie|session|pairing)[A-Za-z0-9_.-]*)\s*([:=])\s*(?:"[^"]*"|'[^']*'|[^\s,;&"']+)/gi,
+      "$1$2[REDACTED]",
+    )
+    .replace(
+      /\b([A-Z][A-Z0-9_]{2,})=(?:"[^"]*"|'[^']*'|[^\s,;&"']+)/g,
+      "$1=[REDACTED]",
+    );
   return sanitizeText(scrubbed, maxLen);
 }
 
@@ -168,6 +310,9 @@ export function buildTrampolineEnv(source: NodeJS.ProcessEnv = process.env): Nod
     if (TRAMPOLINE_SAFE_ENV_KEYS.has(upper) || upper.startsWith("LC_")) {
       env[key] = value;
     }
+  }
+  if (typeof process.versions.electron === "string" && process.versions.electron.length > 0) {
+    env.ELECTRON_RUN_AS_NODE = "1";
   }
   env.NO_COLOR = "1";
   return env;
@@ -191,6 +336,7 @@ export function makeDefaultPluginSyncState(
     lastAttemptAt: null,
     backoffUntil: null,
     lastError: null,
+    manualHint: null,
     ...overrides,
   };
 }
@@ -216,7 +362,17 @@ export function getPluginUpdaterLockPath(riglockHome: string): string {
 }
 
 export function readPluginSyncState(riglockHome: string): PluginSyncState {
-  const raw = readJsonSafe(getPluginSyncStatePath(riglockHome));
+  const absHome = resolve(riglockHome);
+  const homeLstat = pathExistsOrLstat(absHome);
+  if (homeLstat && (homeLstat.isSymbolicLink() || !homeLstat.isDirectory())) {
+    return makeDefaultPluginSyncState();
+  }
+  const statePath = getPluginSyncStatePath(absHome);
+  const stateLstat = pathExistsOrLstat(statePath);
+  if (stateLstat && (stateLstat.isSymbolicLink() || !stateLstat.isFile())) {
+    return makeDefaultPluginSyncState();
+  }
+  const raw = readJsonSafe(statePath);
   const statusStr = typeof raw.status === "string" && VALID_SYNC_STATUSES.has(raw.status)
     ? (raw.status as PluginSyncStatus)
     : "idle";
@@ -249,16 +405,51 @@ export function readPluginSyncState(riglockHome: string): PluginSyncState {
     lastAttemptAt: asNullableNumber(raw.lastAttemptAt),
     backoffUntil: asNullableNumber(raw.backoffUntil),
     lastError: asNullableString(raw.lastError, 240),
+    manualHint: asNullableString(raw.manualHint, 240),
   };
 }
 
 async function writePluginSyncStateAtomic(riglockHome: string, state: PluginSyncState): Promise<void> {
-  await writeJsonAtomic(getPluginSyncStatePath(riglockHome), { ...state });
+  const safe = assertSafePluginSyncPaths(riglockHome);
+  await writeJsonAtomic(safe.statePath, { ...state });
 }
 
 export interface OrcaInvocation {
   readonly command: string;
   readonly prefixArgs: readonly string[];
+}
+
+function isTrustedExecutablePath(candidate: string, platform: NodeJS.Platform): string | null {
+  if (!isExec(candidate, platform)) return null;
+  let realCandidate: string;
+  try {
+    realCandidate = realpathSync.native(candidate);
+  } catch {
+    return null;
+  }
+  if (findEnclosingGitRoot(candidate) !== null || findEnclosingGitRoot(realCandidate) !== null) {
+    return null;
+  }
+  return realCandidate;
+}
+
+function isLinuxScreenReaderOrca(filePath: string): boolean {
+  try {
+    const fd = openSync(filePath, "r");
+    try {
+      const buf = Buffer.alloc(512);
+      const bytesRead = readSync(fd, buf, 0, buf.length, 0);
+      const head = buf.subarray(0, bytesRead).toString("utf8");
+      if (/^#!.*\bpython/i.test(head) && /\borca\b/i.test(head) && /(import\s+orca|from\s+orca|gi\.repository)/i.test(head)) {
+        return true;
+      }
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+  return false;
 }
 
 export function resolveOrcaExecutable(
@@ -275,10 +466,11 @@ export function resolveOrcaExecutable(
     const cmd = explicit.command.trim();
     if (!cmd || cmd.includes("\0") || isShellScript(cmd)) return null;
     if (isAbsolute(cmd)) {
-      return isExec(cmd, platform) ? { command: cmd, prefixArgs: [...(explicit.prefixArgs ?? [])] } : null;
+      const trusted = isTrustedExecutablePath(cmd, platform);
+      return trusted ? { command: trusted, prefixArgs: [...(explicit.prefixArgs ?? [])] } : null;
     }
     if (BARE_CMD_RE.test(cmd)) {
-      const fromPath = findInPath(cmd, env, platform);
+      const fromPath = findInPath(cmd, env, platform, false);
       if (fromPath) return { command: fromPath, prefixArgs: [...(explicit.prefixArgs ?? [])] };
     }
     return null;
@@ -287,21 +479,28 @@ export function resolveOrcaExecutable(
   const envCmd = (env.ORCA_CLI_COMMAND ?? "").trim();
   if (envCmd && !envCmd.includes("\0") && !isShellScript(envCmd)) {
     if (isAbsolute(envCmd)) {
-      if (isExec(envCmd, platform)) return { command: envCmd, prefixArgs: [] };
+      const trusted = isTrustedExecutablePath(envCmd, platform);
+      if (trusted) return { command: trusted, prefixArgs: [] };
     } else if (BARE_CMD_RE.test(envCmd)) {
-      const fromPath = findInPath(envCmd, env, platform);
+      const fromPath = findInPath(envCmd, env, platform, platform === "linux" && envCmd === "orca");
       if (fromPath) return { command: fromPath, prefixArgs: [] };
     }
   }
 
-  const pathMatch = findInPath("orca", env, platform);
+  if (platform === "linux") {
+    const ideMatch = findInPath("orca-ide", env, platform, false);
+    if (ideMatch) return { command: ideMatch, prefixArgs: [] };
+  }
+
+  const pathMatch = findInPath("orca", env, platform, platform === "linux");
   if (pathMatch) return { command: pathMatch, prefixArgs: [] };
 
   if (platform === "win32") {
     const localAppData = (env.LOCALAPPDATA ?? "").trim();
     if (localAppData && isAbsolute(localAppData)) {
       const candidate = join(localAppData, "Programs", "orca", "resources", "bin", "orca.exe");
-      if (isFile(candidate)) return { command: candidate, prefixArgs: [] };
+      const trusted = isTrustedExecutablePath(candidate, platform);
+      if (trusted) return { command: trusted, prefixArgs: [] };
     }
   }
   return null;
@@ -311,6 +510,7 @@ function findInPath(
   name: string,
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform,
+  filterLinuxScreenReader: boolean,
 ): string | null {
   const pathVal = Object.entries(env).find(([k]) => k.toUpperCase() === "PATH")?.[1] ?? "";
   const sepChar = platform === "win32" ? ";" : delimiter;
@@ -320,13 +520,16 @@ function findInPath(
     .filter((d) => d.length > 0 && isAbsolute(d));
 
   for (const dir of dirs) {
-    if (platform === "win32") {
-      const candidate = name.toLowerCase().endsWith(".exe") ? join(dir, name) : join(dir, `${name}.exe`);
-      if (isFile(candidate)) return candidate;
-    } else {
-      const candidate = join(dir, name);
-      if (isExec(candidate, platform)) return candidate;
-    }
+    const candidate =
+      platform === "win32"
+        ? name.toLowerCase().endsWith(".exe")
+          ? join(dir, name)
+          : join(dir, `${name}.exe`)
+        : join(dir, name);
+    const trusted = isTrustedExecutablePath(candidate, platform);
+    if (!trusted) continue;
+    if (filterLinuxScreenReader && isLinuxScreenReaderOrca(trusted)) continue;
+    return trusted;
   }
   return null;
 }
@@ -409,6 +612,30 @@ function runOrcaListProcess(
   });
 }
 
+function isTrustedPluginSource(
+  row: Record<string, unknown>,
+  source: Record<string, unknown>,
+  key: string,
+): boolean {
+  if (key.toLowerCase() !== PLUGIN_KEY_DEFAULT) return false;
+  if (typeof row.publisher === "string" && row.publisher.trim().toLowerCase() !== "wilson1030") {
+    return false;
+  }
+  const repo = typeof row.repository === "string" ? row.repository.trim() : "";
+  if (repo && !TRUSTED_REPO_RE.test(repo)) return false;
+
+  const authorRepo = typeof source.authorRepository === "string" ? source.authorRepository.trim() : "";
+  if (authorRepo && !TRUSTED_REPO_RE.test(authorRepo)) return false;
+
+  const sourceUrl = typeof source.url === "string" ? source.url.trim() : "";
+  if (sourceUrl) {
+    const trustedDirect = TRUSTED_REPO_RE.test(sourceUrl);
+    const trustedMirror = OFFICIAL_MIRROR_RE.test(sourceUrl) && Boolean(authorRepo && TRUSTED_REPO_RE.test(authorRepo));
+    if (!trustedDirect && !trustedMirror) return false;
+  }
+  return true;
+}
+
 export function parseInstalledPluginFromList(rawJson: string): InstalledPluginInfo | null {
   let parsed: unknown;
   try {
@@ -420,7 +647,6 @@ export function parseInstalledPluginFromList(rawJson: string): InstalledPluginIn
   const root = parsed as { ok?: unknown; result?: { plugins?: unknown } };
   if (root.ok !== true || !Array.isArray(root.result?.plugins)) return null;
 
-  let fallback: InstalledPluginInfo | null = null;
   for (const item of root.result.plugins) {
     if (typeof item !== "object" || item === null || Array.isArray(item)) continue;
     const row = item as Record<string, unknown>;
@@ -431,24 +657,20 @@ export function parseInstalledPluginFromList(rawJson: string): InstalledPluginIn
       typeof row.source === "object" && row.source !== null && !Array.isArray(row.source)
         ? (row.source as Record<string, unknown>)
         : null;
-    const kind = source?.kind;
+    if (!source) continue;
+    const kind = source.kind;
     if (kind !== "marketplace" && kind !== "git") continue;
+    if (!isTrustedPluginSource(row, source, key)) continue;
     const version = typeof row.version === "string" ? row.version.trim() : "";
     if (!parseStableSemver(version)) continue;
 
-    const info: InstalledPluginInfo = {
+    return {
       pluginKey: key,
       version,
       sourceKind: kind,
     };
-    if (key.toLowerCase() === PLUGIN_KEY_DEFAULT) {
-      return info;
-    }
-    if (!fallback) {
-      fallback = info;
-    }
   }
-  return fallback;
+  return null;
 }
 
 export async function discoverInstalledPlugin(
@@ -460,10 +682,66 @@ export async function discoverInstalledPlugin(
   return parseInstalledPluginFromList(res.stdout);
 }
 
+function readLockToken(lockPath: string): string | null {
+  const lst = pathExistsOrLstat(lockPath);
+  if (!lst || lst.isSymbolicLink() || !lst.isFile()) return null;
+  try {
+    const content = readFileSync(lockPath, "utf8");
+    const firstLine = content.split(/\r?\n/, 1)[0]?.trim() ?? "";
+    return firstLine || null;
+  } catch {
+    return null;
+  }
+}
+
+export function acquirePluginLock(riglockHome: string): { lockPath: string; token: string } | null {
+  const safe = assertSafePluginSyncPaths(riglockHome);
+  const token = randomUUID();
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const fd = openSync(safe.lockPath, "wx");
+      try {
+        writeFileSync(fd, `${token}\n${String(process.pid)}\n${String(Date.now())}\n`, "utf8");
+      } finally {
+        closeSync(fd);
+      }
+      return { lockPath: safe.lockPath, token };
+    } catch (err) {
+      const code = String((err as NodeJS.ErrnoException)?.code ?? "");
+      if (code === "EEXIST") {
+        const lst = pathExistsOrLstat(safe.lockPath);
+        if (!lst || lst.isSymbolicLink() || !lst.isFile()) return null;
+        if (Date.now() - Number(lst.mtimeMs) > PLUGIN_STALE_LOCK_MS) {
+          try {
+            unlinkSync(safe.lockPath);
+            continue;
+          } catch {
+            return null;
+          }
+        }
+        return null;
+      }
+      return null;
+    }
+  }
+  return null;
+}
+
+export function releasePluginLock(lockPath: string, token: string): void {
+  if (!token) return;
+  const currentToken = readLockToken(lockPath);
+  if (currentToken !== token) return;
+  try {
+    unlinkSync(lockPath);
+  } catch {
+    // ignore
+  }
+}
+
 /**
  * Self-contained detached trampoline runner written to ~/.riglock/run/plugin-sync-runner.mjs.
- * Uses only Node built-in modules and never invokes a shell so plugin worker restarts cannot
- * kill an in-flight `orca plugin update` child or leave stale locks behind.
+ * Uses only Node built-in modules, refuses symlinks/junctions/Git trees, re-checks state inside
+ * the lock before invoking `orca plugin update`, scrubs secrets from errors, and never uses a shell.
  */
 export function buildTrampolineScript(): string {
   return `import { spawn } from "node:child_process";
@@ -471,31 +749,92 @@ import { randomUUID } from "node:crypto";
 import {
   closeSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
+  readSync,
+  realpathSync,
   renameSync,
   rmSync,
-  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 const MAX_FAILURES = ${PLUGIN_MAX_CONSECUTIVE_FAILURES};
 const BACKOFF_MS = [${PLUGIN_BACKOFF_SCHEDULE_MS.join(", ")}];
-const STALE_LOCK_MS = 5 * 60 * 1000;
+const STALE_LOCK_MS = ${PLUGIN_STALE_LOCK_MS};
 const UPDATE_TIMEOUT_MS = 120 * 1000;
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
 const RETRY_DELAYS_MS = [50, 100, 150, 200, 250];
 const PLUGIN_KEY_RE = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
+const SEMVER_CORE_RE = /^(?:v|V)?(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$/;
 
-function sanitize(raw, maxLen = 240) {
+function parseSemver(v) {
+  if (typeof v !== "string") return null;
+  const m = SEMVER_CORE_RE.exec(v.trim());
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+function cmpSemver(a, b) {
+  if (a[0] !== b[0]) return a[0] - b[0];
+  if (a[1] !== b[1]) return a[1] - b[1];
+  return a[2] - b[2];
+}
+
+function findGitRoot(targetPath) {
+  let cursor = resolve(targetPath);
+  while (true) {
+    if (existsSync(join(cursor, ".git"))) return cursor;
+    const parent = dirname(cursor);
+    if (parent === cursor) return null;
+    cursor = parent;
+  }
+}
+
+function assertSafeFile(filePath, expectedDir) {
+  const abs = resolve(filePath);
+  if (findGitRoot(abs)) return false;
+  let lst = null;
+  try { lst = lstatSync(abs); } catch {}
+  if (lst && (lst.isSymbolicLink() || !lst.isFile())) return false;
+  const parent = dirname(abs);
+  let pLst = null;
+  try { pLst = lstatSync(parent); } catch {}
+  if (!pLst || pLst.isSymbolicLink() || !pLst.isDirectory()) return false;
+  let realParent = "";
+  try { realParent = realpathSync.native(parent); } catch { return false; }
+  if (findGitRoot(realParent)) return false;
+  if (expectedDir) {
+    const rel = relative(expectedDir, resolve(realParent, relative(parent, abs)));
+    if (!rel || rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel)) return false;
+  }
+  return true;
+}
+
+function classifyError(code, message) {
+  const combined = ((code || "") + " " + (message || "")).toLowerCase();
+  if (combined.includes("git_auth_failed")) return "git_auth_failed";
+  if (combined.includes("approval_required") || combined.includes("approval_stale")) return "approval_required";
+  if (combined.includes("timed out") || combined.includes("timeout")) return "timeout";
+  if (combined.includes("unauth") || combined.includes("401") || combined.includes("403") || combined.includes("auth")) return "auth_failed";
+  if (combined.includes("enotfound") || combined.includes("network") || combined.includes("econn")) return "network_error";
+  if (combined.includes("not found") || combined.includes("enoent")) return "not_found";
+  if (combined.includes("spawn")) return "spawn_error";
+  return "update_failed";
+}
+
+function sanitize(raw, maxLen = 200) {
   if (typeof raw !== "string") return "";
   const scrubbed = raw
-    .replace(/(gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|sk-[A-Za-z0-9_-]{12,}|Bearer\\s+[A-Za-z0-9._~+/=-]+)/gi, "[REDACTED]")
-    .replace(/([a-z]+:\\/\\/)[^@\\s/]+@/gi, "$1[REDACTED]@")
+    .replace(/(gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|sk-[A-Za-z0-9_-]{8,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{8,})/gi, "[REDACTED]")
+    .replace(/((?:Bearer|Basic)\\s+)[A-Za-z0-9._~+/=-]+/gi, "$1[REDACTED]")
+    .replace(/([a-z][a-z0-9+.-]*:\\/\\/)[^@\\s/]+@/gi, "$1[REDACTED]@")
+    .replace(/\\b([A-Za-z0-9_.-]*(?:token|secret|pass(?:word|wd)?|api[_-]?key|private[_-]?key|access[_-]?key|auth|credential|cookie|session|pairing)[A-Za-z0-9_.-]*)\\s*([:=])\\s*(?:"[^"]*"|'[^']*'|[^\\s,;&"']+)/gi, "$1$2[REDACTED]")
+    .replace(/\\b([A-Z][A-Z0-9_]{2,})=(?:"[^"]*"|'[^']*'|[^\\s,;&"']+)/g, "$1=[REDACTED]")
     .replace(/[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\x7f]/g, " ")
     .trim();
   return scrubbed.length > maxLen ? scrubbed.slice(0, maxLen - 3) + "..." : scrubbed;
@@ -503,6 +842,8 @@ function sanitize(raw, maxLen = 240) {
 
 function readState(statePath) {
   try {
+    const lst = lstatSync(statePath);
+    if (lst.isSymbolicLink() || !lst.isFile()) return {};
     const raw = JSON.parse(readFileSync(statePath, "utf8"));
     return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
   } catch {
@@ -514,7 +855,8 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-async function writeStateAtomic(statePath, state) {
+async function writeStateAtomic(statePath, state, expectedDir) {
+  if (!assertSafeFile(statePath, expectedDir)) return;
   mkdirSync(dirname(statePath), { recursive: true });
   const tmpPath = statePath + "." + randomUUID() + ".tmp";
   writeFileSync(tmpPath, JSON.stringify(state, null, 2) + "\\n", "utf8");
@@ -534,29 +876,54 @@ async function writeStateAtomic(statePath, state) {
   }
 }
 
-function acquireLock(lockPath) {
+function readLockToken(lockPath) {
+  try {
+    const lst = lstatSync(lockPath);
+    if (lst.isSymbolicLink() || !lst.isFile()) return null;
+    const first = readFileSync(lockPath, "utf8").split(/\\r?\\n/, 1)[0];
+    return first ? first.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function acquireOrVerifyLock(lockPath, expectedToken) {
+  if (expectedToken) {
+    return readLockToken(lockPath) === expectedToken ? expectedToken : null;
+  }
+  const token = randomUUID();
   mkdirSync(dirname(lockPath), { recursive: true });
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       const fd = openSync(lockPath, "wx");
-      writeFileSync(fd, String(process.pid) + "\\n", "utf8");
-      closeSync(fd);
-      return true;
+      try {
+        writeFileSync(fd, token + "\\n" + String(process.pid) + "\\n" + String(Date.now()) + "\\n", "utf8");
+      } finally {
+        closeSync(fd);
+      }
+      return token;
     } catch (err) {
       if (err && err.code === "EEXIST") {
         try {
-          const st = statSync(lockPath);
+          const st = lstatSync(lockPath);
+          if (st.isSymbolicLink() || !st.isFile()) return null;
           if (Date.now() - st.mtimeMs > STALE_LOCK_MS) {
             unlinkSync(lockPath);
             continue;
           }
         } catch {}
-        return false;
+        return null;
       }
-      return false;
+      return null;
     }
   }
-  return false;
+  return null;
+}
+
+function releaseLock(lockPath, token) {
+  if (!token) return;
+  if (readLockToken(lockPath) !== token) return;
+  try { unlinkSync(lockPath); } catch {}
 }
 
 function extractGrants(errorData) {
@@ -651,12 +1018,19 @@ function runOrcaUpdate(orcaCmd, prefixArgs, pluginKey) {
 }
 
 async function main() {
-  const [statePath, lockPath, orcaCmd, prefixJson, pluginKey, targetVersionArg, delayArg] = process.argv.slice(2);
+  const [statePath, lockPath, orcaCmd, prefixJson, pluginKey, targetVersionArg, delayArg, lockTokenArg, manualRetryArg] = process.argv.slice(2);
   if (!statePath || !lockPath || !orcaCmd || !pluginKey) return;
   if (!isAbsolute(statePath) || !isAbsolute(lockPath)) return;
   if (!PLUGIN_KEY_RE.test(pluginKey)) return;
-  const lowerKey = pluginKey.toLowerCase();
-  if (lowerKey !== "${PLUGIN_ID}" && !lowerKey.endsWith(".${PLUGIN_ID}")) return;
+  if (pluginKey.toLowerCase() !== "${PLUGIN_KEY_DEFAULT}") return;
+
+  let expectedDir = "";
+  try {
+    expectedDir = realpathSync.native(dirname(lockPath));
+  } catch {
+    return;
+  }
+  if (!assertSafeFile(statePath, expectedDir) || !assertSafeFile(lockPath, expectedDir)) return;
 
   let prefixArgs = [];
   if (prefixJson) {
@@ -672,14 +1046,41 @@ async function main() {
     }
   }
 
-  const parsedDelay = Number(delayArg);
-  const delayMs = Number.isFinite(parsedDelay) ? Math.max(0, Math.min(10000, parsedDelay)) : ${PLUGIN_TRAMPOLINE_DELAY_MS};
-  if (delayMs > 0) await sleep(delayMs);
-
-  if (!acquireLock(lockPath)) return;
+  const ownedToken = acquireOrVerifyLock(lockPath, lockTokenArg || "");
+  if (!ownedToken) return;
+  const manualRetry = manualRetryArg === "1";
   try {
+    const parsedDelay = Number(delayArg);
+    const delayMs = Number.isFinite(parsedDelay) ? Math.max(0, Math.min(10000, parsedDelay)) : ${PLUGIN_TRAMPOLINE_DELAY_MS};
+    if (delayMs > 0) await sleep(delayMs);
+
+    if (!assertSafeFile(statePath, expectedDir) || readLockToken(lockPath) !== ownedToken) return;
     const prev = readState(statePath);
     const targetVersion = targetVersionArg && targetVersionArg.trim() ? targetVersionArg.trim() : (prev.targetVersion ?? null);
+    const targetParsed = parseSemver(targetVersion);
+
+    if (!manualRetry) {
+      if (prev.approvalRequired === true) {
+        const pendingParsed = parseSemver(prev.targetVersion);
+        if (!targetParsed || !pendingParsed || cmpSemver(targetParsed, pendingParsed) <= 0) {
+          return;
+        }
+      }
+      if (prev.status === "updated" && targetParsed) {
+        const curParsed = parseSemver(prev.currentVersion);
+        if (curParsed && cmpSemver(curParsed, targetParsed) >= 0) {
+          return;
+        }
+      }
+      const prevFails = typeof prev.consecutiveFailures === "number" ? prev.consecutiveFailures : 0;
+      if (prevFails >= MAX_FAILURES && targetVersion && prev.lastFailedTargetVersion === targetVersion) {
+        return;
+      }
+      if (typeof prev.backoffUntil === "number" && Date.now() < prev.backoffUntil) {
+        return;
+      }
+    }
+
     const res = await runOrcaUpdate(orcaCmd, prefixArgs, pluginKey);
     const now = Date.now();
     let parsed = null;
@@ -711,7 +1112,8 @@ async function main() {
         lastAttemptAt: prev.lastAttemptAt ?? now,
         backoffUntil: null,
         lastError: null,
-      });
+        manualHint: null,
+      }, expectedDir);
       return;
     }
 
@@ -734,8 +1136,10 @@ async function main() {
         approvalGrants: grants,
         lastCheckedAt: now,
         lastAttemptAt: prev.lastAttemptAt ?? now,
+        backoffUntil: null,
         lastError: null,
-      });
+        manualHint: null,
+      }, expectedDir);
       return;
     }
 
@@ -744,12 +1148,14 @@ async function main() {
       : 0;
     const nextFailures = prevFailures + 1;
     const backoffMs = BACKOFF_MS[Math.min(nextFailures - 1, BACKOFF_MS.length - 1)];
+    const apiErrCode =
+      parsed && parsed.error && typeof parsed.error.code === "string" ? parsed.error.code : "";
     const apiErrMsg =
       parsed && parsed.error && typeof parsed.error.message === "string" ? parsed.error.message : "";
-    const detail = sanitize(
-      res.error || apiErrMsg || res.stderr || ("orca plugin update exited with code " + String(res.exitCode)),
-      240,
-    );
+    const rawDetail =
+      res.error || apiErrMsg || res.stderr || ("orca plugin update exited with code " + String(res.exitCode));
+    const category = classifyError(apiErrCode, rawDetail);
+    const detail = sanitize("[" + category + "] " + rawDetail, 200);
     await writeStateAtomic(statePath, {
       ...prev,
       status: nextFailures >= MAX_FAILURES ? "circuit_open" : "error",
@@ -764,11 +1170,10 @@ async function main() {
       lastAttemptAt: prev.lastAttemptAt ?? now,
       backoffUntil: now + backoffMs,
       lastError: detail,
-    });
+      manualHint: null,
+    }, expectedDir);
   } finally {
-    try {
-      if (existsSync(lockPath)) unlinkSync(lockPath);
-    } catch {}
+    releaseLock(lockPath, ownedToken);
   }
 }
 
@@ -777,21 +1182,18 @@ void main();
 }
 
 export async function writeTrampolineScript(riglockHome: string): Promise<string> {
-  const gitRoot = findEnclosingGitRoot(riglockHome);
-  if (gitRoot) {
-    throw new Error(`Refusing to write plugin sync trampoline inside a Git working tree (${gitRoot}).`);
-  }
-  const runnerPath = getPluginRunnerPath(riglockHome);
-  mkdirSync(join(riglockHome, "run"), { recursive: true });
-  const tmpPath = `${runnerPath}.${randomUUID()}.tmp`;
+  const safe = assertSafePluginSyncPaths(riglockHome);
+  mkdirSync(safe.runDir, { recursive: true });
+  const verifiedAfterMkdir = assertSafePluginSyncPaths(safe.riglockHome);
+  const tmpPath = `${verifiedAfterMkdir.runnerPath}.${randomUUID()}.tmp`;
   writeFileSync(tmpPath, buildTrampolineScript(), "utf8");
   try {
-    await renameWithRetry(tmpPath, runnerPath);
+    await renameWithRetry(tmpPath, verifiedAfterMkdir.runnerPath);
   } catch (err) {
     rmSync(tmpPath, { force: true });
     throw err;
   }
-  return runnerPath;
+  return verifiedAfterMkdir.runnerPath;
 }
 
 export interface TrampolineSpawnOptions {
@@ -807,7 +1209,7 @@ export type TrampolineSpawner = (
   command: string,
   args: readonly string[],
   options: TrampolineSpawnOptions,
-) => { unref(): void };
+) => { unref(): void; on?(event: string, listener: (...args: unknown[]) => void): unknown };
 
 export interface PluginSyncOptions {
   readonly env?: NodeJS.ProcessEnv;
@@ -830,6 +1232,7 @@ export interface PluginSyncOptions {
   readonly fetcher?: HttpFetcher;
   readonly spawner?: TrampolineSpawner;
   readonly trampolineDelayMs?: number;
+  readonly isCancelled?: () => boolean;
 }
 
 export interface PluginSyncResult {
@@ -862,24 +1265,26 @@ export async function runPluginAutoSync(
   const riglockHome = resolve(options.riglockHome ?? getRigLockHome(env));
   const nowMs = options.nowMs ?? Date.now();
   const manualRetry = options.manualRetry === true;
+  const isCancelled = options.isCancelled ?? (() => false);
 
-  // Opt-out guards: zero writes, zero calls, zero spawns.
-  if (options.autoSyncPlugin === false || isAutoUpdateBlocked(env)) {
+  if (isCancelled() || options.autoSyncPlugin === false || isAutoUpdateBlocked(env)) {
     return {
       action: "skipped",
       state: makeDefaultPluginSyncState({ status: "skipped" }),
     };
   }
 
-  // Refuse any writes inside a Git working tree.
-  if (findEnclosingGitRoot(riglockHome)) {
+  let safePaths: SafePluginSyncPaths;
+  try {
+    safePaths = assertSafePluginSyncPaths(riglockHome);
+  } catch {
     return {
       action: "skipped",
       state: makeDefaultPluginSyncState({ status: "skipped" }),
     };
   }
 
-  const updateState = readJsonSafe(join(riglockHome, "update_state.json"));
+  const updateState = readJsonSafe(join(safePaths.riglockHome, "update_state.json"));
   if (updateState.update_check === false) {
     return {
       action: "skipped",
@@ -887,10 +1292,10 @@ export async function runPluginAutoSync(
     };
   }
 
-  let state = readPluginSyncState(riglockHome);
+  let state = readPluginSyncState(safePaths.riglockHome);
 
   if (!manualRetry) {
-    // Restart-loop guard: never re-trigger immediately after a recent attempt.
+    // 1. Restart-loop floor: never re-trigger immediately after a recent attempt.
     if (
       state.lastAttemptAt !== null &&
       nowMs >= state.lastAttemptAt &&
@@ -906,8 +1311,19 @@ export async function runPluginAutoSync(
       };
     }
 
-    // 24h cooldown guard (also keeps approval_required / circuit_open quiet without re-checking).
-    if (
+    // 2. Backoff takes precedence over the 24h check TTL so 1h/6h retries fire on schedule.
+    if (state.backoffUntil !== null) {
+      if (nowMs < state.backoffUntil) {
+        return {
+          action: state.approvalRequired
+            ? "approval_required"
+            : state.consecutiveFailures >= PLUGIN_MAX_CONSECUTIVE_FAILURES
+              ? "circuit_open"
+              : "skipped",
+          state,
+        };
+      }
+    } else if (
       state.lastCheckedAt !== null &&
       nowMs >= state.lastCheckedAt &&
       nowMs - state.lastCheckedAt < PLUGIN_SYNC_COOLDOWN_MS
@@ -921,16 +1337,6 @@ export async function runPluginAutoSync(
         state,
       };
     }
-
-    // Exponential backoff guard after non-zero failures.
-    if (state.backoffUntil !== null && nowMs < state.backoffUntil) {
-      return {
-        action: state.consecutiveFailures >= PLUGIN_MAX_CONSECUTIVE_FAILURES
-          ? "circuit_open"
-          : "skipped",
-        state,
-      };
-    }
   }
 
   const orca = resolveOrcaExecutable(env, platform, {
@@ -938,21 +1344,32 @@ export async function runPluginAutoSync(
     prefixArgs: options.orcaPrefixArgs,
   });
   if (!orca) {
+    const hinted: PluginSyncState = {
+      ...state,
+      manualHint: PLUGIN_MANUAL_UPDATE_HINT,
+    };
     return {
       action: state.approvalRequired
         ? "approval_required"
         : state.consecutiveFailures >= PLUGIN_MAX_CONSECUTIVE_FAILURES
           ? "circuit_open"
           : "skipped",
-      state,
+      state: hinted,
     };
   }
+
+  if (isCancelled()) return { action: "skipped", state };
 
   const installed =
     options.installedPlugin !== undefined
       ? options.installedPlugin
       : await (options.discoverPlugin ?? discoverInstalledPlugin)(orca, env);
-  if (!installed || !isValidPluginKey(installed.pluginKey)) {
+  if (isCancelled()) return { action: "skipped", state };
+  if (
+    !installed ||
+    !isValidPluginKey(installed.pluginKey) ||
+    installed.pluginKey.toLowerCase() !== PLUGIN_KEY_DEFAULT
+  ) {
     return { action: "skipped", state };
   }
 
@@ -961,10 +1378,11 @@ export async function runPluginAutoSync(
     return { action: "skipped", state };
   }
 
-  // If user manually upgraded past a previously pending approval target, clear the banner & failures.
+  // Clear pending approval banner if user manually updated past the pending target.
   if (state.approvalRequired && state.targetVersion) {
     const pendingParsed = parseStableSemver(state.targetVersion);
     if (pendingParsed && compareSemver(currentParsed, pendingParsed) >= 0) {
+      if (isCancelled()) return { action: "skipped", state };
       state = makeDefaultPluginSyncState({
         status: "up_to_date",
         pluginKey: installed.pluginKey,
@@ -972,28 +1390,48 @@ export async function runPluginAutoSync(
         lastCheckedAt: nowMs,
         lastUpdatedAt: nowMs,
       });
-      await writePluginSyncStateAtomic(riglockHome, state);
+      await writePluginSyncStateAtomic(safePaths.riglockHome, state);
     }
   }
 
   const upstreamRaw = options.upstreamVersionCheck
     ? await options.upstreamVersionCheck(installed.version, env)
     : await defaultUpstreamVersionCheck(installed.version, env, options.fetcher);
+  if (isCancelled()) return { action: "skipped", state };
   const upstreamParsed = upstreamRaw ? parseStableSemver(upstreamRaw) : null;
 
   if (!upstreamParsed) {
-    // Upstream check unavailable (e.g., not published yet or offline): do not increment failure counter or spawn.
+    // Persist bounded preflight cooldown without incrementing update failure counter.
     if (!manualRetry) {
+      const cooledState: PluginSyncState = {
+        ...state,
+        pluginKey: installed.pluginKey,
+        currentVersion: installed.version,
+        lastCheckedAt: nowMs,
+        backoffUntil: nowMs + PLUGIN_PREFLIGHT_COOLDOWN_MS,
+        lastError:
+          state.approvalRequired || state.consecutiveFailures >= PLUGIN_MAX_CONSECUTIVE_FAILURES
+            ? state.lastError
+            : "[preflight_error] Upstream release check unavailable.",
+      };
+      if (!isCancelled()) {
+        try {
+          await writePluginSyncStateAtomic(safePaths.riglockHome, cooledState);
+        } catch {
+          // non-fatal cooldown write
+        }
+      }
       return {
         action: state.approvalRequired
           ? "approval_required"
           : state.consecutiveFailures >= PLUGIN_MAX_CONSECUTIVE_FAILURES
             ? "circuit_open"
             : "skipped",
-        state,
+        state: cooledState,
       };
     }
   } else if (compareSemver(upstreamParsed, currentParsed) <= 0) {
+    if (isCancelled()) return { action: "skipped", state };
     const nextState = makeDefaultPluginSyncState({
       status: "up_to_date",
       pluginKey: installed.pluginKey,
@@ -1001,14 +1439,13 @@ export async function runPluginAutoSync(
       lastCheckedAt: nowMs,
       lastUpdatedAt: state.lastUpdatedAt,
     });
-    await writePluginSyncStateAtomic(riglockHome, nextState);
+    await writePluginSyncStateAtomic(safePaths.riglockHome, nextState);
     return { action: "up_to_date", state: nextState };
   }
 
   const targetVersion = upstreamParsed?.raw ?? null;
 
   if (!manualRetry) {
-    // Pending approval guard: never retry or spam for a version awaiting user approval.
     if (state.approvalRequired) {
       const pendingParsed = state.targetVersion ? parseStableSemver(state.targetVersion) : null;
       const strictlyNewer = Boolean(
@@ -1021,13 +1458,13 @@ export async function runPluginAutoSync(
           pluginKey: installed.pluginKey,
           currentVersion: installed.version,
           lastCheckedAt: nowMs,
+          backoffUntil: null,
         };
-        await writePluginSyncStateAtomic(riglockHome, nextState);
+        await writePluginSyncStateAtomic(safePaths.riglockHome, nextState);
         return { action: "approval_required", state: nextState };
       }
     }
 
-    // 3-consecutive-failure circuit breaker: pause until target version changes or manual retry.
     if (state.consecutiveFailures >= PLUGIN_MAX_CONSECUTIVE_FAILURES) {
       const versionChanged = Boolean(
         targetVersion &&
@@ -1041,72 +1478,134 @@ export async function runPluginAutoSync(
           pluginKey: installed.pluginKey,
           currentVersion: installed.version,
           lastCheckedAt: nowMs,
+          backoffUntil: null,
         };
-        await writePluginSyncStateAtomic(riglockHome, nextState);
+        await writePluginSyncStateAtomic(safePaths.riglockHome, nextState);
         return { action: "circuit_open", state: nextState };
       }
     }
   }
 
-  // Write detached trampoline script outside plugin folder & Git working trees.
-  const runnerPath = await writeTrampolineScript(riglockHome);
-  const statePath = getPluginSyncStatePath(riglockHome);
-  const lockPath = getPluginUpdaterLockPath(riglockHome);
-  const delayMs = options.trampolineDelayMs ?? PLUGIN_TRAMPOLINE_DELAY_MS;
+  if (isCancelled()) return { action: "skipped", state };
 
-  const scheduledState: PluginSyncState = {
-    ...state,
-    status: "scheduled",
-    pluginKey: installed.pluginKey,
-    currentVersion: installed.version,
-    targetVersion,
-    lastCheckedAt: nowMs,
-    lastAttemptAt: nowMs,
-    backoffUntil: manualRetry ? null : state.backoffUntil,
-    ...(manualRetry && state.consecutiveFailures >= PLUGIN_MAX_CONSECUTIVE_FAILURES
-      ? { consecutiveFailures: 0, lastFailedTargetVersion: null }
-      : {}),
-  };
-  await writePluginSyncStateAtomic(riglockHome, scheduledState);
-
-  const spawnArgs = [
-    runnerPath,
-    statePath,
-    lockPath,
-    orca.command,
-    JSON.stringify(orca.prefixArgs),
-    installed.pluginKey,
-    targetVersion ?? "",
-    String(delayMs),
-  ];
-
-  const spawnOpts: TrampolineSpawnOptions = {
-    detached: true,
-    stdio: "ignore",
-    cwd: homedir(),
-    env: buildTrampolineEnv(env),
-    windowsHide: true,
-    shell: false,
-  };
-
-  const spawner: TrampolineSpawner =
-    options.spawner ??
-    ((cmd, args, opts) =>
-      spawn(cmd, [...args], {
-        detached: opts.detached,
-        stdio: opts.stdio,
-        cwd: opts.cwd,
-        env: opts.env,
-        windowsHide: opts.windowsHide,
-        shell: opts.shell,
-      }));
-
-  let child: { unref(): void };
+  // Re-verify safe paths and acquire exclusive lock BEFORE writing runner, scheduled state, or spawning.
   try {
-    child = spawner(process.execPath, spawnArgs, spawnOpts);
+    safePaths = assertSafePluginSyncPaths(riglockHome);
+  } catch {
+    return { action: "skipped", state };
+  }
+  const lock = acquirePluginLock(safePaths.riglockHome);
+  if (!lock) {
+    return { action: "skipped", state };
+  }
+
+  let handoffToRunner = false;
+  try {
+    if (isCancelled()) {
+      return { action: "skipped", state };
+    }
+
+    // Re-read state inside the lock so concurrent updates never clobber or duplicate work.
+    const lockedState = readPluginSyncState(safePaths.riglockHome);
+    if (!manualRetry) {
+      if (lockedState.approvalRequired) {
+        const pendingParsed = lockedState.targetVersion
+          ? parseStableSemver(lockedState.targetVersion)
+          : null;
+        if (!upstreamParsed || !pendingParsed || compareSemver(upstreamParsed, pendingParsed) <= 0) {
+          return { action: "approval_required", state: lockedState };
+        }
+      }
+      if (
+        lockedState.consecutiveFailures >= PLUGIN_MAX_CONSECUTIVE_FAILURES &&
+        targetVersion &&
+        lockedState.lastFailedTargetVersion === targetVersion
+      ) {
+        return { action: "circuit_open", state: lockedState };
+      }
+    }
+
+    const runnerPath = await writeTrampolineScript(safePaths.riglockHome);
+    if (isCancelled()) {
+      return { action: "skipped", state: lockedState };
+    }
+    safePaths = assertSafePluginSyncPaths(riglockHome);
+
+    const delayMs = options.trampolineDelayMs ?? PLUGIN_TRAMPOLINE_DELAY_MS;
+    const scheduledState: PluginSyncState = {
+      ...lockedState,
+      status: "scheduled",
+      pluginKey: installed.pluginKey,
+      currentVersion: installed.version,
+      targetVersion,
+      lastCheckedAt: nowMs,
+      lastAttemptAt: nowMs,
+      backoffUntil: manualRetry ? null : lockedState.backoffUntil,
+      manualHint: null,
+      ...(manualRetry && lockedState.consecutiveFailures >= PLUGIN_MAX_CONSECUTIVE_FAILURES
+        ? { consecutiveFailures: 0, lastFailedTargetVersion: null }
+        : {}),
+    };
+    await writePluginSyncStateAtomic(safePaths.riglockHome, scheduledState);
+
+    if (isCancelled()) {
+      return { action: "skipped", state: lockedState };
+    }
+    safePaths = assertSafePluginSyncPaths(riglockHome);
+
+    const spawnArgs = [
+      runnerPath,
+      safePaths.statePath,
+      safePaths.lockPath,
+      orca.command,
+      JSON.stringify(orca.prefixArgs),
+      installed.pluginKey,
+      targetVersion ?? "",
+      String(delayMs),
+      lock.token,
+      manualRetry ? "1" : "0",
+    ];
+
+    const spawnOpts: TrampolineSpawnOptions = {
+      detached: true,
+      stdio: "ignore",
+      cwd: homedir(),
+      env: buildTrampolineEnv(env),
+      windowsHide: true,
+      shell: false,
+    };
+
+    const spawner: TrampolineSpawner =
+      options.spawner ??
+      ((cmd, args, opts) => {
+        const proc = spawn(cmd, [...args], {
+          detached: opts.detached,
+          stdio: opts.stdio,
+          cwd: opts.cwd,
+          env: opts.env,
+          windowsHide: opts.windowsHide,
+          shell: opts.shell,
+        });
+        proc.on("error", () => {
+          // Prevent unhandled async spawn errors from crashing the worker.
+        });
+        return proc;
+      });
+
+    const child = spawner(process.execPath, spawnArgs, spawnOpts);
+    child.on?.("error", () => {
+      // Prevent unhandled async spawn errors on injected spawners too.
+    });
     child.unref();
+    handoffToRunner = true;
+
+    return {
+      action: "scheduled",
+      state: scheduledState,
+      runnerPath,
+    };
   } catch (err) {
-    const detail = sanitizeSecretError(err instanceof Error ? err.message : String(err));
+    const detail = `[spawn_error] ${sanitizeSecretError(err instanceof Error ? err.message : String(err))}`;
     const failedState: PluginSyncState = {
       ...state,
       status: "error",
@@ -1119,13 +1618,17 @@ export async function runPluginAutoSync(
       lastFailedTargetVersion: targetVersion,
       lastError: detail,
     };
-    await writePluginSyncStateAtomic(riglockHome, failedState);
+    if (!isCancelled()) {
+      try {
+        await writePluginSyncStateAtomic(safePaths.riglockHome, failedState);
+      } catch {
+        // non-fatal
+      }
+    }
     return { action: "skipped", state: failedState };
+  } finally {
+    if (!handoffToRunner) {
+      releasePluginLock(lock.lockPath, lock.token);
+    }
   }
-
-  return {
-    action: "scheduled",
-    state: scheduledState,
-    runnerPath,
-  };
 }

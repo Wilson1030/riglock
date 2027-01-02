@@ -444,6 +444,12 @@ export default function Panel() {
         </Callout>
       ) : null}
 
+      {!pluginSync?.approvalRequired && pluginSync?.manualHint ? (
+        <Text muted size="xs">
+          {pluginSync.manualHint}
+        </Text>
+      ) : null}
+
       {actionError ? (
         <Callout tone="warning" title="Action blocked" icon="warning">
           <Text size="xs">{actionError}</Text>

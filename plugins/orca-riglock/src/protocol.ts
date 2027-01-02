@@ -117,6 +117,7 @@ export interface PluginSyncState {
   readonly lastAttemptAt: number | null;
   readonly backoffUntil: number | null;
   readonly lastError: string | null;
+  readonly manualHint?: string | null;
 }
 
 export interface WorkerViewState {
