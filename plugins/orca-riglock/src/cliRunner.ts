@@ -1,8 +1,18 @@
 import { spawn } from "node:child_process";
-import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, realpathSync, statSync } from "node:fs";
 import { lstat, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
+import {
+  buildRigLockCliArgs,
+  getManagedAppDir,
+  getTrustedExecutableHome,
+  isValidRigLockAppDir,
+  probePython,
+  probePythonSync,
+  resolveJsFromShim,
+  type PythonInvocation,
+} from "./bootstrap.js";
 import {
   MAX_REPORT_BRIDGE_BYTES,
   isRecord,
@@ -24,7 +34,7 @@ const SAFE_ENV_KEYS = new Set([
   "PYTHONUTF8", "PYTHONIOENCODING", "PYTHONDONTWRITEBYTECODE", "VIRTUAL_ENV",
   "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
   "COMMONPROGRAMFILES", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
-  "USER", "USERNAME", "LOGNAME", "SHELL", "PWD", "RIGLOCK_HOME",
+  "USER", "USERNAME", "LOGNAME", "SHELL", "PWD", "RIGLOCK_HOME", "RIGLOCK_APP_DIR",
   "RIGLOCK_TASK_STATE_ROOT", "PED_TASK_STATE_ROOT", "RIGLOCK_NO_UPDATE_CHECK",
   "RIGLOCK_NO_UPDATE", "RIGLOCK_NO_AUTO_UPDATE", "RIGLOCK_DISABLE_AUTO_UPDATE",
   "RIGLOCK_HMAC_KEY_FILE", "PED_HMAC_KEY_FILE",
@@ -88,6 +98,7 @@ function isDir(p: string): boolean {
 }
 
 function trustedCwdForCli(resolved: ResolvedCli): string {
+  if (resolved.appRoot && isDir(resolved.appRoot)) return resolved.appRoot;
   const firstPrefix = resolved.prefixArgs[0];
   if (firstPrefix && isAbsolute(firstPrefix)) {
     const dir = dirname(firstPrefix);
@@ -227,11 +238,6 @@ export const defaultExecutor: CommandExecutor = (command, args, options) =>
     });
   });
 
-const WINDOWS_SHIM_JS = [
-  join("node_modules", "@wilson1030", "riglock", "bin", "riglock.js"),
-  join("..", "@wilson1030", "riglock", "bin", "riglock.js"),
-];
-
 function isFile(p: string): boolean {
   try { return statSync(p).isFile(); } catch { return false; }
 }
@@ -242,33 +248,65 @@ function isExec(p: string): boolean {
   try { accessSync(p, constants.X_OK); return true; } catch { return false; }
 }
 
-function resolveJsFromShim(shimPath: string): string | null {
-  const dir = dirname(shimPath);
-  let content = "";
-  try {
-    content = readFileSync(shimPath, "utf8");
-  } catch {
-    return null;
-  }
-  const m = /"(?:%dp0%|%~dp0)[\\/]([^"]+?riglock\.js)"/i.exec(content);
-  if (m?.[1]) {
-    const c = resolve(dir, m[1]);
-    if (isFile(c)) return c;
-  }
-  if (/riglock\.js/i.test(content)) {
-    for (const rel of WINDOWS_SHIM_JS) {
-      const c = resolve(dir, rel);
-      if (isFile(c)) return c;
-    }
-  }
-  return null;
-}
-
 export interface ResolvedCli {
   readonly command: string | null;
   readonly prefixArgs: readonly string[];
   readonly error: string | null;
   readonly missing: boolean;
+  readonly source?: "env" | "managed" | "path" | "explicit";
+  readonly appRoot?: string;
+}
+
+function findExecutableOnPath(
+  name: string,
+  dirs: readonly string[],
+  platform: NodeJS.Platform,
+): string | null {
+  if (isAbsolute(name) && isFile(name)) return name;
+  for (const dir of dirs) {
+    if (platform === "win32") {
+      const exe = join(dir, `${name}.exe`);
+      if (isFile(exe)) return exe;
+      const bare = join(dir, name);
+      if (isFile(bare)) return bare;
+    } else {
+      const candidate = join(dir, name);
+      if (isExec(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+function resolvePythonCommandOnPath(
+  python: PythonInvocation | null,
+  dirs: readonly string[],
+  platform: NodeJS.Platform,
+): { command: string; prefixArgs: readonly string[] } | null {
+  if (python) {
+    const resolvedBin = findExecutableOnPath(python.command, dirs, platform);
+    if (resolvedBin) {
+      return { command: resolvedBin, prefixArgs: python.prefixArgs };
+    }
+    return null;
+  }
+  const fallbackNames: readonly PythonInvocation[] =
+    platform === "win32"
+      ? [
+          { command: "python3", prefixArgs: [] },
+          { command: "python", prefixArgs: [] },
+          { command: "py", prefixArgs: ["-3"] },
+        ]
+      : [
+          { command: "python3", prefixArgs: [] },
+          { command: "python", prefixArgs: [] },
+        ];
+  for (const candidate of fallbackNames) {
+    const resolvedBin = findExecutableOnPath(candidate.command, dirs, platform);
+    if (resolvedBin) {
+      return { command: resolvedBin, prefixArgs: candidate.prefixArgs };
+    }
+  }
+  return null;
 }
 
 export function resolveCliInvocation(
@@ -276,6 +314,7 @@ export function resolveCliInvocation(
   prefixArgs: readonly string[] = [],
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
+  pythonOverride?: PythonInvocation | null,
 ): ResolvedCli {
   const trimmed = command.trim();
   if (!trimmed) return { command: null, prefixArgs: [], error: "CLI command is empty.", missing: true };
@@ -292,32 +331,82 @@ export function resolveCliInvocation(
       const shim = isAbsolute(trimmed) ? trimmed : resolve(trimmed);
       const js = existsSync(shim) ? resolveJsFromShim(shim) : null;
       return js
-        ? { command: process.execPath, prefixArgs: [js, ...prefixArgs], error: null, missing: false }
+        ? { command: process.execPath, prefixArgs: [js, ...prefixArgs], error: null, missing: false, source: "explicit" }
         : { command: null, prefixArgs: [], error: `Cannot safely launch shim '${trimmed}'.`, missing: true };
     }
-    if (trimmed === "riglock" && prefixArgs.length === 0) {
-      for (const dir of dirs) {
-        const exe = join(dir, "riglock.exe");
-        if (isFile(exe)) return { command: exe, prefixArgs: [], error: null, missing: false };
-        const cmd = join(dir, "riglock.cmd");
-        if (isFile(cmd)) {
-          const js = resolveJsFromShim(cmd);
-          if (js) return { command: process.execPath, prefixArgs: [js], error: null, missing: false };
-        }
-      }
-      return { command: null, prefixArgs: [], error: "RigLock CLI not found on PATH.", missing: true };
-    }
-    return { command: trimmed, prefixArgs, error: null, missing: false };
   }
 
   if (trimmed === "riglock" && prefixArgs.length === 0) {
+    // Priority 1: RIGLOCK_APP_DIR env override (strictly absolute trusted paths only)
+    const envAppDir = (env.RIGLOCK_APP_DIR ?? "").trim();
+    const resolveForAppDir = (appDir: string, source: "env" | "managed"): ResolvedCli => {
+      const absRoot = resolve(appDir);
+      // CR #7: Distinguish explicit failed probe (pythonOverride === null) from unprobed sync call (undefined).
+      if (pythonOverride === null) {
+        return {
+          command: null,
+          prefixArgs: [],
+          error: "Python 3.10+ not found to run RigLock.",
+          missing: true,
+          source,
+        };
+      }
+      const effectivePython = pythonOverride !== undefined ? pythonOverride : probePythonSync(env, platform);
+      const py = resolvePythonCommandOnPath(effectivePython, dirs, platform);
+      if (!py) {
+        return {
+          command: null,
+          prefixArgs: [],
+          error: "Python 3.10+ not found to run RigLock.",
+          missing: true,
+          source,
+        };
+      }
+      return {
+        command: py.command,
+        prefixArgs: buildRigLockCliArgs(absRoot, py.prefixArgs),
+        error: null,
+        missing: false,
+        source,
+        appRoot: absRoot,
+      };
+    };
+
+    if (envAppDir && isAbsolute(envAppDir) && isValidRigLockAppDir(envAppDir)) {
+      return resolveForAppDir(envAppDir, "env");
+    }
+
+    // Priority 2: Managed ~/.riglock/app (never resolve relative RIGLOCK_HOME against workspace repo!)
+    const trustedHome = getTrustedExecutableHome(env);
+    if (trustedHome) {
+      const managedDir = getManagedAppDir(trustedHome);
+      if (isValidRigLockAppDir(managedDir)) {
+        return resolveForAppDir(managedDir, "managed");
+      }
+    }
+
+    // Priority 3: Existing riglock on PATH (never overwrite external install)
+    if (platform === "win32") {
+      for (const dir of dirs) {
+        const exe = join(dir, "riglock.exe");
+        if (isFile(exe)) return { command: exe, prefixArgs: [], error: null, missing: false, source: "path" };
+        const cmd = join(dir, "riglock.cmd");
+        if (isFile(cmd)) {
+          const js = resolveJsFromShim(cmd);
+          if (js) return { command: process.execPath, prefixArgs: [js], error: null, missing: false, source: "path" };
+        }
+      }
+      return { command: null, prefixArgs: [], error: "RigLock CLI not found.", missing: true };
+    }
+
     for (const dir of dirs) {
       const c = join(dir, "riglock");
-      if (isExec(c)) return { command: c, prefixArgs: [], error: null, missing: false };
+      if (isExec(c)) return { command: c, prefixArgs: [], error: null, missing: false, source: "path" };
     }
-    return { command: null, prefixArgs: [], error: "RigLock CLI not found on PATH.", missing: true };
+    return { command: null, prefixArgs: [], error: "RigLock CLI not found.", missing: true };
   }
-  return { command: trimmed, prefixArgs, error: null, missing: false };
+
+  return { command: trimmed, prefixArgs, error: null, missing: false, source: "explicit" };
 }
 
 export interface RunnerOptions {
@@ -330,7 +419,6 @@ export interface RunnerOptions {
 }
 
 const RELATIVE_PATH_ENV_KEYS = new Set([
-  "RIGLOCK_HOME",
   "RIGLOCK_WORKTREE_ROOT",
   "RIGLOCK_TASK_STATE_ROOT",
   "PED_TASK_STATE_ROOT",
@@ -357,13 +445,34 @@ function resolveEnvPathsAgainstRepo(env: NodeJS.ProcessEnv, baseDir: string): No
   return out;
 }
 
+async function resolveCliForRun(
+  options: RunnerOptions,
+  env: NodeJS.ProcessEnv,
+): Promise<ResolvedCli> {
+  const cmd = options.cliCommand ?? "riglock";
+  const prefix = options.cliPrefixArgs ?? [];
+  let pyOverride: PythonInvocation | null | undefined;
+  if (cmd.trim() === "riglock" && prefix.length === 0) {
+    const envAppDir = (env.RIGLOCK_APP_DIR ?? "").trim();
+    const trustedHome = getTrustedExecutableHome(env);
+    const managedDir = trustedHome ? getManagedAppDir(trustedHome) : null;
+    if (
+      (envAppDir && isAbsolute(envAppDir) && isValidRigLockAppDir(envAppDir)) ||
+      (managedDir && isValidRigLockAppDir(managedDir))
+    ) {
+      pyOverride = await probePython(env, process.platform, true);
+    }
+  }
+  return resolveCliInvocation(cmd, prefix, env, process.platform, pyOverride);
+}
+
 export async function runSnapshotCli(
   repoRoot: string,
   options: RunnerOptions & { readonly details?: boolean } = {},
 ): Promise<{ snapshot: RigLockSnapshot; error: string | null; cliMissing: boolean }> {
   const canonicalRoot = canonicalizeExpectedRoot(repoRoot);
   const env = resolveEnvPathsAgainstRepo(options.env ?? buildScrubbedEnv(), canonicalRoot);
-  const resolved = resolveCliInvocation(options.cliCommand ?? "riglock", options.cliPrefixArgs ?? [], env);
+  const resolved = await resolveCliForRun(options, env);
   if (!resolved.command) {
     const err = resolved.error ?? "RigLock CLI unavailable.";
     return { snapshot: makeUnavailableSnapshot(canonicalRoot, err), error: err, cliMissing: resolved.missing };
@@ -400,7 +509,7 @@ export async function runStatsHtmlReportCli(
 ): Promise<ReportResult> {
   const canonicalRoot = canonicalizeExpectedRoot(repoRoot);
   const env = resolveEnvPathsAgainstRepo(options.env ?? buildScrubbedEnv(), canonicalRoot);
-  const resolved = resolveCliInvocation(options.cliCommand ?? "riglock", options.cliPrefixArgs ?? [], env);
+  const resolved = await resolveCliForRun(options, env);
   if (!resolved.command) {
     return { status: "unavailable", error: resolved.error ?? "RigLock CLI unavailable." };
   }

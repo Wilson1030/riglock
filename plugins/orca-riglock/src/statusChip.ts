@@ -1,6 +1,6 @@
-import type { RigLockSnapshot } from "./protocol.js";
+import type { BootstrapState, RigLockSnapshot } from "./protocol.js";
 
-export type ChipTone = "neutral" | "success" | "warning" | "danger";
+export type ChipTone = "neutral" | "accent" | "success" | "warning" | "danger";
 export type ChipIcon = "gauge" | "check" | "warning" | "error";
 
 export interface StatusChipUpdate {
@@ -13,6 +13,7 @@ export interface StatusChipUpdate {
 export interface StatusChipOptions {
   readonly fromCache?: boolean;
   readonly cliMissing?: boolean;
+  readonly bootstrap?: BootstrapState | null;
 }
 
 export function renderStatusChip(
@@ -21,6 +22,32 @@ export function renderStatusChip(
   options?: StatusChipOptions,
 ): StatusChipUpdate {
   const baseTooltip = "RigLock last staged check. Click to refresh.";
+  const boot = options?.bootstrap;
+  if (boot?.phase === "installing") {
+    const label = boot.version ? `RigLock: Installing v${boot.version}...` : "RigLock: Installing...";
+    return {
+      text: truncate64(label),
+      icon: "gauge",
+      tone: "accent",
+      tooltip: "Downloading and verifying RigLock core in ~/.riglock/app.",
+    };
+  }
+  if (boot?.phase === "python_missing") {
+    return {
+      text: "RigLock: Needs Python 3.10+",
+      icon: "warning",
+      tone: "warning",
+      tooltip: "Python 3.10 or newer is required to run RigLock.",
+    };
+  }
+  if (boot?.phase === "error" && !hasRun) {
+    return {
+      text: "RigLock: Bootstrap Failed",
+      icon: "warning",
+      tone: "warning",
+      tooltip: boot.errorDetail ?? "RigLock auto-install failed. Open panel to retry.",
+    };
+  }
   if (options?.cliMissing) {
     return {
       text: "RigLock: UNAVAILABLE",

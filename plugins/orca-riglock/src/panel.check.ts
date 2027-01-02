@@ -84,6 +84,82 @@ const CLI_MISSING = {
   error: "RigLock CLI not found on PATH.",
 };
 
+const BOOTSTRAP_INSTALLING = {
+  ...BASE_IDLE,
+  generation: 4,
+  hasRun: false,
+  snapshot: null,
+  statusLabel: "RigLock: Installing v0.6.1...",
+  bootstrap: {
+    phase: "installing",
+    version: "0.6.1",
+    message: "Installing v0.6.1...",
+    errorCode: null,
+    errorDetail: null,
+    pythonCommandHint: null,
+    installSource: "none",
+    upgradeOffer: null,
+  },
+};
+
+const PYTHON_MISSING = {
+  ...BASE_IDLE,
+  generation: 5,
+  hasRun: false,
+  cliMissing: true,
+  recheckEligible: false,
+  snapshot: null,
+  statusLabel: "RigLock: Needs Python 3.10+",
+  bootstrap: {
+    phase: "python_missing",
+    version: null,
+    message: "Python 3.10+ is required to run RigLock.",
+    errorCode: null,
+    errorDetail: null,
+    pythonCommandHint: "winget install Python.Python.3.12",
+    installSource: "none",
+    upgradeOffer: null,
+  },
+};
+
+const BOOTSTRAP_ERROR = {
+  ...BASE_IDLE,
+  generation: 6,
+  hasRun: false,
+  cliMissing: true,
+  recheckEligible: false,
+  snapshot: null,
+  statusLabel: "RigLock: Bootstrap Failed",
+  bootstrap: {
+    phase: "error",
+    version: "0.6.1",
+    message: "Bootstrap failed (checksum_mismatch).",
+    errorCode: "checksum_mismatch",
+    errorDetail: "SHA-256 verification failed for riglock-v0.6.1.zip.",
+    pythonCommandHint: null,
+    installSource: "none",
+    upgradeOffer: null,
+  },
+};
+
+const UPGRADE_OFFER = {
+  ...BASE_IDLE,
+  generation: 7,
+  bootstrap: {
+    phase: "ready",
+    version: "0.6.0",
+    message: "Ready",
+    errorCode: null,
+    errorDetail: null,
+    pythonCommandHint: null,
+    installSource: "managed",
+    upgradeOffer: {
+      currentVersion: "0.6.0",
+      targetVersion: "0.7.0",
+    },
+  },
+};
+
 export default defineCheck({
   idle: {
     requests: {
@@ -102,6 +178,33 @@ export default defineCheck({
     requests: {
       "riglock.getState": CLI_MISSING,
       "riglock.refresh": CLI_MISSING,
+    },
+  },
+  bootstrapInstalling: {
+    requests: {
+      "riglock.getState": BOOTSTRAP_INSTALLING,
+    },
+  },
+  pythonMissing: {
+    requests: {
+      "riglock.getState": PYTHON_MISSING,
+      "riglock.retryBootstrap": PYTHON_MISSING.bootstrap,
+    },
+  },
+  bootstrapError: {
+    requests: {
+      "riglock.getState": BOOTSTRAP_ERROR,
+      "riglock.retryBootstrap": BOOTSTRAP_ERROR.bootstrap,
+    },
+  },
+  coreUpgradeOffer: {
+    requests: {
+      "riglock.getState": UPGRADE_OFFER,
+      "riglock.upgradeCore": {
+        ...UPGRADE_OFFER.bootstrap,
+        version: "0.7.0",
+        upgradeOffer: null,
+      },
     },
   },
 });

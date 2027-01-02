@@ -34,8 +34,9 @@ DOWNLOAD_TIMEOUT_SECONDS = 30.0
 PARENT_WAIT_TIMEOUT_SECONDS = 600.0
 NPM_PACKAGE = "@wilson1030/riglock"
 NPM_LATEST_URL = "https://registry.npmjs.org/@wilson1030/riglock/latest"
-GITHUB_LATEST_URL = "https://api.github.com/repos/Wilson1030/RigLock/releases/latest"
-GITHUB_RELEASE_BASE = "https://github.com/Wilson1030/RigLock/releases/download"
+GITHUB_RELEASES_URL = "https://api.github.com/repos/Wilson1030/riglock/releases?per_page=20"
+GITHUB_LATEST_URL = "https://api.github.com/repos/Wilson1030/riglock/releases/latest"
+GITHUB_RELEASE_BASE = "https://github.com/Wilson1030/riglock/releases/download"
 MANAGED_MARKER = ".riglock-managed-install"
 MANAGED_MARKER_VALUE = "riglock-installer-v1"
 _NUM_ID = r"(?:0|[1-9][0-9]*)"
@@ -131,8 +132,27 @@ def _classify_tier(current: str, latest: str) -> str:
     return "minor" if (lat[0] == cur[0] and lat[1] == cur[1] and lat[2] > cur[2]) else "major"
 
 
+_TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
+
+
+def _env_truthy(key: str) -> bool:
+    return os.environ.get(key, "").strip().lower() in _TRUTHY_ENV
+
+
+def _is_ci_env() -> bool:
+    return (
+        _env_truthy("CI")
+        or _env_truthy("GITHUB_ACTIONS")
+        or bool(os.environ.get("PYTEST_CURRENT_TEST", "").strip())
+    )
+
+
 def _no_auto_update_env() -> bool:
-    return os.environ.get("RIGLOCK_NO_AUTO_UPDATE", "").strip().lower() in {"1", "true", "yes", "on"}
+    return (
+        _env_truthy("RIGLOCK_NO_AUTO_UPDATE")
+        or _env_truthy("RIGLOCK_NO_UPDATE_CHECK")
+        or _is_ci_env()
+    )
 
 
 def is_process_alive(pid: int) -> bool:
@@ -208,7 +228,7 @@ def acquire_lock(lock_path: Path) -> Iterator[bool]:
     acquired = False
     try:
         fh.seek(0)
-        if fh.tell() == 0:
+        if os.fstat(fh.fileno()).st_size == 0:
             fh.write(b"0")
             fh.flush()
         fh.seek(0)
@@ -227,24 +247,89 @@ def _http_get_bytes(url: str, timeout: float = CHECK_TIMEOUT_SECONDS, user_agent
         return bytes(resp.read())
 
 
-def _fetch_latest_version(current_version: str) -> tuple[str | None, str, str]:
-    """Return (latest_version, source, headline)."""
+def _select_release_versions(releases: Any, current_version: str) -> dict[str, Any]:
+    cur_key = _parse_semver_key(current_version)
+    latest_stable: str | None = None
+    latest_stable_key: tuple[int, int, int, int, tuple[tuple[int, int, str], ...]] | None = None
+    latest_stable_headline = ""
+    latest_patch: str | None = None
+    latest_patch_key: tuple[int, int, int, int, tuple[tuple[int, int, str], ...]] | None = None
+    latest_patch_headline = ""
+
+    if isinstance(releases, list):
+        for rel in releases:
+            if not isinstance(rel, dict):
+                continue
+            if rel.get("draft") or rel.get("prerelease"):
+                continue
+            ver = str(rel.get("tag_name") or "").strip().lstrip("vV")
+            if not _is_stable_semver(ver):
+                continue
+            key = _parse_semver_key(ver)
+            if key is None:
+                continue
+            headline = str(rel.get("name") or "").strip()
+            if latest_stable_key is None or key > latest_stable_key:
+                latest_stable_key = key
+                latest_stable = ver
+                latest_stable_headline = headline
+            if (
+                cur_key is not None
+                and key[0] == cur_key[0]
+                and key[1] == cur_key[1]
+                and key[2] > cur_key[2]
+                and (latest_patch_key is None or key > latest_patch_key)
+            ):
+                latest_patch_key = key
+                latest_patch = ver
+                latest_patch_headline = headline
+
+    return {
+        "latest_stable": latest_stable,
+        "latest_stable_headline": latest_stable_headline,
+        "latest_patch": latest_patch,
+        "latest_patch_headline": latest_patch_headline,
+    }
+
+
+def _fetch_release_versions(current_version: str) -> dict[str, Any]:
+    """Return dict with source, latest_stable, latest_stable_headline, latest_patch, latest_patch_headline."""
     ua = f"riglock/{current_version}"
+    try:
+        raw = json.loads(_http_get_bytes(GITHUB_RELEASES_URL, timeout=CHECK_TIMEOUT_SECONDS, user_agent=ua).decode("utf-8"))
+        if isinstance(raw, list):
+            selected = _select_release_versions(raw, current_version)
+            if selected["latest_stable"] is not None or selected["latest_patch"] is not None:
+                return {"source": "github", **selected}
+    except (OSError, URLError, ValueError, json.JSONDecodeError, TimeoutError):
+        pass
     try:
         data = json.loads(_http_get_bytes(NPM_LATEST_URL, timeout=CHECK_TIMEOUT_SECONDS, user_agent=ua).decode("utf-8"))
         ver = str(data.get("version") or "").strip().lstrip("vV")
-        if _parse_semver(ver) is not None:
-            return (ver, "npm", "")
+        if _is_stable_semver(ver):
+            patch_ver = ver if _classify_tier(current_version, ver) == "minor" else None
+            return {
+                "source": "npm",
+                "latest_stable": ver,
+                "latest_stable_headline": "",
+                "latest_patch": patch_ver,
+                "latest_patch_headline": "",
+            }
     except (OSError, URLError, ValueError, json.JSONDecodeError, TimeoutError):
         pass
-    try:
-        data = json.loads(_http_get_bytes(GITHUB_LATEST_URL, timeout=CHECK_TIMEOUT_SECONDS, user_agent=ua).decode("utf-8"))
-        ver = str(data.get("tag_name") or "").strip().lstrip("vV")
-        if _parse_semver(ver) is not None:
-            return (ver, "github", str(data.get("name") or "").strip())
-    except (OSError, URLError, ValueError, json.JSONDecodeError, TimeoutError):
-        pass
-    return (None, "none", "")
+    return {
+        "source": "none",
+        "latest_stable": None,
+        "latest_stable_headline": "",
+        "latest_patch": None,
+        "latest_patch_headline": "",
+    }
+
+
+def _fetch_latest_version(current_version: str) -> tuple[str | None, str, str]:
+    """Return (latest_version, source, headline)."""
+    info = _fetch_release_versions(current_version)
+    return (info["latest_stable"], str(info["source"]), str(info["latest_stable_headline"]))
 
 
 def _parse_sha256sums(sums_text: str, archive_name: str) -> str | None:
@@ -478,23 +563,54 @@ def _handle_auto_mode(args: argparse.Namespace, home: Path, install_dir: Path, s
         return None
     if not state.get("update_check", True) or args.method in ("git-clone", "ephemeral", "unknown"):
         return None
-    latest, source, headline = _fetch_latest_version(args.current_version)
-    if not latest:
+    fetched = _fetch_release_versions(args.current_version)
+    latest = fetched["latest_stable"]
+    latest_patch = fetched["latest_patch"]
+    source = str(fetched["source"])
+    headline = str(fetched["latest_stable_headline"])
+    patch_headline = str(fetched["latest_patch_headline"])
+    if not latest and not latest_patch:
         return None
+    effective_latest = latest if isinstance(latest, str) else str(latest_patch)
     now_ts = time.time()
     state_fresh = _read_json(state_path)
-    state_fresh.update({"last_checked_at": now_ts, "latest_version": latest, "source": source})
+    state_fresh.update({
+        "last_checked_at": now_ts,
+        "latest_version": effective_latest,
+        "latest_patch_version": latest_patch,
+        "source": source,
+    })
     _write_json_atomic(state_path, state_fresh)
 
-    tier = _classify_tier(args.current_version, latest)
-    if tier == "none" or _record_pin_check(journal, state_fresh.get("pinned_version"), latest):
-        return None
-    if tier == "major" or not _is_stable_semver(latest) or not bool(state_fresh.get("auto_update", False)):
-        journal["major_offer"] = {"version": latest, "current": args.current_version, "headline": headline, "offered_at": now_ts}
+    tier = _classify_tier(args.current_version, effective_latest)
+    auto_enabled = bool(state_fresh.get("auto_update", False))
+    pinned = state_fresh.get("pinned_version")
+    major_pinned = _record_pin_check(journal, pinned, effective_latest)
+
+    # If a newer major/cross-minor exists AND a same-line stable patch exists, evaluate pins independently
+    # so pinning blocks offers/updates cleanly while pin=0.6.2 still allows patch 0.6.2.
+    if tier == "major" and isinstance(latest_patch, str) and _is_stable_semver(latest_patch) and _classify_tier(args.current_version, latest_patch) == "minor":
+        patch_pinned = _record_pin_check(journal, pinned, latest_patch)
+        if auto_enabled and not patch_pinned:
+            if not major_pinned:
+                journal["major_offer"] = {"version": effective_latest, "current": args.current_version, "headline": headline, "offered_at": now_ts}
+            res = _install_npm_exact(latest_patch) if args.method == "npm-global" else _install_archive_exact(latest_patch, install_dir, home)
+            return _record_minor_result(journal, res, args, latest_patch, patch_headline, now_ts)
+        if major_pinned:
+            journal["last_result"] = "pinned"
+            return None
+        journal["major_offer"] = {"version": effective_latest, "current": args.current_version, "headline": headline, "offered_at": now_ts}
         journal["last_result"] = "offered"
-        return {"kind": "major_available", "current_version": args.current_version, "latest_version": latest, "headline": headline} if tier == "major" else None
-    res = _install_npm_exact(latest) if args.method == "npm-global" else _install_archive_exact(latest, install_dir, home)
-    return _record_minor_result(journal, res, args, latest, headline, now_ts)
+        return {"kind": "major_available", "current_version": args.current_version, "latest_version": effective_latest, "headline": headline}
+
+    if tier == "none" or major_pinned:
+        return None
+    if tier == "major" or not _is_stable_semver(effective_latest) or not auto_enabled:
+        journal["major_offer"] = {"version": effective_latest, "current": args.current_version, "headline": headline, "offered_at": now_ts}
+        journal["last_result"] = "offered"
+        return {"kind": "major_available", "current_version": args.current_version, "latest_version": effective_latest, "headline": headline} if tier == "major" else None
+    res = _install_npm_exact(effective_latest) if args.method == "npm-global" else _install_archive_exact(effective_latest, install_dir, home)
+    return _record_minor_result(journal, res, args, effective_latest, headline, now_ts)
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:

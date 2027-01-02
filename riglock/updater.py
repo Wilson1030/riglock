@@ -30,8 +30,9 @@ CHECK_TIMEOUT_SECONDS = 1.5
 DOWNLOAD_TIMEOUT_SECONDS = 30.0
 NPM_PACKAGE = "@wilson1030/riglock"
 NPM_LATEST_URL = "https://registry.npmjs.org/@wilson1030/riglock/latest"
-GITHUB_LATEST_URL = "https://api.github.com/repos/Wilson1030/RigLock/releases/latest"
-GITHUB_RELEASE_BASE = "https://github.com/Wilson1030/RigLock/releases/download"
+GITHUB_RELEASES_URL = "https://api.github.com/repos/Wilson1030/riglock/releases?per_page=20"
+GITHUB_LATEST_URL = "https://api.github.com/repos/Wilson1030/riglock/releases/latest"
+GITHUB_RELEASE_BASE = "https://github.com/Wilson1030/riglock/releases/download"
 MANAGED_MARKER = ".riglock-managed-install"
 MANAGED_MARKER_VALUE = "riglock-installer-v1"
 
@@ -277,7 +278,7 @@ def load_update_state() -> dict[str, Any]:
                 state[key] = parse_config_value(key, raw[key])
             except ValueError:
                 pass
-    for opt in ("last_checked_at", "latest_version", "source"):
+    for opt in ("last_checked_at", "latest_version", "latest_patch_version", "source"):
         if opt in raw:
             state[opt] = raw[opt]
     return state
@@ -348,6 +349,20 @@ def get_last_auto_update_display() -> str | None:
         return None
 
 
+def _is_auto_update_env_blocked(
+    *,
+    offline: bool = False,
+    json_output: bool = False,
+    dry_run: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True when env/flags block background auto-update regardless of auto_update toggle."""
+    e = os.environ if env is None else env
+    if offline or json_output or dry_run or is_ci_env(e):
+        return True
+    return _env_truthy(e, "RIGLOCK_NO_AUTO_UPDATE")
+
+
 def is_auto_update_blocked(
     *,
     offline: bool = False,
@@ -356,10 +371,7 @@ def is_auto_update_blocked(
     env: Mapping[str, str] | None = None,
 ) -> bool:
     """Return True when auto-update must NOT execute."""
-    e = os.environ if env is None else env
-    if offline or json_output or dry_run or is_ci_env(e):
-        return True
-    if _env_truthy(e, "RIGLOCK_NO_AUTO_UPDATE"):
+    if _is_auto_update_env_blocked(offline=offline, json_output=json_output, dry_run=dry_run, env=env):
         return True
     return not bool(get_config()["auto_update"])
 
@@ -373,7 +385,7 @@ def acquire_updater_lock(lock_path: Path | None = None) -> Iterator[bool]:
     acquired = False
     try:
         fh.seek(0)
-        if fh.tell() == 0:
+        if os.fstat(fh.fileno()).st_size == 0:
             fh.write(b"0")
             fh.flush()
         fh.seek(0)
@@ -425,23 +437,93 @@ def _http_get_bytes(url: str, timeout: float = CHECK_TIMEOUT_SECONDS) -> bytes:
         return data
 
 
-def fetch_latest_version(*, timeout: float = CHECK_TIMEOUT_SECONDS) -> tuple[str | None, str]:
-    """Read-only latest version lookup (npm first, GitHub Release API fallback). Zero telemetry."""
+def select_release_versions(releases: Any, current_version: str = __version__) -> dict[str, Any]:
+    """Select both highest overall stable release and highest same-major.minor patch > current."""
+    cur_key = parse_semver_key(current_version)
+    latest_stable: str | None = None
+    latest_stable_key: tuple[int, int, int, int, tuple[tuple[int, int, str], ...]] | None = None
+    latest_stable_headline = ""
+    latest_patch: str | None = None
+    latest_patch_key: tuple[int, int, int, int, tuple[tuple[int, int, str], ...]] | None = None
+    latest_patch_headline = ""
+
+    if isinstance(releases, list):
+        for rel in releases:
+            if not isinstance(rel, dict):
+                continue
+            if rel.get("draft") or rel.get("prerelease"):
+                continue
+            ver = str(rel.get("tag_name") or "").strip().lstrip("vV")
+            if not is_stable_semver(ver):
+                continue
+            key = parse_semver_key(ver)
+            if key is None:
+                continue
+            headline = str(rel.get("name") or "").strip()
+            if latest_stable_key is None or key > latest_stable_key:
+                latest_stable_key = key
+                latest_stable = ver
+                latest_stable_headline = headline
+            if (
+                cur_key is not None
+                and key[0] == cur_key[0]
+                and key[1] == cur_key[1]
+                and key[2] > cur_key[2]
+                and (latest_patch_key is None or key > latest_patch_key)
+            ):
+                latest_patch_key = key
+                latest_patch = ver
+                latest_patch_headline = headline
+
+    return {
+        "latest_stable": latest_stable,
+        "latest_stable_headline": latest_stable_headline,
+        "latest_patch": latest_patch,
+        "latest_patch_headline": latest_patch_headline,
+    }
+
+
+def fetch_release_versions(
+    *,
+    current_version: str = __version__,
+    timeout: float = CHECK_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    """Read-only release lookup via GitHub releases list (npm latest fallback). Zero telemetry."""
+    try:
+        raw = json.loads(_http_get_bytes(GITHUB_RELEASES_URL, timeout=timeout).decode("utf-8"))
+        if isinstance(raw, list):
+            selected = select_release_versions(raw, current_version)
+            if selected["latest_stable"] is not None or selected["latest_patch"] is not None:
+                return {"source": "github", **selected}
+    except (OSError, URLError, ValueError, json.JSONDecodeError, TimeoutError):
+        pass
     try:
         data = json.loads(_http_get_bytes(NPM_LATEST_URL, timeout=timeout).decode("utf-8"))
         ver = str(data.get("version") or "").strip().lstrip("vV")
-        if parse_semver(ver) is not None:
-            return (ver, "npm")
+        if is_stable_semver(ver):
+            patch_ver = ver if classify_update_tier(current_version, ver) == "minor" else None
+            return {
+                "source": "npm",
+                "latest_stable": ver,
+                "latest_stable_headline": "",
+                "latest_patch": patch_ver,
+                "latest_patch_headline": "",
+            }
     except (OSError, URLError, ValueError, json.JSONDecodeError, TimeoutError):
         pass
-    try:
-        data = json.loads(_http_get_bytes(GITHUB_LATEST_URL, timeout=timeout).decode("utf-8"))
-        ver = str(data.get("tag_name") or "").strip().lstrip("vV")
-        if parse_semver(ver) is not None:
-            return (ver, "github")
-    except (OSError, URLError, ValueError, json.JSONDecodeError, TimeoutError):
-        pass
-    return (None, "none")
+    return {
+        "source": "none",
+        "latest_stable": None,
+        "latest_stable_headline": "",
+        "latest_patch": None,
+        "latest_patch_headline": "",
+    }
+
+
+def fetch_latest_version(*, timeout: float = CHECK_TIMEOUT_SECONDS) -> tuple[str | None, str]:
+    """Read-only latest version lookup (returns highest overall stable release, source)."""
+    info = fetch_release_versions(current_version=__version__, timeout=timeout)
+    return (info["latest_stable"], str(info["source"]))
 
 
 def check_for_update(
@@ -468,6 +550,16 @@ def check_for_update(
     now_ts = time.time() if now is None else now
     last_checked = state.get("last_checked_at")
     cached_latest = state.get("latest_version")
+    raw_cached_patch = state.get("latest_patch_version")
+    cached_patch = (
+        raw_cached_patch
+        if (
+            isinstance(raw_cached_patch, str)
+            and is_stable_semver(raw_cached_patch)
+            and classify_update_tier(current_version, raw_cached_patch) == "minor"
+        )
+        else None
+    )
     cached_source = str(state.get("source") or "cache")
 
     if (
@@ -482,6 +574,8 @@ def check_for_update(
             "status": "ok",
             "current": current_version,
             "latest": cached_latest,
+            "latest_stable": cached_latest,
+            "latest_patch": cached_patch,
             "update_available": avail,
             "tier": classify_update_tier(current_version, cached_latest) if avail else "none",
             "source": cached_source,
@@ -495,6 +589,8 @@ def check_for_update(
                 "status": "skipped",
                 "current": current_version,
                 "latest": cached_latest,
+                "latest_stable": cached_latest,
+                "latest_patch": cached_patch,
                 "update_available": avail,
                 "tier": classify_update_tier(current_version, cached_latest) if avail else "none",
                 "source": cached_source,
@@ -504,40 +600,52 @@ def check_for_update(
             "status": "skipped",
             "current": current_version,
             "latest": None,
+            "latest_stable": None,
+            "latest_patch": None,
             "update_available": False,
             "tier": "none",
             "source": "offline",
             "cached": False,
         }
 
-    latest, source = fetch_latest_version(timeout=timeout)
-    if latest is None:
+    fetched = fetch_release_versions(current_version=current_version, timeout=timeout)
+    latest = fetched["latest_stable"]
+    latest_patch = fetched["latest_patch"]
+    source = str(fetched["source"])
+    if latest is None and latest_patch is None:
         avail = bool(isinstance(cached_latest, str) and is_newer_version(cached_latest, current_version))
         return {
             "status": "error",
             "current": current_version,
             "latest": cached_latest if isinstance(cached_latest, str) else None,
+            "latest_stable": cached_latest if isinstance(cached_latest, str) else None,
+            "latest_patch": cached_patch,
             "update_available": avail,
             "tier": classify_update_tier(current_version, cached_latest) if (avail and isinstance(cached_latest, str)) else "none",
             "source": "none",
             "cached": bool(cached_latest),
         }
 
+    effective_latest = latest if isinstance(latest, str) else latest_patch
+    assert isinstance(effective_latest, str)
     state["last_checked_at"] = now_ts
-    state["latest_version"] = latest
+    state["latest_version"] = effective_latest
+    state["latest_patch_version"] = latest_patch
     state["source"] = source
     try:
         save_update_state(state)
     except OSError:
         pass
 
-    avail = is_newer_version(latest, current_version)
+    avail = is_newer_version(effective_latest, current_version)
     return {
         "status": "ok",
         "current": current_version,
-        "latest": latest,
+        "latest": effective_latest,
+        "latest_stable": effective_latest,
+        "latest_patch": latest_patch,
         "update_available": avail,
-        "tier": classify_update_tier(current_version, latest) if avail else "none",
+        "tier": classify_update_tier(current_version, effective_latest) if avail else "none",
         "source": source,
         "cached": False,
     }
@@ -792,6 +900,11 @@ def spawn_background_updater(
     target_version: str = "",
 ) -> bool:
     """Spawn detached stdlib-only selfupdate.py outside the install dir (zero pipe inheritance)."""
+    if mode == "auto" and (
+        _is_auto_update_env_blocked()
+        or _env_truthy(os.environ, "RIGLOCK_NO_UPDATE_CHECK")
+    ):
+        return False
     root = (install_dir or Path(__file__).resolve().parent.parent).resolve()
     inst_method = method or detect_install_method(root)
     if inst_method in ("git-clone", "ephemeral", "unknown"):
@@ -1092,7 +1205,11 @@ def maybe_notify_update(
                     journal_dirty = True
                     notified = True
 
-        no_auto_update = _env_truthy(os.environ, "RIGLOCK_NO_AUTO_UPDATE")
+        no_auto_update = _is_auto_update_env_blocked(
+            offline=offline,
+            json_output=False,
+            dry_run=dry_run,
+        )
         if journal_dirty and not no_auto_update:
             save_journal(journal)
 
@@ -1116,11 +1233,8 @@ def maybe_notify_update(
         # 3. Claim 24h window and spawn detached background updater (ZERO inline network!)
         spawned = False
         if (
-            not offline
-            and not dry_run
-            and not is_ci_env()
+            not no_auto_update
             and not _env_truthy(os.environ, "RIGLOCK_NO_UPDATE_CHECK")
-            and not _env_truthy(os.environ, "RIGLOCK_NO_AUTO_UPDATE")
             and cfg.get("update_check", True)
         ):
             method = detect_install_method()

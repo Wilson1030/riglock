@@ -11,9 +11,15 @@ Slim, read-only Orca plugin for RigLock (`riglock-snapshot-v1`), zero runtime np
 
 ## Capabilities
 - `workspace:read`: focus tracking and local workspace lookup
-- `workspace:write`: `editor.open` only (plugin performs zero file writes)
+- `workspace:write`: `editor.open` only (plugin performs zero file writes in user repos)
 - `agent:read`: opt-in single-session same-worktree `agent.status.changed` (`state === "done"`)
 - `notifications:show`: one-time alert on opt-in `idle|pass -> fail` transition
+- `settings:own`: user-configurable `autoUpdateMode` (`"patch"` | `"all"` | `"off"`, default `"patch"`) and `autoSyncPlugin` (boolean, default `true`)
+
+## Auto-Bootstrap & Core Auto-Sync Disclosure
+> Enabling this plugin downloads SHA-256 verified RigLock release archives from `https://github.com/Wilson1030/riglock/releases` into `~/.riglock/app` when no existing RigLock installation is found (`RIGLOCK_APP_DIR`, `~/.riglock/app`, or `PATH`), and keeps the managed core updated per your `autoUpdateMode` setting (`patch` default: silent same `major.minor` patches with 1-click panel upgrade for cross-minor/major; `all`: silent all stable releases; `off`: disabled).
+>
+> The plugin **never** silently mutates your Git repositories, Git hooks, or system `PATH`, and **never** installs system Python automatically (if Python >= 3.10 is missing, the panel shows an install guide). It strictly honors `RIGLOCK_NO_AUTO_UPDATE=1`, `RIGLOCK_NO_UPDATE_CHECK=1`, `RIGLOCK_NO_AUTO_BOOTSTRAP=1`, `CI=1`, `GITHUB_ACTIONS=1`, and `~/.riglock/update_state.json` `pinned_version`.
 
 ## Behavior
 - **Zero CLI on idle, focus switch, panel open, or same-workspace terminal changes.**

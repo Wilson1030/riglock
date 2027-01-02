@@ -101,7 +101,16 @@ class TestUpdaterUnit(unittest.TestCase):
 
         t0 = 1_700_000_000.0
         with patch.dict(os.environ, {"CI": "", "GITHUB_ACTIONS": "", "PYTEST_CURRENT_TEST": "", "RIGLOCK_NO_UPDATE_CHECK": ""}):
-            with patch("riglock.updater.fetch_latest_version", return_value=("0.3.0", "npm")) as mock_fetch:
+            with patch(
+                "riglock.updater.fetch_release_versions",
+                return_value={
+                    "source": "github",
+                    "latest_stable": "0.3.0",
+                    "latest_stable_headline": "",
+                    "latest_patch": None,
+                    "latest_patch_headline": "",
+                },
+            ) as mock_fetch:
                 r1 = check_for_update(current_version="0.2.3", now=t0)
                 self.assertTrue(r1["update_available"])
                 self.assertEqual(r1["latest"], "0.3.0")
@@ -123,7 +132,7 @@ class TestUpdaterUnit(unittest.TestCase):
     def test_zero_network_overrides(self) -> None:
         from riglock.updater import check_for_update, is_network_blocked
 
-        with patch("riglock.updater.fetch_latest_version", side_effect=AssertionError("network must not be called")):
+        with patch("riglock.updater.fetch_release_versions", side_effect=AssertionError("network must not be called")):
             # --offline
             r_off = check_for_update(current_version="0.2.3", offline=True)
             self.assertFalse(r_off["update_available"])
@@ -469,6 +478,177 @@ class TestUpdaterCLI(unittest.TestCase):
             self.assertEqual(journal_file.read_text(encoding="utf-8"), initial_journal)
             self.assertEqual((state_file.stat().st_mtime_ns, journal_file.stat().st_mtime_ns), before_mtimes)
             self.assertEqual(sorted(p.name for p in real_riglock.iterdir()), ["update_state.json", "updater_journal.json"])
+
+    def test_releases_list_selects_both_patch_and_overall_stable(self) -> None:
+        from riglock.updater import (
+            GITHUB_RELEASES_URL,
+            check_for_update,
+            fetch_release_versions,
+            select_release_versions,
+        )
+
+        payload = [
+            {"tag_name": "v0.7.1-rc.1", "draft": False, "prerelease": True, "name": "rc"},
+            {"tag_name": "v0.7.0", "draft": False, "prerelease": False, "name": "minor bump"},
+            {"tag_name": "v0.8.0", "draft": True, "prerelease": False, "name": "draft"},
+            {"tag_name": "v0.6.2", "draft": False, "prerelease": False, "name": "security patch"},
+            {"tag_name": "v0.6.1", "draft": False, "prerelease": False, "name": "older patch"},
+        ]
+        sel = select_release_versions(payload, "0.6.0")
+        self.assertEqual(sel["latest_stable"], "0.7.0")
+        self.assertEqual(sel["latest_patch"], "0.6.2")
+        self.assertEqual(sel["latest_patch_headline"], "security patch")
+
+        seen_urls: list[str] = []
+
+        def fake_get(url: str, timeout: float = 1.5) -> bytes:
+            seen_urls.append(url)
+            return json.dumps(payload).encode("utf-8")
+
+        with patch("riglock.updater._http_get_bytes", side_effect=fake_get):
+            fetched = fetch_release_versions(current_version="0.6.0")
+        self.assertEqual(seen_urls, [GITHUB_RELEASES_URL])
+        self.assertEqual(fetched["source"], "github")
+        self.assertEqual(fetched["latest_stable"], "0.7.0")
+        self.assertEqual(fetched["latest_patch"], "0.6.2")
+
+        with patch.dict(os.environ, {"CI": "", "GITHUB_ACTIONS": "", "PYTEST_CURRENT_TEST": "", "RIGLOCK_NO_UPDATE_CHECK": ""}):
+            with patch("riglock.updater._http_get_bytes", side_effect=fake_get):
+                checked = check_for_update(current_version="0.6.0", force=True)
+        self.assertEqual(checked["latest"], "0.7.0")
+        self.assertEqual(checked["latest_stable"], "0.7.0")
+        self.assertEqual(checked["latest_patch"], "0.6.2")
+
+    def test_maybe_notify_and_spawn_honor_auto_update_opt_out_with_zero_writes(self) -> None:
+        from riglock.updater import (
+            maybe_notify_update,
+            spawn_background_updater,
+            updater_journal_path,
+            updater_lock_path,
+        )
+
+        for blocked_env in (
+            {"RIGLOCK_NO_AUTO_UPDATE": "1", "CI": "", "GITHUB_ACTIONS": "", "PYTEST_CURRENT_TEST": ""},
+            {"RIGLOCK_NO_AUTO_UPDATE": "", "CI": "1", "GITHUB_ACTIONS": "", "PYTEST_CURRENT_TEST": ""},
+            {"RIGLOCK_NO_AUTO_UPDATE": "", "CI": "", "GITHUB_ACTIONS": "1", "PYTEST_CURRENT_TEST": ""},
+        ):
+            with patch.dict(os.environ, blocked_env, clear=False):
+                with (
+                    patch("riglock.updater.detect_install_method", return_value="archive"),
+                    patch("riglock.updater.spawn_background_updater") as mock_spawn,
+                    patch("riglock.updater.acquire_updater_lock") as mock_lock,
+                ):
+                    res = maybe_notify_update(current_version="0.6.0", interactive_tty=False, stream=io.StringIO())
+                self.assertFalse(res["spawned"])
+                mock_spawn.assert_not_called()
+                mock_lock.assert_not_called()
+                self.assertFalse(updater_journal_path().exists())
+                self.assertFalse(updater_lock_path().exists())
+
+                with patch("subprocess.Popen", side_effect=AssertionError("Popen must not be called")):
+                    self.assertFalse(spawn_background_updater(current_version="0.6.0", method="archive", mode="auto"))
+
+        # Positive control: when unblocked on archive install, lock IS acquired and background updater IS spawned.
+        clean_env = {"RIGLOCK_NO_AUTO_UPDATE": "", "RIGLOCK_NO_UPDATE_CHECK": "", "CI": "", "GITHUB_ACTIONS": "", "PYTEST_CURRENT_TEST": ""}
+        with patch.dict(os.environ, clean_env, clear=False):
+            with (
+                patch("riglock.updater.detect_install_method", return_value="archive"),
+                patch("riglock.updater.spawn_background_updater", return_value=True) as mock_spawn_ok,
+                patch("riglock.updater.acquire_updater_lock") as mock_lock_ok,
+            ):
+                mock_lock_ok.return_value.__enter__.return_value = True
+                mock_lock_ok.return_value.__exit__.return_value = False
+                res_ok = maybe_notify_update(current_version="0.6.0", interactive_tty=False, stream=io.StringIO())
+            self.assertTrue(res_ok["spawned"])
+            mock_lock_ok.assert_called_once()
+            mock_spawn_ok.assert_called_once()
+
+    def test_selfupdate_pin_blocks_major_offer_independently_of_patch(self) -> None:
+        from riglock.selfupdate import _handle_auto_mode
+
+        state_path = self.home / "update_state.json"
+        fake_args = type("Args", (), {"method": "npm-global", "current_version": "0.6.0", "install_dir": str(self.home)})()
+        fetched = {
+            "source": "github",
+            "latest_stable": "0.7.0",
+            "latest_stable_headline": "Minor",
+            "latest_patch": "0.6.2",
+            "latest_patch_headline": "Patch",
+        }
+        clean_env = {"RIGLOCK_NO_AUTO_UPDATE": "", "RIGLOCK_NO_UPDATE_CHECK": "", "CI": "", "GITHUB_ACTIONS": "", "PYTEST_CURRENT_TEST": ""}
+
+        # Case 1: pin=0.6.0 blocks BOTH 0.6.2 patch AND 0.7.0 major offer.
+        state_path.write_text(json.dumps({"update_check": True, "auto_update": True, "pinned_version": "0.6.0"}), encoding="utf-8")
+        journal1: dict[str, object] = {}
+        with patch.dict(os.environ, clean_env, clear=False), patch("riglock.selfupdate._fetch_release_versions", return_value=fetched), patch("riglock.selfupdate._install_npm_exact") as mock_inst1:
+            notif1 = _handle_auto_mode(fake_args, self.home, self.home, state_path, {"update_check": True, "auto_update": True}, journal1)
+        self.assertIsNone(notif1)
+        self.assertEqual(journal1.get("last_result"), "pinned")
+        self.assertNotIn("major_offer", journal1)
+        mock_inst1.assert_not_called()
+
+        # Case 2: pin=0.6.2 allows 0.6.2 patch install while blocking 0.7.0 major offer.
+        state_path.write_text(json.dumps({"update_check": True, "auto_update": True, "pinned_version": "0.6.2"}), encoding="utf-8")
+        journal2: dict[str, object] = {}
+        with patch.dict(os.environ, clean_env, clear=False), patch("riglock.selfupdate._fetch_release_versions", return_value=fetched), patch("riglock.selfupdate._install_npm_exact", return_value={"status": "upgraded", "install_method": "npm-global", "latest": "0.6.2"}) as mock_inst2:
+            notif2 = _handle_auto_mode(fake_args, self.home, self.home, state_path, {"update_check": True, "auto_update": True}, journal2)
+        self.assertIsNotNone(notif2)
+        assert notif2 is not None
+        self.assertEqual(notif2["kind"], "minor_installed")
+        self.assertEqual(journal2.get("installed_version"), "0.6.2")
+        self.assertNotIn("major_offer", journal2)
+        mock_inst2.assert_called_once_with("0.6.2")
+
+    def test_check_for_update_validates_cached_patch_across_lines(self) -> None:
+        from riglock.updater import check_for_update, save_update_state
+
+        save_update_state({
+            "update_check": True,
+            "auto_update": False,
+            "last_checked_at": time.time(),
+            "latest_version": "0.7.0",
+            "latest_patch_version": "0.6.2",
+            "source": "github",
+        })
+        clean_env = {"CI": "", "GITHUB_ACTIONS": "", "PYTEST_CURRENT_TEST": "", "RIGLOCK_NO_UPDATE_CHECK": ""}
+        # Fresh cache with current=0.5.0 MUST NOT report 0.6.2 as latest_patch.
+        with patch.dict(os.environ, clean_env, clear=False):
+            r_fresh = check_for_update(current_version="0.5.0")
+        self.assertIsNone(r_fresh["latest_patch"])
+        self.assertEqual(r_fresh["latest_stable"], "0.7.0")
+
+        # Network-blocked cache path MUST NOT report 0.6.2 as latest_patch.
+        with patch.dict(os.environ, {**clean_env, "CI": "true"}, clear=False):
+            r_blocked = check_for_update(current_version="0.5.0", force=True)
+        self.assertIsNone(r_blocked["latest_patch"])
+
+        # Error fallback path (force=True, fetch returns none) MUST NOT report 0.6.2 as latest_patch.
+        empty_fetch = {"source": "none", "latest_stable": None, "latest_stable_headline": "", "latest_patch": None, "latest_patch_headline": ""}
+        with patch.dict(os.environ, clean_env, clear=False), patch("riglock.updater.fetch_release_versions", return_value=empty_fetch):
+            r_err = check_for_update(current_version="0.5.0", force=True)
+        self.assertEqual(r_err["status"], "error")
+        self.assertIsNone(r_err["latest_patch"])
+
+    def test_npm_fallback_rejects_prerelease_as_latest_stable(self) -> None:
+        from riglock.selfupdate import _fetch_release_versions
+        from riglock.updater import NPM_LATEST_URL, fetch_release_versions
+
+        def fake_get(url: str, timeout: float = 1.5, user_agent: str = "") -> bytes:
+            if url == NPM_LATEST_URL:
+                return json.dumps({"version": "0.7.0-rc.1"}).encode("utf-8")
+            return b"[]"
+
+        with patch("riglock.updater._http_get_bytes", side_effect=fake_get):
+            u_res = fetch_release_versions(current_version="0.6.0")
+        self.assertIsNone(u_res["latest_stable"])
+        self.assertIsNone(u_res["latest_patch"])
+        self.assertEqual(u_res["source"], "none")
+
+        with patch("riglock.selfupdate._http_get_bytes", side_effect=fake_get):
+            s_res = _fetch_release_versions("0.6.0")
+        self.assertIsNone(s_res["latest_stable"])
+        self.assertIsNone(s_res["latest_patch"])
+        self.assertEqual(s_res["source"], "none")
 
 
 if __name__ == "__main__":
