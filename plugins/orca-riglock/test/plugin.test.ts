@@ -6301,4 +6301,88 @@ describe("pluginSync detached trampoline & renamed ID", () => {
       await rm(home, { recursive: true, force: true });
     }
   });
+
+  it("P1 #3 round 3: late v0.2.0 up_to_date response preserves newer 0.3.0 approval_required and error backoff", async () => {
+    const tmp = await mkCanonicalTemp("riglock-psync-stale-up2date-");
+    try {
+      const runStaleUpToDate = async (label: string, mode: "approval" | "fail") => {
+        const home = join(tmp, label);
+        await mkdir(home, { recursive: true });
+        const mockOrca = join(home, `mock-${label}.mjs`);
+        const body =
+          mode === "approval"
+            ? [
+                "console.log(JSON.stringify({ ok: false, error: { code: 'approval_required', data: { version: '0.3.0', command: 'orca plugin update wilson1030.riglock --approve ap1-stale', grants: ['storage:own'] } } }));",
+                "process.exit(3);",
+              ]
+            : ["console.error('transient failure');", "process.exit(1);"];
+        await writeFile(mockOrca, body.join("\n"), "utf8");
+
+        let releaseB!: () => void;
+        let bEntered!: () => void;
+        const bEnteredP = new Promise<void>((r) => { bEntered = r; });
+
+        const reqB = runPluginAutoSync({
+          env: makeCleanEnv(home),
+          riglockHome: home,
+          orcaCommand: process.execPath,
+          orcaPrefixArgs: [mockOrca],
+          installedPlugin: { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.2.0", sourceKind: "marketplace" },
+          upstreamVersionCheck: async () => {
+            bEntered();
+            await new Promise<void>((r) => { releaseB = r; });
+            return "0.2.0";
+          },
+          trampolineDelayMs: 0,
+        });
+        await bEnteredP;
+
+        const reqA = await runPluginAutoSync({
+          env: makeCleanEnv(home),
+          riglockHome: home,
+          orcaCommand: process.execPath,
+          orcaPrefixArgs: [mockOrca],
+          installedPlugin: { pluginKey: PLUGIN_KEY_DEFAULT, version: "0.2.0", sourceKind: "marketplace" },
+          upstreamVersionCheck: async () => "0.3.0",
+          trampolineDelayMs: 0,
+        });
+        assert.equal(reqA.action, "scheduled", label);
+
+        const expectedStatus = mode === "approval" ? "approval_required" : "error";
+        const afterA = await waitForRunnerState(home, (s) => s.status === expectedStatus);
+        const lockPath = join(home, PLUGIN_UPDATER_LOCK_FILE);
+        const lockDeadline = Date.now() + 2_000;
+        while (existsSync(lockPath) && Date.now() < lockDeadline) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+
+        releaseB();
+        const resB = await reqB;
+        const finalState = readPluginSyncState(home);
+        return { afterA, resB, finalState };
+      };
+
+      // (a) Late v0.2.0 after exit 3 approval_required for 0.3.0
+      const approvalCase = await runStaleUpToDate("approval", "approval");
+      assert.equal(approvalCase.resB.action, "approval_required");
+      assert.equal(approvalCase.finalState.status, "approval_required");
+      assert.equal(approvalCase.finalState.approvalRequired, true);
+      assert.equal(approvalCase.finalState.targetVersion, "0.3.0");
+      assert.equal(
+        approvalCase.finalState.approvalCommand,
+        "orca plugin update wilson1030.riglock --approve ap1-stale",
+      );
+      assert.equal(approvalCase.finalState.lastCheckedAt, approvalCase.afterA.lastCheckedAt);
+
+      // (b) Late v0.2.0 after exit 1 error backoff for 0.3.0
+      const errorCase = await runStaleUpToDate("error", "fail");
+      assert.equal(errorCase.resB.action, "skipped");
+      assert.equal(errorCase.finalState.status, "error");
+      assert.equal(errorCase.finalState.consecutiveFailures, 1);
+      assert.equal(errorCase.finalState.backoffUntil, errorCase.afterA.backoffUntil);
+      assert.equal(errorCase.finalState.lastCheckedAt, errorCase.afterA.lastCheckedAt);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
 });

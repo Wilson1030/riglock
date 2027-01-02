@@ -1497,11 +1497,17 @@ export async function runPluginAutoSync(
           freshState.consecutiveFailures >= PLUGIN_MAX_CONSECUTIVE_FAILURES ||
           freshState.status === "updated" ||
           freshState.status === "error";
+        const freshNewer =
+          (freshState.lastCheckedAt !== null && freshState.lastCheckedAt >= nowMs) ||
+          (freshState.lastAttemptAt !== null && freshState.lastAttemptAt >= nowMs);
+        if (freshNewer) {
+          return { action: classifyActionFromState(freshState), state: freshState };
+        }
         const cooledState: PluginSyncState = {
           ...freshState,
           pluginKey: freshState.pluginKey ?? installed.pluginKey,
           currentVersion: freshState.currentVersion ?? installed.version,
-          lastCheckedAt: nowMs,
+          lastCheckedAt: Math.max(freshState.lastCheckedAt ?? 0, nowMs),
           backoffUntil: freshState.approvalRequired ? null : keepBackoff,
           lastError: preserveLastError
             ? freshState.lastError
@@ -1520,13 +1526,32 @@ export async function runPluginAutoSync(
         };
       }
     } else if (compareSemver(upstreamParsed, currentParsed) <= 0) {
+      if (!manualRetry) {
+        const freshTargetRaw = freshState.targetVersion ?? freshState.lastFailedTargetVersion;
+        const freshTargetParsed = freshTargetRaw ? parseStableSemver(freshTargetRaw) : null;
+        const freshCurParsed = freshState.currentVersion ? parseStableSemver(freshState.currentVersion) : null;
+        const freshNewerByTime =
+          (freshState.lastCheckedAt !== null && freshState.lastCheckedAt >= nowMs) ||
+          (freshState.lastAttemptAt !== null && freshState.lastAttemptAt >= nowMs);
+        const freshHasNewerOutcome =
+          (freshState.approvalRequired && (!freshTargetParsed || compareSemver(freshTargetParsed, upstreamParsed) > 0)) ||
+          ((freshState.status === "error" ||
+            freshState.status === "circuit_open" ||
+            freshState.consecutiveFailures > 0 ||
+            (freshState.backoffUntil !== null && freshState.backoffUntil > nowMs)) &&
+            (!freshTargetParsed || compareSemver(freshTargetParsed, upstreamParsed) > 0)) ||
+          (freshState.status === "updated" && Boolean(freshCurParsed && compareSemver(freshCurParsed, upstreamParsed) > 0));
+        if (freshNewerByTime || freshHasNewerOutcome) {
+          return { action: classifyActionFromState(freshState), state: freshState };
+        }
+      }
       const nextState = makeDefaultPluginSyncState({
         status: "up_to_date",
         pluginKey: installed.pluginKey,
         currentVersion: freshState.status === "updated" && freshState.currentVersion
           ? freshState.currentVersion
           : installed.version,
-        lastCheckedAt: nowMs,
+        lastCheckedAt: Math.max(freshState.lastCheckedAt ?? 0, nowMs),
         lastUpdatedAt: freshState.lastUpdatedAt,
       });
       await writePluginSyncStateAtomic(safePaths.riglockHome, nextState);
