@@ -8,6 +8,7 @@ import {
   getManagedAppDir,
   getRigLockHome,
   installCoreArchive,
+  isManagedInstall,
   isValidRigLockAppDir,
   makeBootstrapState,
   parseStableSemver,
@@ -692,8 +693,42 @@ function getManagedAppDirForWorker(): string {
   return getManagedAppDir(riglockHome);
 }
 
-function readManagedVersionFromDisk(): string | null {
-  return readInstalledVersion(getManagedAppDirForWorker());
+interface ManagedDiskStatus {
+  readonly version: string | null;
+  readonly valid: boolean;
+  readonly managed: boolean;
+  readonly healthy: boolean;
+}
+
+function inspectManagedAppOnDisk(): ManagedDiskStatus {
+  const dir = getManagedAppDirForWorker();
+  const version = readInstalledVersion(dir);
+  const valid = isValidRigLockAppDir(dir);
+  const managed = isManagedInstall(dir);
+  return { version, valid, managed, healthy: version !== null && valid && managed };
+}
+
+function markManagedInvalidError(
+  orca: OrcaWorkerLike,
+  version: string | null,
+  upgradeOffer: BootstrapState["upgradeOffer"],
+  errorCode: BootstrapState["errorCode"] = "io_error",
+  errorDetail = "Managed RigLock installation is missing, invalid, or unmarked.",
+  message = "RigLock installation needs repair.",
+): BootstrapState {
+  activeCliMissing = true;
+  activeBootstrap = {
+    ...activeBootstrap,
+    phase: "error",
+    installSource: "managed",
+    version,
+    upgradeOffer,
+    errorCode,
+    errorDetail,
+    message,
+  };
+  syncUi(orca);
+  return activeBootstrap;
 }
 
 function scheduleCoreSync(
@@ -737,20 +772,22 @@ function scheduleCoreSync(
           };
           syncUi(orca);
         } else if (syncRes.action === "skipped") {
-          // CR #3: Re-check managed version on disk on skipped sync without clobbering in-flight manual upgrades.
+          // CR #3: Re-check managed app health & version on disk without clobbering in-flight manual upgrades.
           if (activeBootstrap.phase === "ready") {
-            const diskVersion = readManagedVersionFromDisk();
-            if (diskVersion && diskVersion !== activeBootstrap.version) {
+            const disk = inspectManagedAppOnDisk();
+            if (!disk.healthy) {
+              markManagedInvalidError(orca, disk.version, activeBootstrap.upgradeOffer);
+            } else if (disk.version && disk.version !== activeBootstrap.version) {
               const curOffer = activeBootstrap.upgradeOffer;
-              const diskParsed = parseStableSemver(diskVersion);
+              const diskParsed = parseStableSemver(disk.version);
               const tgtParsed = curOffer ? parseStableSemver(curOffer.targetVersion) : null;
               const nextOffer =
                 curOffer && diskParsed && tgtParsed && compareSemver(tgtParsed, diskParsed) > 0
-                  ? { currentVersion: diskVersion, targetVersion: curOffer.targetVersion }
+                  ? { currentVersion: disk.version, targetVersion: curOffer.targetVersion }
                   : null;
               activeBootstrap = {
                 ...activeBootstrap,
-                version: diskVersion,
+                version: disk.version,
                 upgradeOffer: nextOffer,
                 message: "Ready",
               };
@@ -804,37 +841,47 @@ async function handleUpgradeCore(orca: OrcaWorkerLike, input: unknown): Promise<
     return Boolean(curP && tgtP && compareSemver(tgtP, curP) > 0);
   };
   if (previousOffer && rawTarget !== previousOffer.targetVersion) {
-    const diskVer = readManagedVersionFromDisk();
+    const disk = inspectManagedAppOnDisk();
+    if (!disk.healthy) {
+      return markManagedInvalidError(orca, disk.version, previousOffer);
+    }
     activeBootstrap = {
       ...activeBootstrap,
-      version: diskVer,
-      upgradeOffer:
-        diskVer && isOfferNewer(diskVer, previousOffer)
-          ? { currentVersion: diskVer, targetVersion: previousOffer.targetVersion }
-          : null,
+      version: disk.version,
+      upgradeOffer: isOfferNewer(disk.version, previousOffer)
+        ? { currentVersion: disk.version!, targetVersion: previousOffer.targetVersion }
+        : null,
     };
     syncUi(orca);
     return activeBootstrap;
   }
 
   const target = rawTarget;
-  const diskVersion = readManagedVersionFromDisk();
-  const effectiveInstalled = diskVersion ?? previousOffer?.currentVersion ?? previousVersion;
+  const disk = inspectManagedAppOnDisk();
+  const effectiveInstalled = disk.version ?? previousOffer?.currentVersion ?? previousVersion;
   const targetParsed = parseStableSemver(target);
   const installedParsed = effectiveInstalled ? parseStableSemver(effectiveInstalled) : null;
   if (!targetParsed || !installedParsed || compareSemver(targetParsed, installedParsed) <= 0) {
+    if (!disk.healthy) {
+      const nextOffer =
+        disk.version && isOfferNewer(disk.version, previousOffer) && previousOffer
+          ? { currentVersion: disk.version, targetVersion: previousOffer.targetVersion }
+          : null;
+      return markManagedInvalidError(orca, disk.version, nextOffer);
+    }
     activeBootstrap = {
       ...activeBootstrap,
-      phase: diskVersion ? "ready" : activeBootstrap.phase,
-      version: diskVersion ?? previousVersion,
+      phase: "ready",
+      version: disk.version,
       upgradeOffer:
-        diskVersion && isOfferNewer(diskVersion, previousOffer) && previousOffer
-          ? { currentVersion: diskVersion, targetVersion: previousOffer.targetVersion }
+        isOfferNewer(disk.version, previousOffer) && previousOffer
+          ? { currentVersion: disk.version!, targetVersion: previousOffer.targetVersion }
           : null,
-      errorCode: diskVersion ? null : activeBootstrap.errorCode,
-      errorDetail: diskVersion ? null : activeBootstrap.errorDetail,
-      message: diskVersion ? "Ready" : activeBootstrap.message,
+      errorCode: null,
+      errorDetail: null,
+      message: "Ready",
     };
+    activeCliMissing = false;
     syncUi(orca);
     return activeBootstrap;
   }
@@ -860,13 +907,12 @@ async function handleUpgradeCore(orca: OrcaWorkerLike, input: unknown): Promise<
       });
       if (capturedSession !== sessionToken) return activeBootstrap;
       if (!res.ok) {
-        const actualVersion = readManagedVersionFromDisk();
-        const actualValid = isValidRigLockAppDir(getManagedAppDirForWorker());
-        // CR #4: Never publish ready/version=null when app is missing or invalid on disk.
-        if (res.skipped && actualVersion !== null && actualValid) {
+        const disk = inspectManagedAppOnDisk();
+        // CR #4: Never publish ready when app is missing, invalid, or unmarked on disk.
+        if (res.skipped && disk.healthy) {
           activeBootstrap = makeBootstrapState({
             phase: "ready",
-            version: actualVersion,
+            version: disk.version,
             installSource: "managed",
             message: "Ready",
             upgradeOffer: null,
@@ -875,18 +921,25 @@ async function handleUpgradeCore(orca: OrcaWorkerLike, input: unknown): Promise<
           syncUi(orca);
           return activeBootstrap;
         }
-        const actualParsed = actualVersion ? parseStableSemver(actualVersion) : null;
+        const actualParsed = disk.version ? parseStableSemver(disk.version) : null;
         const alreadyInstalledOrNewer = Boolean(
           actualParsed && compareSemver(actualParsed, targetParsed) >= 0,
         );
-        if (!actualValid || actualVersion === null) {
-          activeCliMissing = true;
+        if (!disk.healthy) {
+          return markManagedInvalidError(
+            orca,
+            disk.version,
+            alreadyInstalledOrNewer ? null : previousOffer,
+            res.errorCode,
+            res.errorDetail,
+            `Upgrade to v${target} failed (${res.errorCode}).`,
+          );
         }
         activeBootstrap = {
           ...activeBootstrap,
           phase: "error",
           installSource: "managed",
-          version: actualVersion,
+          version: disk.version,
           upgradeOffer: alreadyInstalledOrNewer ? null : previousOffer,
           errorCode: res.errorCode,
           errorDetail: res.errorDetail,
@@ -907,7 +960,7 @@ async function handleUpgradeCore(orca: OrcaWorkerLike, input: unknown): Promise<
       return activeBootstrap;
     } catch (err: unknown) {
       if (capturedSession !== sessionToken) return activeBootstrap;
-      const actualVersion = readManagedVersionFromDisk();
+      const actualVersion = inspectManagedAppOnDisk().version;
       const actualParsed = actualVersion ? parseStableSemver(actualVersion) : null;
       const alreadyInstalledOrNewer = Boolean(
         actualParsed && compareSemver(actualParsed, targetParsed) >= 0,

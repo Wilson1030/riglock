@@ -4110,6 +4110,19 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
       await writeFile(join(tmpBackup, MANAGED_MARKER), MANAGED_MARKER_VALUE, "utf8");
       await rm(appDir, { recursive: true, force: true });
 
+      // Case A2: Stale mismatched target (0.6.5 vs 0.7.0 offer) while app is missing MUST enter retryable error, never ready/null.
+      const staleMissRes = (await fakeMiss.request("riglock.upgradeCore", { targetVersion: "0.6.5" })) as {
+        phase: string;
+        version: string | null;
+        errorCode: string | null;
+        upgradeOffer: { targetVersion: string } | null;
+      };
+      assert.equal(staleMissRes.phase, "error");
+      assert.equal(staleMissRes.version, null);
+      assert.equal(staleMissRes.errorCode, "io_error");
+      assert.equal(staleMissRes.upgradeOffer?.targetVersion, "0.7.0");
+
+      // Case A3: Matching offer target (0.7.0) while app is missing also enters retryable error, never ready/null.
       const missRes = (await fakeMiss.request("riglock.upgradeCore", { targetVersion: "0.7.0" })) as {
         phase: string;
         version: string | null;
@@ -4280,17 +4293,139 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
       assert.equal(afterSkip.bootstrap?.upgradeOffer, null);
       deactivate();
 
-      // CR #3b: Concurrent manual upgrade in "installing" phase must NOT be overwritten by a skipped sync.
+      // CR #3b: Normal offer rebase when healthy disk version moves 0.6.0 -> 0.8.0 while offer targets 0.9.0.
       await rm(join(home, "update_state.json"), { force: true });
       await rm(tmpBackup, { recursive: true, force: true });
       await writeFile(join(appDir, "riglock", "__init__.py"), '__version__ = "0.6.0"\n', "utf8");
       await writeFile(join(appDir, "riglock", "__main__.py"), "print('riglock 0.6.0')\n", "utf8");
+      await writeFile(join(appDir, MANAGED_MARKER), MANAGED_MARKER_VALUE, "utf8");
+      let rebaseCalls = 0;
+      const fakeRebase = createFakeOrca([], null);
+      configureWorkerForTests({
+        env: { RIGLOCK_HOME: home, PATH: "", CI: "", GITHUB_ACTIONS: "", PYTEST_CURRENT_TEST: "" },
+        coreSyncDelayMs: 15,
+        coreSyncIntervalMs: 35,
+        bootstrap: {
+          riglockHome: home,
+          pythonProbe: async () => realPy,
+          healthCheck: async (_py, dir) => {
+            const mainPy = readFileSync(join(dir, "riglock", "__main__.py"), "utf8");
+            return { ok: !mainPy.includes("raise SystemExit"), output: mainPy };
+          },
+          fetcher: async (url) => {
+            if (url === GITHUB_RELEASES_API) {
+              rebaseCalls += 1;
+              if (rebaseCalls === 1) {
+                return Buffer.from(JSON.stringify([{ tag_name: "v0.9.0", draft: false, prerelease: false }]), "utf8");
+              }
+              await writeFile(join(appDir, "riglock", "__main__.py"), "raise SystemExit(1)\n", "utf8");
+              await mkdir(join(tmpBackup, "riglock"), { recursive: true });
+              await writeFile(join(tmpBackup, "riglock", "__init__.py"), '__version__ = "0.8.0"\n', "utf8");
+              await writeFile(join(tmpBackup, "riglock", "__main__.py"), "print('riglock 0.8.0')\n", "utf8");
+              await writeFile(join(tmpBackup, MANAGED_MARKER), MANAGED_MARKER_VALUE, "utf8");
+              return Buffer.from(
+                JSON.stringify([
+                  { tag_name: "v0.6.2", draft: false, prerelease: false },
+                  { tag_name: "v0.9.0", draft: false, prerelease: false },
+                ]),
+                "utf8",
+              );
+            }
+            return url.endsWith("SHA256SUMS.txt") ? arch062.sums : arch062.bytes;
+          },
+        },
+      });
+      activate(fakeRebase.orca);
+      for (let i = 0; i < 40; i += 1) {
+        const s = (await fakeRebase.request("riglock.getState")) as { bootstrap?: { upgradeOffer?: { targetVersion: string } | null } };
+        if (s.bootstrap?.upgradeOffer?.targetVersion === "0.9.0") break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      await rm(join(home, "update_state.json"), { force: true });
+      for (let i = 0; i < 60; i += 1) {
+        const s = (await fakeRebase.request("riglock.getState")) as {
+          bootstrap?: { version: string | null; upgradeOffer?: { currentVersion: string; targetVersion: string } | null };
+        };
+        if (s.bootstrap?.version === "0.8.0" && s.bootstrap?.upgradeOffer?.currentVersion === "0.8.0") break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      const rebased = (await fakeRebase.request("riglock.getState")) as {
+        bootstrap?: { phase: string; version: string | null; upgradeOffer?: { currentVersion: string; targetVersion: string } | null };
+      };
+      assert.equal(rebased.bootstrap?.phase, "ready");
+      assert.equal(rebased.bootstrap?.version, "0.8.0");
+      assert.deepEqual(rebased.bootstrap?.upgradeOffer, { currentVersion: "0.8.0", targetVersion: "0.9.0" });
+      deactivate();
+
+      // CR #3c: skipped sync when __main__.py is deleted (0.9.0) or managed marker is missing must NOT publish ready.
+      for (const damage of ["missing-entrypoint", "missing-marker"] as const) {
+        await rm(join(home, "update_state.json"), { force: true });
+        await rm(tmpBackup, { recursive: true, force: true });
+        await writeFile(join(appDir, "riglock", "__init__.py"), '__version__ = "0.6.0"\n', "utf8");
+        await writeFile(join(appDir, "riglock", "__main__.py"), "print('riglock 0.6.0')\n", "utf8");
+        await writeFile(join(appDir, MANAGED_MARKER), MANAGED_MARKER_VALUE, "utf8");
+        const fakeDmg = createFakeOrca([], null);
+        configureWorkerForTests({
+          env: { RIGLOCK_HOME: home, PATH: "", CI: "", GITHUB_ACTIONS: "", PYTEST_CURRENT_TEST: "" },
+          coreSyncDelayMs: 25,
+          coreSyncIntervalMs: 35,
+          bootstrap: {
+            riglockHome: home,
+            pythonProbe: async () => realPy,
+            fetcher: async () => Buffer.from(JSON.stringify([{ tag_name: "v0.6.0", draft: false, prerelease: false }]), "utf8"),
+          },
+        });
+        activate(fakeDmg.orca);
+        for (let i = 0; i < 40; i += 1) {
+          const s = (await fakeDmg.request("riglock.getState")) as { bootstrap?: { phase: string } };
+          if (s.bootstrap?.phase === "ready") break;
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        await writeFile(join(appDir, "riglock", "__init__.py"), '__version__ = "0.9.0"\n', "utf8");
+        if (damage === "missing-entrypoint") {
+          await rm(join(appDir, "riglock", "__main__.py"), { force: true });
+        } else {
+          await rm(join(appDir, MANAGED_MARKER), { force: true });
+        }
+        for (let i = 0; i < 60; i += 1) {
+          const s = (await fakeDmg.request("riglock.getState")) as { bootstrap?: { phase: string } };
+          if (s.bootstrap?.phase === "error") break;
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        const dmgState = (await fakeDmg.request("riglock.getState")) as {
+          bootstrap?: { phase: string; version: string | null; errorCode: string | null };
+          cliMissing?: boolean;
+        };
+        assert.equal(dmgState.bootstrap?.phase, "error", `${damage} must enter error, never ready`);
+        assert.equal(dmgState.bootstrap?.errorCode, "io_error");
+        assert.equal(dmgState.cliMissing, true);
+        deactivate();
+      }
+
+      // CR #3d: Deterministic race — block sync fetch until handleUpgradeCore is in "installing", then release sync.
+      await rm(join(home, "update_state.json"), { force: true });
+      await rm(tmpBackup, { recursive: true, force: true });
+      await writeFile(join(appDir, "riglock", "__init__.py"), '__version__ = "0.6.0"\n', "utf8");
+      await writeFile(join(appDir, "riglock", "__main__.py"), "print('riglock 0.6.0')\n", "utf8");
+      await writeFile(join(appDir, MANAGED_MARKER), MANAGED_MARKER_VALUE, "utf8");
+      let syncStarted!: () => void;
+      const syncStartedPromise = new Promise<void>((resolve) => {
+        syncStarted = resolve;
+      });
+      let releaseSync!: () => void;
+      const syncGate = new Promise<void>((resolve) => {
+        releaseSync = resolve;
+      });
+      let upgradeStarted!: () => void;
+      const upgradeStartedPromise = new Promise<void>((resolve) => {
+        upgradeStarted = resolve;
+      });
       let releaseUpgrade!: () => void;
       let syncPhaseTick = 0;
       const fakeInstalling = createFakeOrca([], null);
       configureWorkerForTests({
         env: { RIGLOCK_HOME: home, PATH: "", CI: "", GITHUB_ACTIONS: "", PYTEST_CURRENT_TEST: "" },
-        coreSyncDelayMs: 25,
+        coreSyncDelayMs: 10,
         coreSyncIntervalMs: 60_000,
         bootstrap: {
           riglockHome: home,
@@ -4298,9 +4433,12 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
           fetcher: async (url) => {
             if (url === GITHUB_RELEASES_API) {
               syncPhaseTick += 1;
+              syncStarted();
+              await syncGate;
               await writeFile(join(appDir, "riglock", "__init__.py"), '__version__ = "0.8.0"\n', "utf8");
               return Buffer.from(JSON.stringify([{ tag_name: "v0.6.2", draft: false, prerelease: false }]), "utf8");
             }
+            upgradeStarted();
             await new Promise<void>((resolve) => {
               releaseUpgrade = resolve;
             });
@@ -4314,14 +4452,17 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
         if (s.bootstrap?.phase === "ready") break;
         await new Promise((r) => setTimeout(r, 10));
       }
+      await syncStartedPromise;
       const pendingUpgrade = fakeInstalling.request("riglock.upgradeCore", { targetVersion: "0.7.0" }) as Promise<unknown>;
-      await new Promise((r) => setTimeout(r, 80));
+      await upgradeStartedPromise;
+      releaseSync();
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(syncPhaseTick, 1, "sync must actually have run while upgradeCore was installing");
       const midState = (await fakeInstalling.request("riglock.getState")) as {
         bootstrap?: { phase: string; version: string | null };
       };
       assert.equal(midState.bootstrap?.phase, "installing", "skipped sync must not clobber installing phase");
       assert.equal(midState.bootstrap?.version, "0.6.0");
-      void syncPhaseTick;
       releaseUpgrade();
       await pendingUpgrade;
       deactivate();
