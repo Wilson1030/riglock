@@ -1478,6 +1478,11 @@ async function runHealthCheckWithCatch(
   }
 }
 
+interface RecoveryResult {
+  readonly error: string | null;
+  readonly restored: boolean;
+}
+
 async function recoverPendingTempBackup(
   riglockHome: string,
   appDir: string,
@@ -1487,14 +1492,15 @@ async function recoverPendingTempBackup(
   env: NodeJS.ProcessEnv,
   mode: "install" | "startup" = "install",
   nowMs?: number,
-): Promise<string | null> {
-  if (!existsSync(tempBackupDir)) return null;
+): Promise<RecoveryResult> {
+  const fail = (error: string): RecoveryResult => ({ error, restored: false });
+  if (!existsSync(tempBackupDir)) return { error: null, restored: false };
   if (!isManagedInstall(tempBackupDir)) {
-    return "Refusing to remove unmarked ~/.riglock/.app.prev.tmp directory.";
+    return fail("Refusing to remove unmarked ~/.riglock/.app.prev.tmp directory.");
   }
   const appExistsNow = existsSync(appDir);
   if (appExistsNow && !isManagedInstall(appDir)) {
-    return "Refusing to modify unmarked ~/.riglock/app directory.";
+    return fail("Refusing to modify unmarked ~/.riglock/app directory.");
   }
   const existingAppHealthy =
     appExistsNow && isValidRigLockAppDir(appDir)
@@ -1504,10 +1510,10 @@ async function recoverPendingTempBackup(
     if (mode === "startup") {
       const backupDir = join(riglockHome, "app.prev");
       if (existsSync(backupDir) && !isManagedInstall(backupDir)) {
-        return "Refusing to overwrite unmarked ~/.riglock/app.prev directory; recoverable backup retained at ~/.riglock/.app.prev.tmp.";
+        return fail("Refusing to overwrite unmarked ~/.riglock/app.prev directory; recoverable backup retained at ~/.riglock/.app.prev.tmp.");
       }
       if (!existsSync(tempBackupDir) || !isManagedInstall(tempBackupDir)) {
-        return "Managed marker disappeared from ~/.riglock/.app.prev.tmp during async check; aborting recovery.";
+        return fail("Managed marker disappeared from ~/.riglock/.app.prev.tmp during async check; aborting recovery.");
       }
       const previousVer = readInstalledVersion(tempBackupDir);
       const activeVer = readInstalledVersion(appDir);
@@ -1518,7 +1524,7 @@ async function recoverPendingTempBackup(
           await renameWithRetry(backupDir, candidateTrash);
           postOldTrash = candidateTrash;
         } catch (err) {
-          return `Failed to rotate existing app.prev during startup recovery (backup retained at ~/.riglock/.app.prev.tmp): ${sanitizeText(err instanceof Error ? err.message : String(err), 240)}`;
+          return fail(`Failed to rotate existing app.prev during startup recovery (backup retained at ~/.riglock/.app.prev.tmp): ${sanitizeText(err instanceof Error ? err.message : String(err), 240)}`);
         }
         if (!isManagedInstall(postOldTrash) || !existsSync(tempBackupDir) || !isManagedInstall(tempBackupDir)) {
           try {
@@ -1528,7 +1534,7 @@ async function recoverPendingTempBackup(
           } catch {
             // best effort restore
           }
-          return "Managed marker changed during startup backup rotation; aborting without losing backups.";
+          return fail("Managed marker changed during startup backup rotation; aborting without losing backups.");
         }
       }
       try {
@@ -1541,7 +1547,7 @@ async function recoverPendingTempBackup(
             // best effort restore
           }
         }
-        return `Failed to rotate .app.prev.tmp to app.prev during startup recovery (backup retained at ~/.riglock/.app.prev.tmp): ${sanitizeText(err instanceof Error ? err.message : String(err), 240)}`;
+        return fail(`Failed to rotate .app.prev.tmp to app.prev during startup recovery (backup retained at ~/.riglock/.app.prev.tmp): ${sanitizeText(err instanceof Error ? err.message : String(err), 240)}`);
       }
       if (postOldTrash && existsSync(postOldTrash)) {
         try {
@@ -1569,30 +1575,31 @@ async function recoverPendingTempBackup(
           // non-fatal journal write
         }
       }
-      return null;
+      return { error: null, restored: false };
     }
-    return await quarantineAndDeleteManagedDir(riglockHome, tempBackupDir, "~/.riglock/.app.prev.tmp");
+    const delErr = await quarantineAndDeleteManagedDir(riglockHome, tempBackupDir, "~/.riglock/.app.prev.tmp");
+    return { error: delErr, restored: false };
   }
   const tmpHealthy = isValidRigLockAppDir(tempBackupDir)
     ? (await runHealthCheckWithCatch(healthCheckFn, python, tempBackupDir, readInstalledVersion(tempBackupDir) ?? "", env)).ok
     : false;
   if (!tmpHealthy) {
-    return "Recoverable managed backup exists in ~/.riglock/.app.prev.tmp while app is missing or unhealthy; refusing to delete it.";
+    return fail("Recoverable managed backup exists in ~/.riglock/.app.prev.tmp while app is missing or unhealthy; refusing to delete it.");
   }
   if (existsSync(tempBackupDir) && !isManagedInstall(tempBackupDir)) {
-    return "Managed marker disappeared from ~/.riglock/.app.prev.tmp during async check; aborting recovery.";
+    return fail("Managed marker disappeared from ~/.riglock/.app.prev.tmp during async check; aborting recovery.");
   }
   if (existsSync(appDir)) {
     const delAppErr = await quarantineAndDeleteManagedDir(riglockHome, appDir, "~/.riglock/app");
-    if (delAppErr) return delAppErr;
+    if (delAppErr) return fail(delAppErr);
   }
   if (!existsSync(tempBackupDir) || !isManagedInstall(tempBackupDir)) {
-    return "Managed backup ~/.riglock/.app.prev.tmp changed during async check; aborting recovery.";
+    return fail("Managed backup ~/.riglock/.app.prev.tmp changed during async check; aborting recovery.");
   }
   try {
     await renameWithRetry(tempBackupDir, appDir);
   } catch (err) {
-    return `Failed to recover app from .app.prev.tmp: ${sanitizeText(err instanceof Error ? err.message : String(err), 240)}`;
+    return fail(`Failed to recover app from .app.prev.tmp: ${sanitizeText(err instanceof Error ? err.message : String(err), 240)}`);
   }
   const recoveredCheck = await runHealthCheckWithCatch(healthCheckFn, python, appDir, readInstalledVersion(appDir) ?? "", env);
   if (!recoveredCheck.ok) {
@@ -1601,16 +1608,16 @@ async function recoverPendingTempBackup(
     } catch {
       // best effort preserve recovered copy
     }
-    return `Recovered app from .app.prev.tmp failed health check: ${sanitizeText(recoveredCheck.error ?? recoveredCheck.output, 240)}`;
+    return fail(`Recovered app from .app.prev.tmp failed health check: ${sanitizeText(recoveredCheck.error ?? recoveredCheck.output, 240)}`);
   }
-  return null;
+  return { error: null, restored: true };
 }
 
 export async function installCoreArchive(
   targetVersion: string,
   options: BootstrapOptions = {},
 ): Promise<
-  | { ok: true; version: string; appDir: string; sha256: string }
+  | { ok: true; skipped?: boolean; version: string; appDir: string; sha256: string }
   | { ok: false; skipped?: boolean; errorCode: BootstrapErrorCode; errorDetail: string }
 > {
   const env = options.env ?? process.env;
@@ -1771,7 +1778,7 @@ export async function installCoreArchive(
       expectedVer: string,
     ): Promise<HealthCheckerResult> => runHealthCheckWithCatch(healthCheckFn, python, dir, expectedVer, env);
 
-    const recoverErr = await recoverPendingTempBackup(
+    const recovery = await recoverPendingTempBackup(
       riglockHome,
       appDir,
       tempBackupDir,
@@ -1779,14 +1786,14 @@ export async function installCoreArchive(
       healthCheckFn,
       env,
     );
-    if (recoverErr) {
-      return { ok: false, errorCode: "io_error", errorDetail: recoverErr };
+    if (recovery.error) {
+      return { ok: false, errorCode: "io_error", errorDetail: recovery.error };
     }
 
     const activeAppExists = existsSync(appDir);
     const activePreviousVersion = activeAppExists ? readInstalledVersion(appDir) : previousVersion;
 
-    // Re-check active version after recovery so recovering a newer backup never gets downgraded.
+    // Re-check active version after recovery so recovering a newer/equal backup never gets downgraded.
     if (options.expectedInstalledVersion !== undefined) {
       const recoveredInstalled = activeAppExists ? readInstalledVersion(appDir) : null;
       const recoveredParsed = recoveredInstalled ? parseStableSemver(recoveredInstalled) : null;
@@ -1802,14 +1809,15 @@ export async function installCoreArchive(
         };
       }
     }
-    if (activePreviousVersion !== previousVersion && activePreviousVersion) {
+    if (recovery.restored && activePreviousVersion) {
       const recoveredParsed = parseStableSemver(activePreviousVersion);
       if (recoveredParsed && compareSemver(recoveredParsed, parsed) >= 0) {
         return {
-          ok: false,
+          ok: true,
           skipped: true,
-          errorCode: "io_error",
-          errorDetail: `Recovered installed version v${activePreviousVersion} is already >= target v${ver}; skipping downgrade.`,
+          version: activePreviousVersion,
+          appDir,
+          sha256: "",
         };
       }
     }
@@ -2167,9 +2175,9 @@ export async function ensureRigLockReady(options: BootstrapOptions = {}): Promis
         }),
       );
     }
-    let recoverErr: string | null = null;
+    let recovery: RecoveryResult = { error: null, restored: false };
     try {
-      recoverErr = await recoverPendingTempBackup(
+      recovery = await recoverPendingTempBackup(
         riglockHome,
         managedDir,
         pendingTmpBackup,
@@ -2182,13 +2190,13 @@ export async function ensureRigLockReady(options: BootstrapOptions = {}): Promis
     } finally {
       await lock.release();
     }
-    if (recoverErr) {
+    if (recovery.error) {
       return notify(
         makeBootstrapState({
           phase: "error",
           installSource: isValidRigLockAppDir(managedDir) ? "managed" : "none",
           errorCode: "io_error",
-          errorDetail: recoverErr,
+          errorDetail: recovery.error,
           message: "Pending recovery failed.",
         }),
       );
