@@ -3433,85 +3433,132 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
           },
           fetcher: async (url) => (url.endsWith("SHA256SUMS.txt") ? arch.sums : arch.bytes),
         });
-        if (expected !== undefined) {
-          assert.equal(res.ok, false);
-          if (!res.ok) assert.equal(res.skipped, true);
-        } else {
-          assert.equal(res.ok, true);
-          if (res.ok) {
-            assert.equal(res.skipped, true);
-            assert.equal(res.version, "0.8.0");
-          }
+        assert.equal(res.ok, true);
+        if (res.ok) {
+          assert.equal(res.skipped, true);
+          assert.equal(res.version, "0.8.0");
         }
         assert.match(readFileSync(join(appDir, "riglock", "__init__.py"), "utf8"), /0\.8\.0/);
         assert.equal(existsSync(tmpBackup), false);
       }
 
-      // Residual #1: damaged 0.8.0 + healthy .app.prev.tmp 0.8.0 without expectedInstalledVersion must NOT downgrade to 0.6.2.
-      await rm(appDir, { recursive: true, force: true });
-      await rm(tmpBackup, { recursive: true, force: true });
-      await mkdir(join(appDir, "riglock"), { recursive: true });
-      await writeFile(join(appDir, "riglock", "__init__.py"), '__version__ = "0.8.0"\n', "utf8");
-      await writeFile(join(appDir, "riglock", "__main__.py"), "raise SystemExit(1)\n", "utf8");
-      await writeFile(join(appDir, MANAGED_MARKER), MANAGED_MARKER_VALUE, "utf8");
-      await mkdir(join(tmpBackup, "riglock"), { recursive: true });
-      await writeFile(join(tmpBackup, "riglock", "__init__.py"), '__version__ = "0.8.0"\n', "utf8");
-      await writeFile(join(tmpBackup, "riglock", "__main__.py"), "print('riglock 0.8.0')\n", "utf8");
-      await writeFile(join(tmpBackup, MANAGED_MARKER), MANAGED_MARKER_VALUE, "utf8");
+      // Residual #1: damaged 0.8.0 + healthy .app.prev.tmp 0.8.0 (both omitted and supplied expectedInstalledVersion)
+      // must return { ok: true, skipped: true, version: "0.8.0" } and never downgrade to 0.6.2.
+      for (const expected of [undefined, "0.8.0"] as const) {
+        await rm(appDir, { recursive: true, force: true });
+        await rm(tmpBackup, { recursive: true, force: true });
+        await mkdir(join(appDir, "riglock"), { recursive: true });
+        await writeFile(join(appDir, "riglock", "__init__.py"), '__version__ = "0.8.0"\n', "utf8");
+        await writeFile(join(appDir, "riglock", "__main__.py"), "raise SystemExit(1)\n", "utf8");
+        await writeFile(join(appDir, MANAGED_MARKER), MANAGED_MARKER_VALUE, "utf8");
+        await mkdir(join(tmpBackup, "riglock"), { recursive: true });
+        await writeFile(join(tmpBackup, "riglock", "__init__.py"), '__version__ = "0.8.0"\n', "utf8");
+        await writeFile(join(tmpBackup, "riglock", "__main__.py"), "print('riglock 0.8.0')\n", "utf8");
+        await writeFile(join(tmpBackup, MANAGED_MARKER), MANAGED_MARKER_VALUE, "utf8");
 
-      const sameVerRes = await installCoreArchive("0.6.2", {
-        env: { RIGLOCK_HOME: home },
-        riglockHome: home,
-        pythonProbe: async () => realPy,
-        healthCheck: async (_py, dir) => {
-          const mainPy = readFileSync(join(dir, "riglock", "__main__.py"), "utf8");
-          return { ok: !mainPy.includes("raise SystemExit"), output: mainPy };
-        },
-        fetcher: async (url) => (url.endsWith("SHA256SUMS.txt") ? arch.sums : arch.bytes),
-      });
-      assert.equal(sameVerRes.ok, true);
-      if (sameVerRes.ok) {
-        assert.equal(sameVerRes.skipped, true);
-        assert.equal(sameVerRes.version, "0.8.0");
-      }
-      assert.match(readFileSync(join(appDir, "riglock", "__init__.py"), "utf8"), /0\.8\.0/);
-      assert.equal(existsSync(tmpBackup), false);
-
-      // Residual #2: ensureRigLockReady interleaving during release discovery must retain 0.8.0 on disk and in returned state.
-      const bootHome = await mkCanonicalTemp("riglock-r2-astra1-boot-");
-      try {
-        const bootApp = join(bootHome, "app");
-        const bootTmp = join(bootHome, ".app.prev.tmp");
-        const st = await ensureRigLockReady({
-          env: { RIGLOCK_HOME: bootHome, PATH: "", CI: "", GITHUB_ACTIONS: "", PYTEST_CURRENT_TEST: "" },
-          riglockHome: bootHome,
+        const sameVerRes = await installCoreArchive("0.6.2", {
+          env: { RIGLOCK_HOME: home },
+          riglockHome: home,
+          expectedInstalledVersion: expected,
           pythonProbe: async () => realPy,
           healthCheck: async (_py, dir) => {
             const mainPy = readFileSync(join(dir, "riglock", "__main__.py"), "utf8");
             return { ok: !mainPy.includes("raise SystemExit"), output: mainPy };
           },
-          fetcher: async (url) => {
-            if (url === GITHUB_RELEASES_API) {
-              await mkdir(join(bootApp, "riglock"), { recursive: true });
-              await writeFile(join(bootApp, "riglock", "__init__.py"), '__version__ = "0.8.0"\n', "utf8");
-              await writeFile(join(bootApp, "riglock", "__main__.py"), "raise SystemExit(1)\n", "utf8");
-              await writeFile(join(bootApp, MANAGED_MARKER), MANAGED_MARKER_VALUE, "utf8");
-              await mkdir(join(bootTmp, "riglock"), { recursive: true });
-              await writeFile(join(bootTmp, "riglock", "__init__.py"), '__version__ = "0.8.0"\n', "utf8");
-              await writeFile(join(bootTmp, "riglock", "__main__.py"), "print('riglock 0.8.0')\n", "utf8");
-              await writeFile(join(bootTmp, MANAGED_MARKER), MANAGED_MARKER_VALUE, "utf8");
-              return Buffer.from(JSON.stringify([{ tag_name: "v0.6.2", draft: false, prerelease: false }]), "utf8");
-            }
-            return url.endsWith("SHA256SUMS.txt") ? arch.sums : arch.bytes;
-          },
+          fetcher: async (url) => (url.endsWith("SHA256SUMS.txt") ? arch.sums : arch.bytes),
         });
-        assert.equal(st.phase, "ready");
-        assert.equal(st.installSource, "managed");
-        assert.equal(st.version, "0.8.0");
-        assert.match(readFileSync(join(bootApp, "riglock", "__init__.py"), "utf8"), /0\.8\.0/);
-        assert.equal(existsSync(bootTmp), false);
-      } finally {
-        await rm(bootHome, { recursive: true, force: true });
+        assert.equal(sameVerRes.ok, true);
+        if (sameVerRes.ok) {
+          assert.equal(sameVerRes.skipped, true);
+          assert.equal(sameVerRes.version, "0.8.0");
+        }
+        assert.match(readFileSync(join(appDir, "riglock", "__init__.py"), "utf8"), /0\.8\.0/);
+        assert.equal(existsSync(tmpBackup), false);
+      }
+
+      // Residual #2: ensureRigLockReady interleaving during release discovery must retain 0.8.0 on disk and in returned state
+      // for BOTH omitted and supplied expectedInstalledVersion.
+      for (const expected of [undefined, "0.8.0"] as const) {
+        const bootHome = await mkCanonicalTemp("riglock-r2-astra1-boot-");
+        try {
+          const bootApp = join(bootHome, "app");
+          const bootTmp = join(bootHome, ".app.prev.tmp");
+          const st = await ensureRigLockReady({
+            env: { RIGLOCK_HOME: bootHome, PATH: "", CI: "", GITHUB_ACTIONS: "", PYTEST_CURRENT_TEST: "" },
+            riglockHome: bootHome,
+            expectedInstalledVersion: expected,
+            pythonProbe: async () => realPy,
+            healthCheck: async (_py, dir) => {
+              const mainPy = readFileSync(join(dir, "riglock", "__main__.py"), "utf8");
+              return { ok: !mainPy.includes("raise SystemExit"), output: mainPy };
+            },
+            fetcher: async (url) => {
+              if (url === GITHUB_RELEASES_API) {
+                await mkdir(join(bootApp, "riglock"), { recursive: true });
+                await writeFile(join(bootApp, "riglock", "__init__.py"), '__version__ = "0.8.0"\n', "utf8");
+                await writeFile(join(bootApp, "riglock", "__main__.py"), "raise SystemExit(1)\n", "utf8");
+                await writeFile(join(bootApp, MANAGED_MARKER), MANAGED_MARKER_VALUE, "utf8");
+                await mkdir(join(bootTmp, "riglock"), { recursive: true });
+                await writeFile(join(bootTmp, "riglock", "__init__.py"), '__version__ = "0.8.0"\n', "utf8");
+                await writeFile(join(bootTmp, "riglock", "__main__.py"), "print('riglock 0.8.0')\n", "utf8");
+                await writeFile(join(bootTmp, MANAGED_MARKER), MANAGED_MARKER_VALUE, "utf8");
+                return Buffer.from(JSON.stringify([{ tag_name: "v0.6.2", draft: false, prerelease: false }]), "utf8");
+              }
+              return url.endsWith("SHA256SUMS.txt") ? arch.sums : arch.bytes;
+            },
+          });
+          assert.equal(st.phase, "ready");
+          assert.equal(st.installSource, "managed");
+          assert.equal(st.version, "0.8.0");
+          assert.match(readFileSync(join(bootApp, "riglock", "__init__.py"), "utf8"), /0\.8\.0/);
+          assert.equal(existsSync(bootTmp), false);
+        } finally {
+          await rm(bootHome, { recursive: true, force: true });
+        }
+      }
+
+      // Residual #3: runCoreAutoSync (both mode="all" and mode="patch") treats { ok: true, skipped: true } as action="skipped", never "upgraded".
+      const arch070 = makeFakeReleaseArchive("0.7.0", process.platform);
+      for (const mode of ["all", "patch"] as const) {
+        const syncHome = await mkCanonicalTemp(`riglock-r2-astra1-sync-${mode}-`);
+        try {
+          const syncApp = join(syncHome, "app");
+          const syncTmp = join(syncHome, ".app.prev.tmp");
+          await mkdir(join(syncApp, "riglock"), { recursive: true });
+          await writeFile(join(syncApp, "riglock", "__init__.py"), '__version__ = "0.6.0"\n', "utf8");
+          await writeFile(join(syncApp, "riglock", "__main__.py"), "print('riglock 0.6.0')\n", "utf8");
+          await writeFile(join(syncApp, MANAGED_MARKER), MANAGED_MARKER_VALUE, "utf8");
+          const targetArch = mode === "all" ? arch070 : arch;
+          const targetTag = mode === "all" ? "v0.7.0" : "v0.6.2";
+          const syncRes = await runCoreAutoSync({
+            env: { RIGLOCK_HOME: syncHome, CI: "", GITHUB_ACTIONS: "", PYTEST_CURRENT_TEST: "" },
+            riglockHome: syncHome,
+            autoUpdateMode: mode,
+            nowMs: 1_700_000_000_000,
+            pythonProbe: async () => realPy,
+            healthCheck: async (_py, dir) => {
+              const mainPy = readFileSync(join(dir, "riglock", "__main__.py"), "utf8");
+              return { ok: !mainPy.includes("raise SystemExit"), output: mainPy };
+            },
+            fetcher: async (url) => {
+              if (url === GITHUB_RELEASES_API) {
+                await writeFile(join(syncApp, "riglock", "__main__.py"), "raise SystemExit(1)\n", "utf8");
+                await mkdir(join(syncTmp, "riglock"), { recursive: true });
+                await writeFile(join(syncTmp, "riglock", "__init__.py"), '__version__ = "0.8.0"\n', "utf8");
+                await writeFile(join(syncTmp, "riglock", "__main__.py"), "print('riglock 0.8.0')\n", "utf8");
+                await writeFile(join(syncTmp, MANAGED_MARKER), MANAGED_MARKER_VALUE, "utf8");
+                return Buffer.from(JSON.stringify([{ tag_name: targetTag, draft: false, prerelease: false }]), "utf8");
+              }
+              return url.endsWith("SHA256SUMS.txt") ? targetArch.sums : targetArch.bytes;
+            },
+          });
+          assert.equal(syncRes.action, "skipped");
+          assert.equal(syncRes.currentVersion, "0.8.0");
+          assert.match(readFileSync(join(syncApp, "riglock", "__init__.py"), "utf8"), /0\.8\.0/);
+          assert.equal(existsSync(syncTmp), false);
+        } finally {
+          await rm(syncHome, { recursive: true, force: true });
+        }
       }
     } finally {
       await rm(home, { recursive: true, force: true });

@@ -1794,6 +1794,18 @@ export async function installCoreArchive(
     const activePreviousVersion = activeAppExists ? readInstalledVersion(appDir) : previousVersion;
 
     // Re-check active version after recovery so recovering a newer/equal backup never gets downgraded.
+    if (recovery.restored && activePreviousVersion) {
+      const recoveredParsed = parseStableSemver(activePreviousVersion);
+      if (recoveredParsed && compareSemver(recoveredParsed, parsed) >= 0) {
+        return {
+          ok: true,
+          skipped: true,
+          version: activePreviousVersion,
+          appDir,
+          sha256: "",
+        };
+      }
+    }
     if (options.expectedInstalledVersion !== undefined) {
       const recoveredInstalled = activeAppExists ? readInstalledVersion(appDir) : null;
       const recoveredParsed = recoveredInstalled ? parseStableSemver(recoveredInstalled) : null;
@@ -1806,18 +1818,6 @@ export async function installCoreArchive(
           skipped: true,
           errorCode: "io_error",
           errorDetail: `Installed version after recovery (${String(recoveredInstalled)}) prevents installing v${ver} (expected ${String(options.expectedInstalledVersion)}); skipping.`,
-        };
-      }
-    }
-    if (recovery.restored && activePreviousVersion) {
-      const recoveredParsed = parseStableSemver(activePreviousVersion);
-      if (recoveredParsed && compareSemver(recoveredParsed, parsed) >= 0) {
-        return {
-          ok: true,
-          skipped: true,
-          version: activePreviousVersion,
-          appDir,
-          sha256: "",
         };
       }
     }
@@ -2550,17 +2550,17 @@ export async function runCoreAutoSync(options: BootstrapOptions = {}): Promise<C
       riglockHome,
       expectedInstalledVersion: freshInstalled,
     });
+    if (res.skipped) {
+      return {
+        action: "skipped",
+        currentVersion: res.ok ? res.version : (readInstalledVersion(managedDir) ?? freshInstalled),
+        targetVersion: target,
+        upgradeOffer: null,
+        errorCode: null,
+        errorDetail: null,
+      };
+    }
     if (!res.ok) {
-      if (res.skipped) {
-        return {
-          action: "skipped",
-          currentVersion: readInstalledVersion(managedDir) ?? freshInstalled,
-          targetVersion: target,
-          upgradeOffer: null,
-          errorCode: null,
-          errorDetail: null,
-        };
-      }
       return {
         action: "error",
         currentVersion: freshInstalled,
@@ -2596,17 +2596,17 @@ export async function runCoreAutoSync(options: BootstrapOptions = {}): Promise<C
       riglockHome,
       expectedInstalledVersion: freshInstalled,
     });
+    if (res.skipped) {
+      return {
+        action: "skipped",
+        currentVersion: res.ok ? res.version : (readInstalledVersion(managedDir) ?? freshInstalled),
+        targetVersion: selection.latestPatch,
+        upgradeOffer: null,
+        errorCode: null,
+        errorDetail: null,
+      };
+    }
     if (!res.ok) {
-      if (res.skipped) {
-        return {
-          action: "skipped",
-          currentVersion: readInstalledVersion(managedDir) ?? freshInstalled,
-          targetVersion: selection.latestPatch,
-          upgradeOffer: null,
-          errorCode: null,
-          errorDetail: null,
-        };
-      }
       return {
         action: "error",
         currentVersion: freshInstalled,
