@@ -1029,7 +1029,7 @@ async function handleUpgradeCore(orca: OrcaWorkerLike, input: unknown): Promise<
           return markManagedInvalidError(
             orca,
             disk.version,
-            alreadyInstalledOrNewer ? null : previousOffer,
+            null,
             res.errorCode,
             res.errorDetail,
             `Upgrade to v${target} failed (${res.errorCode}).`,
@@ -1062,16 +1062,26 @@ async function handleUpgradeCore(orca: OrcaWorkerLike, input: unknown): Promise<
       return activeBootstrap;
     } catch (err: unknown) {
       if (capturedSession !== sessionToken) return activeBootstrap;
-      const actualVersion = inspectManagedAppOnDisk().version;
-      const actualParsed = actualVersion ? parseStableSemver(actualVersion) : null;
+      const disk = inspectManagedAppOnDisk();
+      const actualParsed = disk.version ? parseStableSemver(disk.version) : null;
       const alreadyInstalledOrNewer = Boolean(
         actualParsed && compareSemver(actualParsed, targetParsed) >= 0,
       );
+      if (!disk.healthy) {
+        return markManagedInvalidError(
+          orca,
+          disk.version,
+          null,
+          "io_error",
+          err instanceof Error ? err.message : String(err),
+          `Upgrade to v${target} failed (io_error).`,
+        );
+      }
       activeBootstrap = {
         ...activeBootstrap,
         phase: "error",
         installSource: "managed",
-        version: actualVersion,
+        version: disk.version,
         upgradeOffer: alreadyInstalledOrNewer ? null : previousOffer,
         errorCode: "io_error",
         errorDetail: err instanceof Error ? err.message : String(err),

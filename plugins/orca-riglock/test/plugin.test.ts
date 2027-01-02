@@ -4973,8 +4973,8 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
       }
 
       // Residual: marker loss with a pre-existing upgradeOffer must clear upgradeOffer to null
-      // on BOTH retryBootstrap (applyBootstrapState) and scheduleCoreSync.
-      for (const pathKind of ["retryBootstrap", "scheduleCoreSync"] as const) {
+      // on retryBootstrap (applyBootstrapState), scheduleCoreSync, and direct upgradeCore click.
+      for (const pathKind of ["retryBootstrap", "scheduleCoreSync", "upgradeCore"] as const) {
         await resetApp("0.6.0");
         const fakeOfferLost = createFakeOrca([], null);
         configureWorkerForTests({
@@ -4990,8 +4990,11 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
         activate(fakeOfferLost.orca);
         await waitOffer(fakeOfferLost, "0.7.0");
         await rm(join(appDir, MANAGED_MARKER), { force: true });
-        if (pathKind === "retryBootstrap") {
-          const res = (await fakeOfferLost.request("riglock.retryBootstrap")) as {
+        if (pathKind === "retryBootstrap" || pathKind === "upgradeCore") {
+          const res = (await fakeOfferLost.request(
+            pathKind === "retryBootstrap" ? "riglock.retryBootstrap" : "riglock.upgradeCore",
+            pathKind === "upgradeCore" ? { targetVersion: "0.7.0" } : undefined,
+          )) as {
             phase: string;
             errorCode: string | null;
             upgradeOffer: unknown;
