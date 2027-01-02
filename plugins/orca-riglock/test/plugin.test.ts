@@ -4407,6 +4407,30 @@ describe("Phase 1 auto-bootstrap, CLI discovery priority, and 24h core auto-sync
         assert.equal(dmgState.bootstrap?.phase, "error", `${damage} must enter error, never ready`);
         assert.equal(dmgState.bootstrap?.errorCode, "io_error");
         assert.equal(dmgState.cliMissing, true);
+        if (damage === "missing-marker") {
+          // Retry with marker still absent (at unchanged version 0.6.0) must preserve prior ownership and stay error.
+          await writeFile(join(appDir, "riglock", "__init__.py"), '__version__ = "0.6.0"\n', "utf8");
+          await fakeDmg.request("riglock.retryBootstrap");
+          await new Promise((r) => setTimeout(r, 120));
+          const retryAbsent = (await fakeDmg.request("riglock.getState")) as {
+            bootstrap?: { phase: string; errorCode: string | null };
+            cliMissing?: boolean;
+          };
+          assert.equal(retryAbsent.bootstrap?.phase, "error", "retryBootstrap without marker must stay error");
+          assert.equal(retryAbsent.bootstrap?.errorCode, "io_error");
+          assert.equal(retryAbsent.cliMissing, true);
+
+          // Restoring MANAGED_MARKER allows retryBootstrap to recover cleanly to ready.
+          await writeFile(join(appDir, MANAGED_MARKER), MANAGED_MARKER_VALUE, "utf8");
+          await fakeDmg.request("riglock.retryBootstrap");
+          const retryRestored = (await fakeDmg.request("riglock.getState")) as {
+            bootstrap?: { phase: string; version: string | null };
+            cliMissing?: boolean;
+          };
+          assert.equal(retryRestored.bootstrap?.phase, "ready");
+          assert.equal(retryRestored.bootstrap?.version, "0.6.0");
+          assert.equal(retryRestored.cliMissing, false);
+        }
         deactivate();
       }
 

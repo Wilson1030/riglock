@@ -641,38 +641,51 @@ function runBootstrapSequence(orca: OrcaWorkerLike, force = false): Promise<Boot
   if (force) {
     clearPythonProbeCache();
   }
+  const applyBootstrapState = (nextState: BootstrapState, preserveOffer: boolean): BootstrapState => {
+    const nextOffer = preserveOffer
+      ? activeBootstrap.upgradeOffer
+      : (nextState.upgradeOffer ?? activeBootstrap.upgradeOffer);
+    if (nextState.phase === "ready") {
+      if (nextState.installSource === "managed") {
+        const managedDir = getManagedAppDirForWorker();
+        const samePath = activeManagedAppDir === managedDir;
+        const marked = isManagedInstall(managedDir);
+        if (samePath && activeManagedOwned && !marked) {
+          activeManagedOwned = true;
+          return markManagedInvalidError(
+            orca,
+            nextState.version ?? readInstalledVersion(managedDir),
+            nextOffer,
+          );
+        }
+        activeManagedAppDir = managedDir;
+        activeManagedOwned = (samePath && activeManagedOwned) || marked;
+      } else {
+        activeManagedAppDir = null;
+        activeManagedOwned = false;
+      }
+      activeCliMissing = false;
+    }
+    activeBootstrap = {
+      ...nextState,
+      upgradeOffer: nextOffer,
+    };
+    syncUi(orca);
+    return activeBootstrap;
+  };
   const baseOpts: BootstrapOptions = {
     env: runtimeOpts.env ?? process.env,
     ...runtimeOpts.bootstrap,
     force,
     onProgress: (nextState) => {
       if (capturedSession !== sessionToken) return;
-      activeBootstrap = {
-        ...nextState,
-        upgradeOffer: nextState.upgradeOffer ?? activeBootstrap.upgradeOffer,
-      };
-      syncUi(orca);
+      applyBootstrapState(nextState, false);
     },
   };
   const task = ensureRigLockReady(baseOpts)
     .then((finalState) => {
       if (capturedSession !== sessionToken) return finalState;
-      activeBootstrap = {
-        ...finalState,
-        upgradeOffer: activeBootstrap.upgradeOffer,
-      };
-      if (finalState.phase === "ready") {
-        activeCliMissing = false;
-        if (finalState.installSource === "managed") {
-          const dir = syncManagedOwnershipPath();
-          activeManagedOwned = isManagedInstall(dir);
-        } else {
-          activeManagedAppDir = null;
-          activeManagedOwned = false;
-        }
-      }
-      syncUi(orca);
-      return activeBootstrap;
+      return applyBootstrapState(finalState, true);
     })
     .catch((err: unknown) => {
       const errState = makeBootstrapState({
